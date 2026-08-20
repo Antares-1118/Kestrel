@@ -1,0 +1,558 @@
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <time.h>
+#include <sys/stat.h>
+#include "../kvstore.h"
+#include "../wal.h"
+
+#if ENABLE_SKIPTABLE
+#if 0
+#define MAX_LEVEL 20
+
+typedef struct st_node_s{
+    char *key;
+    char *value;
+    struct st_node_s *next[MAX_LEVEL];
+}kvs_st_node_t;
+
+typedef struct skiptable_s{
+    kvs_st_node_t *sentinel_node;
+    int current_max_level;
+}kvs_skiptable_t;
+#endif
+
+kvs_skiptable_t global_skiptable;
+
+kvs_st_node_t *sentinel_init(void)
+{
+    kvs_st_node_t *node = calloc(1, sizeof(kvs_st_node_t));
+    if (node == NULL) {
+        return NULL;
+    }
+
+    node->key = NULL;
+    node->value = NULL;
+
+    return node;
+}
+
+kvs_st_node_t* node_init(char*key, char*value){
+    if(key==NULL||value==NULL) return NULL;
+
+    kvs_st_node_t *node = malloc(sizeof(kvs_st_node_t));
+    if(node==NULL) return NULL;
+    memset(node, 0, sizeof(kvs_st_node_t));
+
+    char *copyk = malloc(strlen(key)+1);
+    if(copyk==NULL) {
+        free(node);
+        return NULL;
+    }
+    strcpy(copyk, key);
+
+    char *copyv = malloc(strlen(value)+1);
+    if(copyv==NULL){
+        free(copyk);
+        free(node);
+        return NULL;
+    }
+    strcpy(copyv, value);
+
+    node->key = copyk;
+    node->value = copyv;
+
+    return node;
+}
+
+int kvs_st_init(kvs_skiptable_t *inst){
+
+    if(inst == NULL) return -1;
+    memset(inst, 0, sizeof(kvs_skiptable_t));
+    inst->current_max_level = 0;
+
+    kvs_st_node_t *node = sentinel_init();
+    if(node==NULL) return -1;
+
+    inst->sentinel_node = node;
+    
+
+    return 0;
+
+}
+
+
+int node_level_init(int max_table_deep){
+    int node_level = 0;
+    int i=0;
+    for(i=0;i<max_table_deep-1;i++){
+        float x = (float)rand()/RAND_MAX;
+        if(x<0.5f){
+            node_level++;
+        }else {
+            break;
+        }
+    }
+    return node_level;
+}
+
+int kvs_st_create(kvs_skiptable_t *inst, char* file_path){
+    if(inst == NULL) return -1;
+
+    if(access(file_path, F_OK) == 0){
+        printf("File Exist\n");
+
+        return -1;
+    }
+
+    int ret = kvs_st_init(inst);
+    if(ret!=0) return -1;
+    FILE *fp = fopen(file_path, "w");
+    if(fp==NULL) return -1;
+    fclose(fp);
+
+    char* log_path = file2log(file_path);
+    FILE *log = fopen(log_path, "w");
+    fclose(log);
+    return 0;
+
+}
+
+int node_insert(kvs_skiptable_t *inst, char *key, char *value){
+    if(inst==NULL||key==NULL||value==NULL) return -1;
+    kvs_st_node_t *node = node_init(key, value);
+    if(node==NULL) return -1;
+
+    int node_level = node_level_init(MAX_LEVEL);
+    if(node_level > inst->current_max_level){
+        inst->current_max_level = node_level;
+    }
+    //记录前驱结点
+    kvs_st_node_t *pre_node[MAX_LEVEL] = {0};
+    
+    kvs_st_node_t *p = inst->sentinel_node;
+    for(int i=inst->current_max_level;i>=0;i--){
+        while(p->next[i]!=NULL && strcmp(p->next[i]->key, node->key)<0){
+            p = p->next[i];
+        }
+        pre_node[i] = p;
+    }
+    //如果找到了key所在的节点, 返回1(exist)
+    if(p->next[0] != NULL && strcmp(p->next[0]->key, node->key) == 0){
+        free(node->key);
+        free(node->value);
+        free(node);
+        return 1;//遍历后找到了,节点已存在
+    }
+
+    for(int i=node_level;i>=0;i--){
+        node->next[i] = pre_node[i]->next[i];
+        pre_node[i]->next[i] = node;
+    }
+
+    return 0;
+}
+
+int kvs_st_destory(kvs_skiptable_t *inst){
+    if (inst == NULL || inst->sentinel_node == NULL) return -1;
+
+    kvs_st_node_t *node = inst->sentinel_node;
+    while (node != NULL) {
+        kvs_st_node_t *next = node->next[0];
+        free(node->key);
+        free(node->value);
+        free(node);
+        node = next;
+    }
+    inst->sentinel_node = NULL;
+    inst->current_max_level = 0;
+    return 0;
+}
+
+int kvs_st_set(kvs_skiptable_t *inst, char *key, char *value){
+    if(inst==NULL||key==NULL||value==NULL){
+        return -1;
+    }
+    return node_insert(inst, key, value);
+}
+
+kvs_st_node_t* st_search(kvs_skiptable_t *inst, char *key){
+
+    if(inst==NULL||key==NULL) return NULL;
+    int i = inst->current_max_level;
+    kvs_st_node_t *p = inst->sentinel_node;
+
+    for(i=inst->current_max_level;i>=0;i--){
+        while(p->next[i]!=NULL && strcmp(p->next[i]->key, key)<0){
+            p = p->next[i];
+        }
+    }
+    kvs_st_node_t *target = p->next[0];
+    if (target!=NULL && target->key!=NULL && (strcmp(target->key, key) == 0)){
+        return target; 
+    }
+    return NULL;
+}
+
+
+int kvs_st_delete(kvs_skiptable_t *inst, char *key){
+    if(inst==NULL||key==NULL) return -1;
+
+    kvs_st_node_t *pre_node[MAX_LEVEL] = {0};
+    int i = inst->current_max_level;
+    //记录前驱结点
+    kvs_st_node_t *p = inst->sentinel_node;
+    for(i=inst->current_max_level;i>=0;i--){
+        while(p->next[i]!=NULL && strcmp(p->next[i]->key, key)<0){
+            p = p->next[i];
+        }
+        pre_node[i] = p;
+    }
+    kvs_st_node_t *target = p->next[0];
+    if(target == NULL || strcmp(target->key, key) != 0){
+        return 1;
+    }
+    for(i=inst->current_max_level;i>=0;i--){
+        if(pre_node[i]->next[i] == target){
+            pre_node[i]->next[i] = target->next[i];
+        }
+    }
+    free(target->key);
+    free(target->value);
+    free(target);
+    return 0;
+}
+
+int kvs_st_mod(kvs_skiptable_t *inst, char *key, char *value){
+    
+    if(inst==NULL||key==NULL||value==NULL) return -1;
+
+    kvs_st_node_t *node = st_search(inst, key);
+    if(node==NULL) return 1;
+
+    char *new_value = malloc(strlen(value) + 1);
+    if (new_value == NULL) return -1;
+    strcpy(new_value, value);
+    free(node->value);
+    node->value = new_value;
+    return 0;
+
+}
+
+char* kvs_st_get(kvs_skiptable_t *inst, char *key){
+
+    if(inst==NULL||key==NULL) return NULL;
+
+    kvs_st_node_t *node = st_search(inst, key);
+    if(node==NULL){
+        return NULL;
+    }else{
+        return node->value;
+    }
+
+}
+
+int kvs_st_exist(kvs_skiptable_t *inst, char *key){
+
+    if(inst==NULL||key==NULL) return -1;
+
+    kvs_st_node_t *node = st_search(inst, key);
+    if(node==NULL){
+        return 1;
+    }
+    return 0;
+}
+
+int kvs_file_parase(char *msg, char *tokens[]){
+    if(msg == NULL || tokens == NULL) return -1;
+
+    int idx=0;
+    char *token = strtok(msg, ",");
+    while(token!=NULL){
+        //printf("idx: %d, token: %s\n",idx,token);
+        if (idx >= KVS_MAX_TROKENS) return -1;
+        tokens[idx++] = token;
+        token = strtok(NULL, ",");        
+    }
+
+    return idx;
+}
+
+//全量持久化
+#if FULL_SYNC 
+int kvs_st_load(kvs_skiptable_t *inst, char* file_path){
+    if (inst == NULL || file_path == NULL)
+        return -1;
+
+    if (kvs_st_init(inst) != 0)
+        return -1;
+
+    FILE *fp = fopen(file_path, "r");
+    if (fp == NULL)
+        return -1;
+
+    kvs_st_node_t *p = inst->sentinel_node;
+    if(p==NULL){
+        fclose(fp);
+        printf("list no exist\n");
+        return -1;
+    }
+    char *buf = NULL;
+    size_t capacity = 0;
+    ssize_t line_len;
+    while((line_len = getline(&buf, &capacity, fp)) != -1){
+        char *tokens[KVS_MAX_TROKENS] = {0};
+        int count = kvs_file_parase(buf, tokens);
+        if(count < 2) {
+            printf("invalid csv line: %s\n", buf);
+            free(buf);
+            fclose(fp);
+            printf("kvs_file_parase\n");
+            return -1;
+        }
+        char *key = tokens[0];
+        char *value = tokens[1];
+        value[strcspn(value, "\r\n")] = '\0';
+        int ret = kvs_st_set(inst, key, value);
+        if(ret!=0){
+            printf("kvs_st_set\n");
+            free(buf);
+            fclose(fp);
+            return -1;
+        }
+    }
+    free(buf);
+    if (ferror(fp)) {
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+    return 0;
+}
+
+int kvs_st_save(kvs_skiptable_t *inst, char* file_path){
+
+    if(inst==NULL||file_path==NULL) return -1;
+
+    FILE *fp = fopen(file_path, "w+");
+    if(fp==NULL){
+        printf("fopen failed");
+        return -1;
+    }
+
+    kvs_st_node_t *p = inst->sentinel_node;
+    if(p==NULL){
+        fclose(fp);
+        printf("list no exist\n");
+        return -1;
+    }
+    while(p->next[0]!=NULL){
+        fprintf(fp, "%s,%s\r\n", p->next[0]->key, p->next[0]->value);
+        p=p->next[0];
+    }
+    int ret = fflush(fp);
+    if(ret!=0){
+        fclose(fp);
+        printf("fflush failed\n");
+        return -1;
+    }
+    fclose(fp);
+    return 0;
+}
+
+#endif
+
+#if DELTA_SYNC 
+
+static int replay_log_line(kvs_skiptable_t *inst, char *line)
+{
+    char *tokens[4] = {0};
+    int count = kvs_split_token(line, tokens);
+
+    if (count <= 0)
+        return -1;
+
+    if (strcmp(tokens[0], "SSET") == 0 && count >= 3)
+        return kvs_st_set(inst, tokens[1], tokens[2]);
+
+    if (strcmp(tokens[0], "SDEL") == 0 && count >= 2)
+        return kvs_st_delete(inst, tokens[1]);
+
+    if (strcmp(tokens[0], "SMOD") == 0 && count >= 3)
+        return kvs_st_mod(inst, tokens[1], tokens[2]);
+
+    return -1;
+}
+
+
+int kvs_st_load(kvs_skiptable_t *inst, char *file_path)
+{
+    
+    if (inst == NULL || file_path == NULL)
+        return -1;
+
+    if (kvs_st_init(inst) != 0)
+        return -1;
+
+    FILE *fp = fopen(file_path, "r");
+    if (fp == NULL)
+        return -1;
+
+    char buf[128];
+    
+    while (fgets(buf, sizeof(buf), fp) != NULL) {
+        char *comma = strchr(buf, ',');
+        if (comma == NULL)
+            continue;
+
+        *comma = '\0';
+
+        char *key = buf;
+
+        char *value = comma + 1;
+
+        value[strcspn(value, "\r\n")] = '\0';
+
+        if (kvs_st_set(inst, key, value) != 0) {
+            fclose(fp);
+            return -1;
+        }
+    }
+
+    fclose(fp);
+    
+    char *log_path = file2log(file_path);
+    if (log_path == NULL)
+        return -1;
+
+    FILE *log;
+    if(access(log_path, F_OK) != 0){
+        log = fopen(log_path, "w");
+        if (log == NULL) {
+            free(log_path);
+            return -1; 
+        }
+    }else{
+        log = fopen(log_path, "r");
+        if (log == NULL) {
+            free(log_path);
+            return -1; 
+        }
+    }
+
+    while (fgets(buf, sizeof(buf), log) != NULL) {
+        buf[strcspn(buf, "\r\n")] = '\0';
+
+        if (replay_log_line(inst, buf) != 0) {
+            fclose(log);
+            free(log_path);
+            return -1;
+        }
+    }
+
+    fclose(log);
+
+    return 0;
+}
+
+int kvs_st_save(kvs_skiptable_t *inst, char* file_path){
+
+    if(inst==NULL||file_path==NULL) return -1;
+
+    char *log_path = file2log(file_path);
+
+    if(log_path == NULL||access(log_path, F_OK) != 0) {
+        return -1;
+    }
+
+    FILE *log = fopen(log_path, "r+");
+    long lines = 0;
+    int ch;
+    while ((ch = fgetc(log)) != EOF)
+    {
+        if (ch == '\n')
+            lines++;
+    }
+    fclose(log);
+    if(lines < 10000){
+        return 0;
+    }else{
+        FILE *fp = fopen(file_path, "w+");
+        if(fp==NULL){
+            printf("fopen failed");
+            return -1;
+        }
+
+        kvs_st_node_t *p = inst->sentinel_node;
+        if(p==NULL){
+            fclose(fp);
+            printf("list no exist\n");
+            return -1;
+        }
+        while(p->next[0]!=NULL){
+            fprintf(fp, "%s,%s\r\n", p->next[0]->key, p->next[0]->value);
+            p=p->next[0];
+        }
+        int ret = fflush(fp);
+        if(ret!=0){
+            fclose(fp);
+            printf("fflush failed\n");
+            return -1;
+        }
+        log = fopen(log_path, "w");
+        if (log == NULL)
+        {
+            perror("fopen failed");
+            return -1;
+        }
+        fclose(log);
+        fclose(fp);
+        return 0;
+    }
+
+}
+#endif
+
+
+
+
+
+
+
+#if 0
+int main(int argc, char*argv[]){
+
+    srand((unsigned int)time(NULL));
+
+    int ret = st_create(&global_skiptable);
+
+    if(ret!=0){
+        printf("st_create");
+        return -1;
+    }
+    char *key="hjz";
+    char *value="187";
+    kvs_st_node_t *node= st_get(&global_skiptable,key);
+    if(node==NULL){
+        printf("1.st_get->PASS\n");
+    }
+
+    ret = st_set(&global_skiptable,key,value);
+    if(ret==0){
+    printf("2.st_set->PASS\n");
+    }   
+    node= st_get(&global_skiptable,key);
+    if(strcmp(node->key, key) == 0){
+        printf("3.value:%s, st_get->PASS\n",node->value);
+    }
+
+
+    return 0;
+
+
+
+}
+#endif
+
+#endif

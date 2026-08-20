@@ -1,0 +1,11 @@
+CC = gcc -DROLE_MASTER=0
+TARGET = kvstore_s
+SRCS =  ./src/mempool.c ./src/kvstore.c ./src/network/reactor.c ./src/network/proactor.c ./src/network/ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/skiptable.c ./src/wal.c ./src/tools/mem_tracker.c
+INC = -I NtyCo/core
+LIBS = -L NtyCo -lntyco -luring
+
+all: 
+	$(CC) $(SRCS) -o $(TARGET) $(INC) $(LIBS)
+
+clean: 
+	rm -rf kvstore_s

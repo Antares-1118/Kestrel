@@ -1,0 +1,75 @@
+--- skiptable.c.before
++++ skiptable.c.after
+@@ node_init(char *key, char *value)
+-    memset(copyk, 0, strlen(key)+1);
+-    strncpy(copyk, key, strlen(key)+1);
++    strcpy(copyk, key);
+ 
+-    memset(copyv, 0, strlen(value)+1);
+-    strncpy(copyv, value, strlen(value)+1);
++    strcpy(copyv, value);
+ 
+@@ st_destory(skiptable_t *inst)
+ int st_destory(skiptable_t *inst){
+-    
+-
+-
++    if (inst == NULL || inst->sentinel_node == NULL) return -1;
++
++    st_node_t *node = inst->sentinel_node;
++    while (node != NULL) {
++        st_node_t *next = node->next[0];
++        free(node->key);
++        free(node->value);
++        free(node);
++        node = next;
++    }
++    inst->sentinel_node = NULL;
++    inst->current_max_level = 0;
++    return 0;
+ }
+ 
+@@ st_set(skiptable_t *inst, char *key, char *value)
+ int st_set(skiptable_t *inst, char *key, char *value){
+     if(inst==NULL||key==NULL||value==NULL){
+         return -1;
+     }
+-    st_node_t *node = node_init(key, value);
+-    int ret = node_insert(inst, key, value);
+-
+-    return ret;
++    return node_insert(inst, key, value);
+ }
+ 
+@@ st_get(skiptable_t *inst, char *key)
+-    // Record predecessor nodes
+-    st_node_t *pre_node[MAX_LEVEL] = {0};
+     st_node_t *p = inst->sentinel_node;
+ 
+     for(i=inst->current_max_level;i>=0;i--){
+         while(p->next[i]!=NULL && strcmp(p->next[i]->key, key)<0){
+             p = p->next[i];
+         }
+-        pre_node[i] = p;
+     }
+ 
+@@ st_del(skiptable_t *inst, char *key)
+     st_node_t *target = p->next[0];
+-    if(target == NULL){
++    if(target == NULL || strcmp(target->key, key) != 0){
+         return -1;
+     }
+ 
+@@ st_mod(skiptable_t *inst, char *key, char *value)
+-    if(inst==NULL||key==NULL||value) return -1;
++    if(inst==NULL||key==NULL||value==NULL) return -1;
+ 
+     st_node_t *node = st_get(inst, key);
+     if(node==NULL) return 1;
+ 
+-    node->value = value;
++    char *new_value = malloc(strlen(value) + 1);
++    if (new_value == NULL) return -1;
++    strcpy(new_value, value);
++    free(node->value);
++    node->value = new_value;
