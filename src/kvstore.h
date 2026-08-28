@@ -154,8 +154,12 @@ int mem_destroy();
 #if ENABLE_SKIPTABLE
 
 #define MAX_LEVEL 	8
+#ifndef FULL_SYNC
 #define FULL_SYNC 	1
+#endif
+#ifndef DELTA_SYNC
 #define DELTA_SYNC  0
+#endif
 typedef struct st_node_s{
     char *key;
     char *value;

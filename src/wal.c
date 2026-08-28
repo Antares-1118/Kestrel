@@ -20,7 +20,7 @@ char *file2tmplog(const char *path){
     }
     //
     size_t res_len = strlen(copy);
-    char *result = mem_alloc(res_len + 5);
+    char *result = mem_alloc(res_len + 9);
     sprintf(result, "%s_tmp.log", copy);
     mem_free(copy);
     return result;
@@ -88,81 +88,20 @@ char *get_wal(char *log_name){
     }
 }
 
-int wal_write(char *log_path, char *buf){
-    
-    if(log_path==NULL||buf==NULL) return -1;
-    FILE* fp =fopen(log_path, "a+");
-    if(fp==NULL) return -1;
-    
-    int len = strlen(buf);
-    char *p;
-    p = malloc(len);
-    memset(p, 0, len);
-    int tmp = 0;
-    int start = 0;
-    for(int end=0;end<len;end++){
-        unsigned char ch = buf[end];
-        if(ch == 0x0D){
-            memcpy(p+tmp, buf+start, end-start);
-            start = end + 1;
-            tmp = tmp + end - start;
-            char* p_ = realloc(p, len+1);
-            if(p_ == NULL){
-                perror("realloc failed");
-                return -1;
-            }
-            p = p_;
-            p[tmp]='\\';
-            p[tmp+1]='r';
-            tmp+=2;
-        }else if(ch == 0x0A){
-            memcpy(p+tmp, buf+start, end-start);
-            start = end + 1;
-            tmp = tmp + end - start;
-            char* p_ = realloc(p, len+1);
-            if(p_ == NULL){
-                perror("realloc failed");
-                return -1;
-            }
-            p = p_;
-            p[tmp]='\\';
-            p[tmp+1]='n';
-            tmp+=2;
-        }else if(ch == 0x5C){
-            memcpy(p+tmp, buf+start, end-start);
-            start = end + 1;
-            tmp = tmp + end - start;
-            char* p_ = realloc(p, len+1);
-            if(p_ == NULL){
-                perror("realloc failed");
-                return -1;
-            }
-            p = p_;
-            p[tmp]='\\';
-            p[tmp+1]='\\';
-            tmp+=2;
-        }else if(ch == 0x09){
-            memcpy(p+tmp, buf+start, end-start);
-            start = end + 1;
-            tmp = tmp + end - start;
-            char* p_ = realloc(p, len+1);
-            if(p_ == NULL){
-                perror("realloc failed");
-                return -1;
-            }
-            p = p_;
-            p[tmp]='\\';
-            p[tmp+1]='t';
-            tmp+=2;
-        }else{
+int wal_write(const char *log_path, const char *buf, size_t len){
+      if (log_path == NULL || buf == NULL)
+          return -1;
 
-        }
-    }
-    int ret = fprintf(fp, "%s", buf);
-    if(ret < 0)return -1;
-    fclose(fp);
-    mem_free(p);
-    return 0;
+      FILE *fp = fopen(log_path, "ab");
+      if (fp == NULL)
+          return -1;
+
+      size_t written = fwrite(buf, 1, len, fp);
+
+      if (fclose(fp) != 0)
+          return -1;
+
+      return written == len ? 0 : -1;
 }
 
 int wal_close(FILE *fp){

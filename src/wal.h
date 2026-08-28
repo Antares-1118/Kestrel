@@ -19,7 +19,7 @@ char* init_wal(char* wal_name);
 
 char *get_wal(char *log_name);
 
-int wal_write(char *log_path, char *buf);
+int wal_write(const char *log_path, const char *buf, size_t len);
 
 int wal_close(FILE *fp);
 

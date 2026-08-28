@@ -267,9 +267,9 @@ void m_server(void *arg) {
 	while (1) {
 		socklen_t len = sizeof(struct sockaddr_in);
 		slave_fd = accept(fd, (struct sockaddr*)&remote, &len);
-		char response[1024]={0};
 		if(cur_state == STATE_WORK){
 			len = strlen(file_path);
+			char response[strlen(file_path)];
 			strncpy(response, file_path, len);
 			int ret = send(slave_fd, response, len, 0);
 			ret = recv(slave_fd, response, sizeof(response), 0);

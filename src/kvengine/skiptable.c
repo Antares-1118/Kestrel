@@ -280,51 +280,162 @@ int kvs_file_parase(char *msg, char *tokens[]){
     return idx;
 }
 
-//全量持久化
-#if FULL_SYNC 
-int kvs_st_load(kvs_skiptable_t *inst, char* file_path){
-    if (inst == NULL || file_path == NULL)
-        return -1;
-
-    if (kvs_st_init(inst) != 0)
-        return -1;
-
+static int load_snapshot(kvs_skiptable_t *inst, const char *file_path)
+{
     FILE *fp = fopen(file_path, "r");
-    if (fp == NULL)
-        return -1;
-
-    kvs_st_node_t *p = inst->sentinel_node;
-    if(p==NULL){
-        fclose(fp);
-        printf("list no exist\n");
-        return -1;
-    }
     char *buf = NULL;
     size_t capacity = 0;
     ssize_t line_len;
+
+    if(fp == NULL) return -1;
+
     while((line_len = getline(&buf, &capacity, fp)) != -1){
-        size_t consumed;
-        resp_request_t request;
-        int ret = resp_decode_request(buf, capacity, 
-            &request, &consumed);
-        if(ret < 0) return -1;
-        char *key = request.argv[0];
-        char *value = request.argv[1];
-        ret = kvs_st_set(inst, key, value);
-        if(ret!=0){
-            printf("kvs_st_set\n");
+        char *comma = strchr(buf, ',');
+        if(comma == NULL) continue;
+
+        *comma = '\0';
+        char *key = buf;
+        char *value = comma + 1;
+        value[strcspn(value, "\r\n")] = '\0';
+
+        if(kvs_st_set(inst, key, value) != 0){
             free(buf);
             fclose(fp);
             return -1;
         }
     }
+
     free(buf);
-    if (ferror(fp)) {
+    if(ferror(fp)){
         fclose(fp);
         return -1;
     }
     fclose(fp);
     return 0;
+}
+
+static int replay_request(kvs_skiptable_t *inst, resp_request_t *request)
+{
+    if(request->argc == 3 && strcmp(request->argv[0], "SET") == 0){
+        int ret = kvs_st_set(inst, request->argv[1], request->argv[2]);
+        return ret == 1 ? 0 : ret;
+    }
+
+    if(request->argc == 2 && strcmp(request->argv[0], "DEL") == 0){
+        int ret = kvs_st_delete(inst, request->argv[1]);
+        return ret == 1 ? 0 : ret;
+    }
+
+    if(request->argc == 3 && strcmp(request->argv[0], "MOD") == 0){
+        int ret = kvs_st_mod(inst, request->argv[1], request->argv[2]);
+        return ret == 1 ? 0 : ret;
+    }
+
+    return -1;
+}
+
+static int replay_resp_log(kvs_skiptable_t *inst, const char *log_path)
+{
+    FILE *fp;
+    char *buf;
+    long file_len;
+    size_t offset = 0;
+
+    if(log_path == NULL || access(log_path, F_OK) != 0)
+        return 0;
+
+    fp = fopen(log_path, "rb");
+    if(fp == NULL) return -1;
+
+    if(fseek(fp, 0, SEEK_END) != 0){
+        fclose(fp);
+        return -1;
+    }
+    file_len = ftell(fp);
+    if(file_len < 0){
+        fclose(fp);
+        return -1;
+    }
+    rewind(fp);
+
+    if(file_len == 0){
+        fclose(fp);
+        return 0;
+    }
+
+    buf = malloc((size_t)file_len);
+    if(buf == NULL){
+        fclose(fp);
+        return -1;
+    }
+
+    if(fread(buf, 1, (size_t)file_len, fp) != (size_t)file_len){
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+
+    while(offset < (size_t)file_len){
+        resp_request_t request = {0};
+        size_t consumed = 0;
+        int ret = resp_decode_request(buf + offset,
+                                      (size_t)file_len - offset,
+                                      &request, &consumed);
+
+        if(ret != RESP_COMPLETE || consumed == 0){
+            resp_request_free(&request);
+            free(buf);
+            return -1;
+        }
+
+        ret = replay_request(inst, &request);
+        offset += consumed;
+        resp_request_free(&request);
+
+        if(ret != 0){
+            free(buf);
+            return -1;
+        }
+    }
+
+    free(buf);
+    return 0;
+}
+
+static int load_snapshot_and_logs(kvs_skiptable_t *inst, char *file_path)
+{
+    char *log_path;
+    char *tmplog_path;
+    int ret;
+
+    if(inst == NULL || file_path == NULL) return -1;
+    if(kvs_st_init(inst) != 0) return -1;
+
+    ret = load_snapshot(inst, file_path);
+    if(ret != 0) return -1;
+
+    log_path = file2log(file_path);
+    tmplog_path = file2tmplog(file_path);
+    if(log_path == NULL || tmplog_path == NULL){
+        if(log_path != NULL) mem_free(log_path);
+        if(tmplog_path != NULL) mem_free(tmplog_path);
+        return -1;
+    }
+
+    ret = replay_resp_log(inst, log_path);
+    if(ret == 0)
+        ret = replay_resp_log(inst, tmplog_path);
+
+    mem_free(log_path);
+    mem_free(tmplog_path);
+    return ret;
+}
+
+//全量持久化
+#if FULL_SYNC
+int kvs_st_load(kvs_skiptable_t *inst, char* file_path){
+    return load_snapshot_and_logs(inst, file_path);
 }
 
 int kvs_st_save(kvs_skiptable_t *inst, char* file_path){
@@ -359,127 +470,10 @@ int kvs_st_save(kvs_skiptable_t *inst, char* file_path){
 
 #endif
 
-#if DELTA_SYNC 
-
-static int replay_log_line(kvs_skiptable_t *inst, char *line)
-{
-    char *tokens[4] = {0};
-    size_t consumed;
-    resp_request_t request;
-    int ret = resp_decode_request(buf, capacity, 
-        request, consumed);
-    if(ret < 0) return -1;
-
-    if (count <= 0)
-        return -1;
-
-    if (strcmp(tokens[0], "SSET") == 0 && count >= 3)
-        return kvs_st_set(inst, request->argv[1], request->argv[2]);
-
-    if (strcmp(tokens[0], "SDEL") == 0 && count >= 2)
-        return kvs_st_delete(inst, request->argv[1]);
-
-    if (strcmp(tokens[0], "SMOD") == 0 && count >= 3)
-        return kvs_st_mod(inst, request->argv[1], request->argv[2]);
-
-    return -1;
-}
-
-
+#if DELTA_SYNC
 int kvs_st_load(kvs_skiptable_t *inst, char *file_path)
 {
-    
-    if (inst == NULL || file_path == NULL)
-        return -1;
-
-    if (kvs_st_init(inst) != 0)
-        return -1;
-
-    FILE *fp = fopen(file_path, "r");
-    if (fp == NULL)
-        return -1;
-
-    char *buf = NULL;
-    size_t capacity = 0;
-    ssize_t line_len;
-    
-    while ((line_len = getline(&buf, &capacity, fp)) != -1) {
-
-        char *comma = strchr(buf, ',');
-        if (comma == NULL)
-            continue;
-
-        *comma = '\0';
-
-        char *key = buf;
-
-        char *value = comma + 1;
-
-        value[strcspn(value, "\r\n")] = '\0';
-
-        if (kvs_st_set(inst, key, value) != 0) {
-            free(buf);
-            fclose(fp);
-            return -1;
-        }
-    }
-
-    if (ferror(fp)) {
-        free(buf);
-        fclose(fp);
-        return -1;
-    }
-    fclose(fp);
-    
-    char *log_path = file2log(file_path);
-    if (log_path == NULL) {
-        free(buf);
-        return -1;
-    }
-
-    FILE *log;
-    if(access(log_path, F_OK) != 0){
-        log = fopen(log_path, "w");
-        if (log == NULL) {
-            free(buf);
-            free(log_path);
-            return -1; 
-        }
-    }else{
-        log = fopen(log_path, "r");
-        if (log == NULL) {
-            free(buf);
-            free(log_path);
-            return -1; 
-        }
-    }
-
-    while ((line_len = getline(&buf, &capacity, log)) != -1) {
-        size_t consumed;
-        resp_request_t request;
-        int ret = resp_decode_request(buf, capacity, 
-            request, consumed);
-        if(ret < 0) return -1;
-
-        if (replay_log_line(inst, buf) != 0) {
-            free(buf);
-            fclose(log);
-            free(log_path);
-            return -1;
-        }
-    }
-
-    if (ferror(log)) {
-        free(buf);
-        fclose(log);
-        free(log_path);
-        return -1;
-    }
-    free(buf);
-    fclose(log);
-    free(log_path);
-
-    return 0;
+    return load_snapshot_and_logs(inst, file_path);
 }
 
 int kvs_st_save(kvs_skiptable_t *inst, char* file_path){

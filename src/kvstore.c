@@ -429,10 +429,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             char sync_response[1024] = {0};
             int sync_ret = kvs_psync(slave_fd, log_path, sync_response,
                                      sizeof(sync_response));
-		    if(sync_ret==0) break;
+		    if(sync_ret==0) return -1;
 		    sync_ret = kvs_psync(slave_fd, tmplog_path, sync_response,
                                  sizeof(sync_response));
-		    if(sync_ret==0) break;
+		    if(sync_ret==0) return -1;
 
             if(ret == 0){
                 mem_free(file_path);
@@ -494,7 +494,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 char *encoded = NULL;
                 size_t encoded_len = 0;
                 ret = resp_encode_stream(request, &encoded, &encoded_len);
-                ret = wal_write(tmplog_path, encoded);
+                ret = wal_write(tmplog_path, encoded, encoded_len);
                 length = sprintf(response, "+OK\r\n");
             }
             else{
@@ -529,7 +529,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 char *encoded = NULL;
                 size_t encoded_len = 0;
                 ret = resp_encode_stream(request, &encoded, &encoded_len);
-                ret = wal_write(tmplog_path, encoded);
+                ret = wal_write(tmplog_path, encoded, encoded_len);
                 length = sprintf(response, "+OK\r\n");
             }
             else{
@@ -550,7 +550,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 char *encoded = NULL;
                 size_t encoded_len = 0;
                 ret = resp_encode_stream(request, &encoded, &encoded_len);
-                ret = wal_write(tmplog_path, encoded);
+                ret = wal_write(tmplog_path, encoded, encoded_len);
                 length = sprintf(response, "+OK\r\n");
             }
             else{
