@@ -135,7 +135,7 @@ static mem_page_t *page_create(free_list_t *list, mem_pool_t *pool,
 
 static void* free_list_get(free_list_t *list, size_t size){
 /*
-计算对齐后需要分配的空间->遍历节点寻找适合分配空间的节点并分配出去->更新空闲链表
+计算对齐后需要分配的空间(PAGE_SIZE的整数倍)->遍历节点寻找适合分配空间的节点并分配出去->更新空闲链表
 */
     if(list==NULL || size==0) return NULL;
     if(size > SIZE_MAX - (PAGE_SIZE - 1)) return NULL;
@@ -349,7 +349,7 @@ static int mem_free_ctx(free_list_t *list, mem_pool_t *pool, void *ptr)
 
             char *block = ptr;
 
-            if (block < page->mem ||
+            if (block < page->mem ||                        //判断在哪一个二级链表中
                 block >= page->mem + PAGE_SIZE) {
                 link = &page->next;
                 continue;

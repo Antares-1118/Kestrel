@@ -1,0 +1,398 @@
+#include "kvstore.h"
+#include <string.h>
+#include <stdio.h>
+#include "kvs_resp.h"
+#include <stdlib.h>
+
+#define RESP_MAX_ARGS       1024
+#define RESP_MAX_BULK_SIZE  (1024 * 1024)
+#define RESP_MAX_MESSAGE    (4 * 1024 * 1024)
+
+extern resp_request_t state;
+extern int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t* request);
+extern size_t kvs_response_capacity(char **tokens, int count, int msg_length);
+
+
+/*协议解析示例
+  SSET "my key" "hello world"
+  *3\r\n$4\r\nSSET\r\n$6\r\nmy key\r\n$11\r\nhello world\r\n
+*/
+
+
+char* substr_ptr(const char *start, const char *end)
+{
+    if (start == NULL || end == NULL || end < start) {
+        return NULL;
+    }
+    // 计算字节长度
+    size_t len = (size_t)(end - start);
+
+    char *res = (char*)malloc(len + 1); // +1存'\0'
+    if (res == NULL) {
+        return NULL;
+    }
+
+    memcpy(res, start, len);
+    res[len] = '\0'; // 补字符串结束符
+    return res;
+}
+
+
+int resp_encode_request(const char *cmd, resp_request_t *request)
+{
+    const char *starts[RESP_MAX_ARGS];
+    const char *ends[RESP_MAX_ARGS];
+    size_t lengths[RESP_MAX_ARGS];
+    const char *p;
+    int argc = 0;
+
+    if (cmd == NULL || request == NULL)
+        return -1;
+
+    request->argc = 0;
+    request->argv = NULL;
+    request->argv_len = NULL;
+
+    p = cmd;
+
+    //记录参数范围，并计算转义后的实际长度。
+
+    while (*p != '\0') {
+        const char *start;
+        const char *end;
+        size_t decoded_len = 0;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+
+        if (*p == '\0')
+            break;
+
+        if (argc >= RESP_MAX_ARGS)
+            return -1;
+
+        if (*p == '"') {
+            p++;
+            start = p;
+
+            while (*p != '\0') {
+                // \" 在最终参数中只占一个字符。
+
+                if (*p == '\\' && p[1] == '"') {
+                    decoded_len++;
+                    p += 2;
+                    continue;
+                }
+
+                if (*p == '"')
+                    break;
+
+                decoded_len++;
+                p++;
+            }
+
+            if (*p != '"')
+                return -1; // 引号未闭合
+
+            end = p;
+            p++; // 跳过结束引号
+
+            //引号结束后只允许空格或字符串结束。
+
+            if (*p != '\0' &&
+                *p != ' ' &&
+                *p != '\t') {
+                return -1;
+            }
+        } else {
+            start = p;
+
+            while (*p != '\0' &&
+                    *p != ' ' &&
+                    *p != '\t') {
+                decoded_len++;
+                p++;
+            }
+
+            end = p;
+        }
+
+        starts[argc] = start;
+        ends[argc] = end;
+        lengths[argc] = decoded_len;
+        argc++;
+    }
+
+    if (argc == 0)
+        return -1;
+
+    request->argv =
+        mem_alloc(sizeof(char *) * (size_t)argc);
+
+    if (request->argv == NULL)
+        return -2;
+
+    request->argv_len =
+        mem_alloc(sizeof(size_t) * (size_t)argc);
+
+    if (request->argv_len == NULL) {
+        mem_free(request->argv);
+        request->argv = NULL;
+        return -2;
+    }
+
+    request->argc = argc;
+
+    for (int i = 0; i < argc; i++) {
+        request->argv[i] = NULL;
+        request->argv_len[i] = lengths[i];
+    }
+
+    //第二遍：复制参数，同时把 \" 转换成 "。
+
+    for (int i = 0; i < argc; i++) {
+        const char *src = starts[i];
+        char *dst;
+
+        request->argv[i] = mem_alloc(request->argv_len[i] + 1);
+
+        if (request->argv[i] == NULL) {
+            resp_request_free(request);
+            return -2;
+        }
+
+        dst = request->argv[i];
+
+        while (src < ends[i]) {
+            if (*src == '\\' &&
+                src + 1 < ends[i] &&
+                src[1] == '"') {
+                *dst++ = '"';
+                src += 2;
+            } else {
+                *dst++ = *src++;
+            }
+        }
+
+        *dst = '\0';
+    }
+
+    return 0;
+}
+
+
+
+int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request, size_t *consumed){//接收缓冲区, buf中有效字节, 数解析后的resp_request_t, resp_request_t占用字节数
+    
+    int p = 0;
+    request->argv = NULL;
+    request->argv_len = NULL;
+
+    size_t parse_result = 0;
+
+    if(buf[p] == '*' && (p+1) < buf_len){
+        int start = p;
+        while(!(buf[p] == '\r' && buf[p + 1] == '\n')){
+            if (p + 1 >= buf_len)
+                return -1;
+
+            if (buf[p] == '\r' && buf[p + 1] == '\n')
+                break;
+
+            p++;
+        }
+        int len = p - start -1;
+        char tmp_buf[len+1];
+        memcpy(tmp_buf, buf+1, len);
+        tmp_buf[len] = '\0';
+        char *endptr;
+        unsigned long ul_val = strtoul(tmp_buf, &endptr, 10);
+        request->argc = (size_t)ul_val;
+        if(request->argc > RESP_MAX_ARGS){
+            return 2;
+        }
+        if((p+2)<=buf_len){
+            p+=2;
+        }else{
+            return -1;
+        }
+        
+    }else{
+        return -1;
+    }
+    
+    request->argv = (char**)mem_alloc(sizeof(char*) * request->argc);
+    if (request->argv == NULL) {
+        return 1;
+    }
+    for(int i = 0; i < request->argc; i++){
+        request->argv[i] = NULL;
+    }
+
+    request->argv_len = mem_alloc(sizeof(size_t) * request->argc);
+    if (request->argv_len == 0) {
+        return -2;
+    }
+    for(int i = 0; i < request->argc; i++){
+        request->argv_len[i] = 0;
+    }
+
+    for(int i=0;i<request->argc;i++){
+        if(buf[p] == '$' && (p+1)<=buf_len){
+            int start = p;
+            while(!(buf[p] == '\r' && buf[p + 1] == '\n')){
+                if (p + 1 >= buf_len)
+                    return -1;
+
+                if (buf[p] == '\r' && buf[p + 1] == '\n')
+                    break;
+
+                p++;
+            }
+            int len = p - start - 1;
+            char tmp_buf[len+1];
+            memcpy(tmp_buf, buf + start + 1, len);
+            tmp_buf[len] = '\0';
+            char *endptr;
+            unsigned long ul_val = strtoul(tmp_buf, &endptr, 10);
+            request->argv_len[i] = (size_t)ul_val;
+            if((p+2)<buf_len){
+                p+=2;
+            }else{
+                return -1;
+            }
+            request->argv[i] = mem_alloc(request->argv_len[i] + 1);
+            if (request->argv[i] == NULL) return -2;
+            memcpy(request->argv[i], buf + p, request->argv_len[i]);
+            request->argv[i][request->argv_len[i]] = '\0';
+            p += request->argv_len[i];
+            if (p + 2 > buf_len ||
+                buf[p] != '\r' || buf[p + 1] != '\n')
+                return -1;
+            p += 2;
+        }else{
+            return -1;
+        }        
+    }
+    *consumed = p;
+    return 0;
+}
+
+void resp_request_free(resp_request_t *request)
+{
+    if (request == NULL)
+        return;
+
+    if (request->argv != NULL) {
+        for (int i = 0; i < request->argc; i++) {
+            if (request->argv[i] != NULL)
+                mem_free(request->argv[i]);
+        }
+        mem_free(request->argv);
+    }
+
+    if (request->argv_len != NULL)
+        mem_free(request->argv_len);
+
+    request->argc = 0;
+    request->argv = NULL;
+    request->argv_len = NULL;
+}
+/*
+int execute_request(resp_request_t *request, char **response){
+
+	if(request==NULL||response==NULL) return -1;
+    char *tokens[request->argc];
+	size_t request_len=0;
+	for(size_t i=0;i<request->argc;i++){
+		tokens[i] = request->argv[i];
+		request_len += request->argv_len[i]+1;
+	}
+	size_t capacity = kvs_response_capacity(tokens, request->argc, request_len);
+	*response = mem_alloc(capacity);
+    if (*response == NULL) {
+        return -1;
+    }
+	memset(*response, 0, capacity);
+	int ret = kvs_filter_protocol(tokens, request->argc, *response, request);
+	return ret;
+}*/
+
+int resp_encode_stream(const resp_request_t *request, char **out_buf, size_t *out_len)
+{
+    size_t total_len;
+    char number_buf[32];
+    char *encoded;
+    char *p;
+    int header_len;
+
+    if (request == NULL || out_buf == NULL || out_len == NULL ||
+        request->argc < 0 ||
+        (request->argc > 0 &&
+         (request->argv == NULL || request->argv_len == NULL))) {
+        return -1;
+    }
+
+    *out_buf = NULL;
+    *out_len = 0;
+
+    header_len = snprintf(number_buf, sizeof(number_buf),
+                          "*%d\r\n", request->argc);
+    if (header_len < 0 || (size_t)header_len >= sizeof(number_buf)) {
+        return -1;
+    }
+    total_len = (size_t)header_len;
+
+    for (int i = 0; i < request->argc; i++) {
+        size_t arg_len = request->argv_len[i];
+        int bulk_header_len;
+
+        if (request->argv[i] == NULL && arg_len != 0) {
+            return -1;
+        }
+
+        bulk_header_len = snprintf(number_buf, sizeof(number_buf),
+                                   "$%zu\r\n", arg_len);
+        if (bulk_header_len < 0 ||
+            (size_t)bulk_header_len >= sizeof(number_buf)) {
+            return -1;
+        }
+
+        if (total_len > (size_t)-1 - (size_t)bulk_header_len ||
+            total_len + (size_t)bulk_header_len > (size_t)-1 - arg_len ||
+            total_len + (size_t)bulk_header_len + arg_len > (size_t)-1 - 2) {
+            return -1;
+        }
+        total_len += (size_t)bulk_header_len + arg_len + 2;
+    }
+
+    if (total_len == (size_t)-1) {
+        return -1;
+    }
+
+    encoded = mem_alloc(total_len + 1);
+    if (encoded == NULL) {
+        return -2;
+    }
+
+    p = encoded;
+    p += snprintf(p, total_len + 1, "*%d\r\n", request->argc);
+
+    for (int i = 0; i < request->argc; i++) {
+        size_t arg_len = request->argv_len[i];
+        size_t remaining = total_len - (size_t)(p - encoded) + 1;
+
+        p += snprintf(p, remaining, "$%zu\r\n", arg_len);
+        if (arg_len > 0) {
+            memcpy(p, request->argv[i], arg_len);
+            p += arg_len;
+        }
+        memcpy(p, "\r\n", 2);
+        p += 2;
+    }
+
+    encoded[total_len] = '\0';
+    *out_buf = encoded;
+    *out_len = total_len;
+    return 0;
+}

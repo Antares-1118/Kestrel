@@ -93,9 +93,75 @@ int wal_write(char *log_path, char *buf){
     if(log_path==NULL||buf==NULL) return -1;
     FILE* fp =fopen(log_path, "a+");
     if(fp==NULL) return -1;
+    
+    int len = strlen(buf);
+    char *p;
+    p = malloc(len);
+    memset(p, 0, len);
+    int tmp = 0;
+    int start = 0;
+    for(int end=0;end<len;end++){
+        unsigned char ch = buf[end];
+        if(ch == 0x0D){
+            memcpy(p+tmp, buf+start, end-start);
+            start = end + 1;
+            tmp = tmp + end - start;
+            char* p_ = realloc(p, len+1);
+            if(p_ == NULL){
+                perror("realloc failed");
+                return -1;
+            }
+            p = p_;
+            p[tmp]='\\';
+            p[tmp+1]='r';
+            tmp+=2;
+        }else if(ch == 0x0A){
+            memcpy(p+tmp, buf+start, end-start);
+            start = end + 1;
+            tmp = tmp + end - start;
+            char* p_ = realloc(p, len+1);
+            if(p_ == NULL){
+                perror("realloc failed");
+                return -1;
+            }
+            p = p_;
+            p[tmp]='\\';
+            p[tmp+1]='n';
+            tmp+=2;
+        }else if(ch == 0x5C){
+            memcpy(p+tmp, buf+start, end-start);
+            start = end + 1;
+            tmp = tmp + end - start;
+            char* p_ = realloc(p, len+1);
+            if(p_ == NULL){
+                perror("realloc failed");
+                return -1;
+            }
+            p = p_;
+            p[tmp]='\\';
+            p[tmp+1]='\\';
+            tmp+=2;
+        }else if(ch == 0x09){
+            memcpy(p+tmp, buf+start, end-start);
+            start = end + 1;
+            tmp = tmp + end - start;
+            char* p_ = realloc(p, len+1);
+            if(p_ == NULL){
+                perror("realloc failed");
+                return -1;
+            }
+            p = p_;
+            p[tmp]='\\';
+            p[tmp+1]='t';
+            tmp+=2;
+        }else{
+
+        }
+    }
     int ret = fprintf(fp, "%s", buf);
     if(ret < 0)return -1;
     fclose(fp);
+    mem_free(p);
     return 0;
 }
 
@@ -118,5 +184,4 @@ int wal_copy(char *log_path, char *tmplog_path){
     fclose(tmplog);
     
     return 0;
-
 }

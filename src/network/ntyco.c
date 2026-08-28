@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include "../kvstore.h"
+#include "../RESP2/kvs_resp.h"
 
 typedef struct{
 	char *buf;
@@ -21,8 +22,6 @@ typedef struct {
 } reader_arg_t;
 
 static msg_alloc_handler kvs_handler;
-
-extern int kvs_split_cmd(char *msg, char *cmds[]);
 
 int slave_fd = -1;
 
@@ -56,9 +55,16 @@ int recv_buf_append(recv_buf_t *recv_buf, const char *tmp_buf, int recv_len){
 	memcpy(recv_buf->buf + recv_buf->len, tmp_buf, (size_t)recv_len);
 	recv_buf->len += recv_len;
 	recv_buf->buf[recv_buf->len] = '\0';
-	return 0;
+	return recv_buf->len;
 }
 
+static void recv_buf_consume(recv_buf_t *recv_buf, size_t consumed){
+	memmove(recv_buf->buf, recv_buf->buf + consumed,
+	        (size_t)recv_buf->len - consumed);
+	recv_buf->len -= (int)consumed;
+	recv_buf->buf[recv_buf->len] = '\0';
+}
+/*
 char* recv_buf_get_line(recv_buf_t *recv_buf){
 	if(recv_buf==NULL) return NULL;
 
@@ -83,14 +89,11 @@ char* recv_buf_get_line(recv_buf_t *recv_buf){
 		}
 		p++;
 	}
-
-	/* Keep an incomplete TCP frame until the next recv(). */
 	return NULL;
-
 }
+*/
 
-static int send_all(int fd, const char *buf, size_t len)
-{
+static int send_all(int fd, const char *buf, size_t len){
 	size_t sent = 0;
 	while (sent < len) {
 		ssize_t ret = send(fd, buf + sent, len - sent, 0);
@@ -103,22 +106,15 @@ static int send_all(int fd, const char *buf, size_t len)
 	return 0;
 }
 
-static int is_read_command(const char *cmd)
+static int is_read_command(resp_request_t *request)
 {
-	const char *end;
-	size_t len;
-
-	if (cmd == NULL)
+	if (request == NULL || request->argc == 0 || request->argv[0] == NULL)
 		return 0;
-	while (*cmd == ' ' || *cmd == '\t')
-		cmd++;
-	end = cmd;
-	while (*end != '\0' && *end != ' ' && *end != '\t')
-		end++;
-	len = (size_t)(end - cmd);
 
-	return (len == 4 && memcmp(cmd, "SGET", 4) == 0) ||
-	       (len == 6 && memcmp(cmd, "SEXIST", 6) == 0);
+	return strcmp(request->argv[0], "GET") == 0 ||
+	       strcmp(request->argv[0], "EXIST") == 0 ||
+	       strcmp(request->argv[0], "SGET") == 0 ||
+	       strcmp(request->argv[0], "SEXIST") == 0;
 }
 
 void server_reader(void *arg) {
@@ -128,65 +124,84 @@ void server_reader(void *arg) {
 	free(reader_arg);
 	recv_buf_t recv_buf;
 	recv_buf_init(&recv_buf);
+	int connection_error = 0;
 
-	while (1) {
-		char tmp_buf[1024] = {0};
+	while (!connection_error) {
+		char tmp_buf[1024];
 		int ret = recv(fd, tmp_buf, sizeof(tmp_buf), 0);
-		if (ret <= 0) {
-			if (ret == 0)
-				close(fd);
+		if (ret <= 0)
+			break;
+		if (recv_buf_append(&recv_buf, tmp_buf, ret) <= 0) {
+			connection_error = 1;
 			break;
 		}
-		if (recv_buf_append(&recv_buf, tmp_buf, ret) != 0)
-			break;
 
-		int connection_error = 0;
-		char *cmd;
-		while ((cmd = recv_buf_get_line(&recv_buf)) != NULL) {
-			printf("read from server: %s\n", cmd);
+		while (recv_buf.len > 0) {
+			resp_request_t request = {0};
+			size_t consumed = 0;
+			char *response = NULL;
+			int status = resp_decode_request(recv_buf.buf,
+			                                 (size_t)recv_buf.len,
+			                                 &request, &consumed);
 
-#if ROLE_MASTER
-			if (slave_fd != -1 &&
-			    (send_all(slave_fd, cmd, strlen(cmd)) != 0 ||
-			     send_all(slave_fd, "\r\n", 2) != 0))
-				printf("sync failed: %s\n", cmd);
-#endif
+			if (status == RESP_INCOMPLETE) {
+				resp_request_free(&request);
+				break;
+			}
+			if (status == RESP_INVALID) {
+				static const char error[] = "-ERR protocol error\r\n";
+				send_all(fd, error, sizeof(error) - 1);
+				resp_request_free(&request);
+				connection_error = 1;
+				break;
+			}
+			if (consumed == 0 || consumed > (size_t)recv_buf.len) {
+				resp_request_free(&request);
+				connection_error = 1;
+				break;
+			}
 
-			char *cmds[KVS_MAX_CMDS] = {0};
-			int cmd_count = kvs_split_cmd(cmd, cmds);
-			for (int i = 0; i < cmd_count; i++) {
-			#if ROLE_MASTER == 0
-				if (!is_replication && !is_read_command(cmds[i])) {
-					static const char readonly_response[] =
-						"READONLY replica\r\n";
-					if (send_all(fd, readonly_response,
-					             sizeof(readonly_response) - 1) != 0)
-						connection_error = 1;
-					if (connection_error)
-						break;
-					continue;
-				}
-			#endif
-				char *response = NULL;
-				int cmd_len = strlen(cmds[i]);
-				int response_len = kvs_handler(cmds[i], cmd_len, &response);
-				if (response_len > 0 &&
-				    send_all(fd, response, (size_t)response_len) != 0)
+#if ROLE_MASTER == 0
+			if (!is_replication && !is_read_command(&request)) {
+				static const char readonly[] = "-READONLY replica\r\n";
+				if (send_all(fd, readonly, sizeof(readonly) - 1) != 0)
 					connection_error = 1;
-				if (response != NULL)
-					mem_free(response);
+				recv_buf_consume(&recv_buf, consumed);
+				resp_request_free(&request);
 				if (connection_error)
 					break;
+				continue;
 			}
-			mem_free(cmd);
+#endif
+
+#if ROLE_MASTER
+			if (slave_fd != -1 && !is_read_command(&request)) {
+				char *out_buf = NULL;
+				size_t out_len = 0;
+				if (resp_encode_stream(&request, &out_buf, &out_len) != 0 ||
+				    send_all(slave_fd, out_buf, out_len) != 0)
+					printf("sync failed\n");
+				if (out_buf != NULL)
+					mem_free(out_buf);
+			}
+#endif
+
+			int response_len = execute_request(&request, &response);
+			if (response_len < 0 || response == NULL ||
+			    send_all(fd, response, (size_t)response_len) != 0)
+				connection_error = 1;
+
+			if (response != NULL)
+				mem_free(response);
+			recv_buf_consume(&recv_buf, consumed);
+			resp_request_free(&request);
+
 			if (connection_error)
 				break;
 		}
-		if (connection_error) {
-			close(fd);
-			break;
-		}
 	}
+
+	close(fd);
 	recv_buf_free(&recv_buf);
 }
 
@@ -232,7 +247,7 @@ void server(void *arg) {
 	
 }
 
-void s_server(void *arg) {
+void m_server(void *arg) {
 
 	int node_fds[128] = {-1};
 
@@ -258,9 +273,11 @@ void s_server(void *arg) {
 			strncpy(response, file_path, len);
 			int ret = send(slave_fd, response, len, 0);
 			ret = recv(slave_fd, response, sizeof(response), 0);
-			if(ret = len){
+			if(ret == len){
 				ret = kvs_psync(slave_fd, log_path, response, 1024);
-				ret = kvs_psync(slave_fd, tmplog_path, response, 1024);
+				if(ret > 0){
+					ret = kvs_psync(slave_fd, tmplog_path, response, 1024);
+				}
 			}
 
 		}
@@ -269,7 +286,7 @@ void s_server(void *arg) {
 	
 }
 
-void m_server(void *arg) {
+void s_server(void *arg) {
 
 	unsigned short port = *(unsigned short *)arg;
 
@@ -327,17 +344,14 @@ int ntyco_start(int port_1, int port_2, msg_alloc_handler handler) {
 	nty_coroutine *co_ = NULL;
 #if ROLE_MASTER
 	nty_coroutine_create(&co, server, &port_1);
-	nty_coroutine_create(&co_, s_server, &port_2);
+	nty_coroutine_create(&co_, m_server, &port_2);
 #endif
 
 #if ROLE_MASTER==0
 	nty_coroutine_create(&co, server, &port_1);
-	nty_coroutine_create(&co_, m_server, &port_2);
+	nty_coroutine_create(&co_, s_server, &port_2);
 #endif
 	nty_schedule_run();
 
 }
-
-
-
 

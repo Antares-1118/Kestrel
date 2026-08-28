@@ -1,0 +1,34 @@
+#ifndef KVS_RESP_H
+#define KVS_RESP_H
+
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+
+
+typedef struct resp_request {
+      int argc;                 //参数量
+      char **argv;              //指向参数内容的指针
+      size_t *argv_len;         //参数长度
+} resp_request_t;
+
+enum resp_parse_result {        //参数是否完整与有效
+    RESP_INCOMPLETE=-1,            //半包,继续等待recv
+    RESP_COMPLETE=0,              //完整命令
+    RESP_INVALID=1                //非法
+};
+
+
+char* substr_ptr(const char *start, const char *end);
+
+//char* resp_encode_request(const char *cmd, resp_request_t* request);
+
+int resp_encode_request(const char *cmd, resp_request_t* request);
+
+int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request, size_t *consumed);
+
+void resp_request_free(resp_request_t *request);
+
+int resp_encode_stream(const resp_request_t *request, char **out_buf, size_t *out_len);
+
+#endif

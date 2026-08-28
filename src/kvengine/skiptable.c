@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include "../kvstore.h"
 #include "../wal.h"
+#include "../RESP2/kvs_resp.h"
 
 #if ENABLE_SKIPTABLE
 #if 0
@@ -302,19 +303,14 @@ int kvs_st_load(kvs_skiptable_t *inst, char* file_path){
     size_t capacity = 0;
     ssize_t line_len;
     while((line_len = getline(&buf, &capacity, fp)) != -1){
-        char *tokens[KVS_MAX_TROKENS] = {0};
-        int count = kvs_file_parase(buf, tokens);
-        if(count < 2) {
-            printf("invalid csv line: %s\n", buf);
-            free(buf);
-            fclose(fp);
-            printf("kvs_file_parase\n");
-            return -1;
-        }
-        char *key = tokens[0];
-        char *value = tokens[1];
-        value[strcspn(value, "\r\n")] = '\0';
-        int ret = kvs_st_set(inst, key, value);
+        size_t consumed;
+        resp_request_t request;
+        int ret = resp_decode_request(buf, capacity, 
+            &request, &consumed);
+        if(ret < 0) return -1;
+        char *key = request.argv[0];
+        char *value = request.argv[1];
+        ret = kvs_st_set(inst, key, value);
         if(ret!=0){
             printf("kvs_st_set\n");
             free(buf);
@@ -368,19 +364,23 @@ int kvs_st_save(kvs_skiptable_t *inst, char* file_path){
 static int replay_log_line(kvs_skiptable_t *inst, char *line)
 {
     char *tokens[4] = {0};
-    int count = kvs_split_token(line, tokens);
+    size_t consumed;
+    resp_request_t request;
+    int ret = resp_decode_request(buf, capacity, 
+        request, consumed);
+    if(ret < 0) return -1;
 
     if (count <= 0)
         return -1;
 
     if (strcmp(tokens[0], "SSET") == 0 && count >= 3)
-        return kvs_st_set(inst, tokens[1], tokens[2]);
+        return kvs_st_set(inst, request->argv[1], request->argv[2]);
 
     if (strcmp(tokens[0], "SDEL") == 0 && count >= 2)
-        return kvs_st_delete(inst, tokens[1]);
+        return kvs_st_delete(inst, request->argv[1]);
 
     if (strcmp(tokens[0], "SMOD") == 0 && count >= 3)
-        return kvs_st_mod(inst, tokens[1], tokens[2]);
+        return kvs_st_mod(inst, request->argv[1], request->argv[2]);
 
     return -1;
 }
@@ -399,9 +399,12 @@ int kvs_st_load(kvs_skiptable_t *inst, char *file_path)
     if (fp == NULL)
         return -1;
 
-    char buf[128];
+    char *buf = NULL;
+    size_t capacity = 0;
+    ssize_t line_len;
     
-    while (fgets(buf, sizeof(buf), fp) != NULL) {
+    while ((line_len = getline(&buf, &capacity, fp)) != -1) {
+
         char *comma = strchr(buf, ',');
         if (comma == NULL)
             continue;
@@ -415,43 +418,66 @@ int kvs_st_load(kvs_skiptable_t *inst, char *file_path)
         value[strcspn(value, "\r\n")] = '\0';
 
         if (kvs_st_set(inst, key, value) != 0) {
+            free(buf);
             fclose(fp);
             return -1;
         }
     }
 
+    if (ferror(fp)) {
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
     fclose(fp);
     
     char *log_path = file2log(file_path);
-    if (log_path == NULL)
+    if (log_path == NULL) {
+        free(buf);
         return -1;
+    }
 
     FILE *log;
     if(access(log_path, F_OK) != 0){
         log = fopen(log_path, "w");
         if (log == NULL) {
+            free(buf);
             free(log_path);
             return -1; 
         }
     }else{
         log = fopen(log_path, "r");
         if (log == NULL) {
+            free(buf);
             free(log_path);
             return -1; 
         }
     }
 
-    while (fgets(buf, sizeof(buf), log) != NULL) {
-        buf[strcspn(buf, "\r\n")] = '\0';
+    while ((line_len = getline(&buf, &capacity, log)) != -1) {
+        size_t consumed;
+        resp_request_t request;
+        int ret = resp_decode_request(buf, capacity, 
+            request, consumed);
+        if(ret < 0) return -1;
 
         if (replay_log_line(inst, buf) != 0) {
+            free(buf);
             fclose(log);
             free(log_path);
             return -1;
         }
     }
 
+    if (ferror(log)) {
+        free(buf);
+        fclose(log);
+        free(log_path);
+        return -1;
+    }
+    free(buf);
     fclose(log);
+    free(log_path);
 
     return 0;
 }
@@ -475,7 +501,7 @@ int kvs_st_save(kvs_skiptable_t *inst, char* file_path){
             lines++;
     }
     fclose(log);
-    if(lines < 10000){
+    if(lines <= 0){
         return 0;
     }else{
         FILE *fp = fopen(file_path, "w+");

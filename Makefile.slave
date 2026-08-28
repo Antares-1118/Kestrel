@@ -1,7 +1,7 @@
 CC = gcc -DROLE_MASTER=0
-TARGET = kvstore_s
-SRCS =  ./src/mempool.c ./src/kvstore.c ./src/network/reactor.c ./src/network/proactor.c ./src/network/ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/skiptable.c ./src/wal.c ./src/tools/mem_tracker.c
-INC = -I NtyCo/core
+TARGET = kvstore_slave
+SRCS = ./src/RESP2/kvs_resp.c ./src/mempool.c ./src/kvstore.c ./src/network/reactor.c ./src/network/proactor.c ./src/network/ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/skiptable.c ./src/wal.c ./src/tools/mem_tracker.c
+INC = -I NtyCo/core ./src ./src/RESP2
 LIBS = -L NtyCo -lntyco -luring
 
 all: 

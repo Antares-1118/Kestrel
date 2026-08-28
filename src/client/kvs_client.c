@@ -1,0 +1,240 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "../RESP2/kvs_resp.h"
+#include "../kvstore.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t capacity;
+} send_buffer_t;
+
+static int send_buffer_append(send_buffer_t *buffer,
+                              const char *data, size_t len)
+{
+    if (buffer->len + len > buffer->capacity) {
+        size_t new_capacity = buffer->capacity == 0 ? 1024 : buffer->capacity;
+        char *new_data;
+
+        while (new_capacity < buffer->len + len)
+            new_capacity *= 2;
+
+        new_data = realloc(buffer->data, new_capacity);
+        if (new_data == NULL)
+            return -1;
+
+        buffer->data = new_data;
+        buffer->capacity = new_capacity;
+    }
+
+    memcpy(buffer->data + buffer->len, data, len);
+    buffer->len += len;
+    return 0;
+}
+
+static int send_all(int fd, const char *buf, size_t len)
+{
+    size_t sent = 0;
+
+    while (sent < len) {
+        ssize_t ret = send(fd, buf + sent, len - sent, 0);
+
+        if (ret < 0 && errno == EINTR)
+            continue;
+        if (ret <= 0)
+            return -1;
+
+        sent += (size_t)ret;
+    }
+
+    return 0;
+}
+
+static int receive_response(FILE *server)
+{
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t len = getline(&line, &capacity, server);
+
+    if (len < 0) {
+        free(line);
+        return -1;
+    }
+
+    while (len > 0 &&
+           (line[len - 1] == '\r' || line[len - 1] == '\n')) {
+        line[--len] = '\0';
+    }
+
+    if (line[0] == '$') {
+        long long bulk_len = strtoll(line + 1, NULL, 10);
+        char chunk[4096];
+
+        free(line);
+
+        if (bulk_len < 0) {
+            puts("(nil)");
+            return 0;
+        }
+
+        while (bulk_len > 0) {
+            size_t need = bulk_len > (long long)sizeof(chunk)
+                              ? sizeof(chunk)
+                              : (size_t)bulk_len;
+            if (fread(chunk, 1, need, server) != need)
+                return -1;
+            fwrite(chunk, 1, need, stdout);
+            bulk_len -= (long long)need;
+        }
+
+        if (fread(chunk, 1, 2, server) != 2)
+            return -1;
+        putchar('\n');
+        return 0;
+    }
+
+    if (line[0] == '-')
+        printf("(error) %s\n", line + 1);
+    else if (line[0] == '+' || line[0] == ':')
+        printf("%s\n", line + 1);
+    else
+        printf("%s\n", line);
+
+    free(line);
+    return 0;
+}
+
+static int send_batch(int fd, FILE *server, send_buffer_t *buffer,
+                      size_t *command_count)
+{
+    if (*command_count == 0)
+        return 0;
+
+    if (send_all(fd, buffer->data, buffer->len) != 0)
+        return -1;
+
+    for (size_t i = 0; i < *command_count; i++) {
+        printf("[%zu] ", i + 1);
+        fflush(stdout);
+        if (receive_response(server) != 0)
+            return -1;
+    }
+
+    buffer->len = 0;
+    *command_count = 0;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    struct sockaddr_in address = {0};
+    send_buffer_t send_buffer = {0};
+    size_t command_count = 0;
+    char *line = NULL;
+    size_t line_capacity = 0;
+    int fd;
+    FILE *server;
+
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s <ip> <port>\n", argv[0]);
+        return 1;
+    }
+
+    if (mem_init() != 0) {
+        fprintf(stderr, "memory pool init failed\n");
+        return 1;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    address.sin_family = AF_INET;
+    address.sin_port = htons((unsigned short)atoi(argv[2]));
+
+    if (fd < 0 || inet_pton(AF_INET, argv[1], &address.sin_addr) != 1 ||
+        connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        perror("connect");
+        if (fd >= 0)
+            close(fd);
+        mem_destroy();
+        return 1;
+    }
+
+    server = fdopen(dup(fd), "r");
+    if (server == NULL) {
+        close(fd);
+        mem_destroy();
+        return 1;
+    }
+
+    puts("Enter one command per line. Empty line sends the batch. .quit exits.");
+
+    while (1) {
+        ssize_t line_len;
+
+        printf("kvs[%zu]> ", command_count + 1);
+        fflush(stdout);
+
+        line_len = getline(&line, &line_capacity, stdin);
+        if (line_len < 0)
+            break;
+
+        while (line_len > 0 &&
+               (line[line_len - 1] == '\n' || line[line_len - 1] == '\r')) {
+            line[--line_len] = '\0';
+        }
+
+        if (strcmp(line, ".quit") == 0)
+            break;
+
+        if (line_len == 0) {
+            if (send_batch(fd, server, &send_buffer, &command_count) != 0) {
+                fprintf(stderr, "connection error\n");
+                break;
+            }
+            continue;
+        }
+
+        {
+            resp_request_t request = {0};
+            char *encoded = NULL;
+            size_t encoded_len = 0;
+
+            if (resp_encode_request(line, &request) != 0 ||
+                resp_encode_stream(&request, &encoded, &encoded_len) != 0) {
+                fprintf(stderr, "invalid command\n");
+                resp_request_free(&request);
+                continue;
+            }
+
+            if (send_buffer_append(&send_buffer, encoded, encoded_len) != 0) {
+                fprintf(stderr, "out of memory\n");
+                mem_free(encoded);
+                resp_request_free(&request);
+                break;
+            }
+
+            mem_free(encoded);
+            resp_request_free(&request);
+            command_count++;
+        }
+    }
+
+    if (command_count > 0)
+        send_batch(fd, server, &send_buffer, &command_count);
+
+    free(line);
+    free(send_buffer.data);
+    fclose(server);
+    close(fd);
+    mem_destroy();
+    return 0;
+}

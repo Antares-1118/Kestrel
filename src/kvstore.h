@@ -3,6 +3,8 @@
 
 #include <stddef.h>
 
+typedef struct resp_request resp_request_t;
+
 #define NETWORK_REACTOR         0
 #define NETWORK_PROACTOR        1
 #define NETWORK_NTYCO           2
@@ -34,7 +36,7 @@ extern State cur_state;
 extern int slave_fd;
 
 typedef int (*msg_handler)(char *rmsg, int length, char *kvs_response);
-typedef int (*msg_alloc_handler)(char *rmsg, int length, char **kvs_response);
+typedef int (*msg_alloc_handler)(resp_request_t *request, char **response);
 
 extern int reactor_start(unsigned short port, msg_handler handler);
 extern int ntyco_start(int port_1, int port_2, msg_alloc_handler handler);
@@ -166,7 +168,9 @@ typedef struct skiptable_s{
 }kvs_skiptable_t;
 
 int kvs_split_token(char *msg, char *tokens[]);
-int kvs_protocol(char *msg, int length, char **response);
+//int kvs_protocol(char *msg, int length, char **response);
+int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t* request);
+size_t kvs_response_capacity(char **tokens, int count, int msg_length);
 int kvs_protocol_alloc(char *msg, int length, char **response);
 char *get_filename(const char *path);
 int kvs_st_init(kvs_skiptable_t *inst);
@@ -182,7 +186,7 @@ int kvs_st_delete(kvs_skiptable_t *inst, char *key);
 int kvs_st_mod(kvs_skiptable_t *inst, char *key, char *value);
 int kvs_st_exist(kvs_skiptable_t *inst, char *key);
 int kvs_psync(int fd, char* path, char* response, size_t response_size);
-
+int execute_request(resp_request_t *request, char **response);
 
 #endif
 
