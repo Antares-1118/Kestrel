@@ -276,7 +276,7 @@ int main(int argc, char* argv[]){
             close(connfd);
             return -1;
         }
-        resp_qps_testcase(connfd, 10000);
+        resp_qps_testcase(connfd, 250000);
         mem_destroy();
     }
 
