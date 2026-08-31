@@ -1,0 +1,10 @@
+CC = gcc
+TARGET = testcase
+SRCS = testcase.c ../src/RESP2/kvs_resp.c ../src/mempool.c ../src/tools/mem_tracker.c
+INC = -I../src -I../src/RESP2
+
+all:
+	$(CC) $(SRCS) $(INC) -o $(TARGET)
+
+clean:
+	rm -rf testcase

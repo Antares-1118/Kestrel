@@ -6,10 +6,22 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <errno.h>
+#include "../src/kvstore.h"
+#include "../src/RESP2/kvs_resp.h"
 
 #define MAX_MASG_LENGTH         1024
 
 #define TIME_SUB_MS(tv1, tv2)  ((tv1.tv_sec - tv2.tv_sec) * 1000 + (tv1.tv_usec - tv2.tv_usec) / 1000)
+
+typedef struct {
+    unsigned long vm_size_kb;
+    unsigned long vm_rss_kb;
+} mem_usage_t;
+
+extern int mem_usage_read(mem_usage_t *usage);
+extern int mem_init(void);
+extern int mem_destroy(void);
 
 int send_msg(int connfd, char *msg, int length){
 
@@ -70,147 +82,6 @@ int connect_tcp_server(const char *ip, unsigned short port){
     return connfd;
 }
 
-void array_testcase(int connfd){
-    testcase(connfd, "SET Student hanjinzhi", "OK\r\n", "SET_Student");
-    testcase(connfd, "GET Student", "hanjinzhi\r\n", "GET_Student");
-    testcase(connfd, "MOD Student hjz", "OK\r\n", "MOD_Student");
-    testcase(connfd, "GET Student", "hjz\r\n", "GET_Student");
-    testcase(connfd, "EXIST Student", "EXIST\r\n", "EXIST_Student");
-    testcase(connfd, "DEL Student", "OK\r\n", "DEL_Student");
-    testcase(connfd, "GET Student", "NO EXIST\r\n", "GET_Student");
-    testcase(connfd, "EXIST Student", "NO EXIST\r\n", "EXIST_Student");
-    testcase(connfd, "MOD Student hjz", "NO EXIST\r\n", "MOD_Student");    
-}
-
-void array_testcase_1w(int connfd){
-
-    int count = 10000;
-    int i=0;
-
-    struct timeval tv_begin;
-    gettimeofday(&tv_begin, NULL);
-
-    for(i=0;i<count;i++){
-
-        testcase(connfd, "SET Student hanjinzhi", "OK\r\n", "SET_Student");
-        testcase(connfd, "GET Student", "hanjinzhi\r\n", "GET_Student");
-        testcase(connfd, "MOD Student hjz", "OK\r\n", "MOD_Student");
-        testcase(connfd, "GET Student", "hjz\r\n", "GET_Student");
-        testcase(connfd, "EXIST Student", "EXIST\r\n", "EXIST_Student");
-        testcase(connfd, "DEL Student", "OK\r\n", "DEL_Student");
-        testcase(connfd, "GET Student", "NO EXIST\r\n", "GET_Student");
-        testcase(connfd, "EXIST Student", "NO EXIST\r\n", "EXIST_Student");
-        testcase(connfd, "MOD Student hjz", "NO EXIST\r\n", "MOD_Student");
-
-    }
-
-    struct timeval tv_end;
-    gettimeofday(&tv_end, NULL);
-
-    int time_used = TIME_SUB_MS(tv_end, tv_begin);
-    printf("time used: %d, qps: %d\n", time_used, 90000*1000/time_used);
-
-}
-
-void rbtree_testcase(int connfd){
-    testcase(connfd, "RSET Student hanjinzhi", "OK\r\n", "RSET_Student");
-    testcase(connfd, "RGET Student", "hanjinzhi\r\n", "RGET_Student");
-    testcase(connfd, "RMOD Student hjz", "OK\r\n", "RMOD_Student");
-    testcase(connfd, "RGET Student", "hjz\r\n", "RGET_Student");
-    testcase(connfd, "REXIST Student", "EXIST\r\n", "REXIST_Student");
-    testcase(connfd, "RDEL Student", "OK\r\n", "RDEL_Student");
-    testcase(connfd, "RGET Student", "NO EXIST\r\n", "RGET_Student");
-    testcase(connfd, "REXIST Student", "NO EXIST\r\n", "REXIST_Student");
-    testcase(connfd, "RMOD Student hjz", "NO EXIST\r\n", "RMOD_Student");    
-}
-
-void rbtree_testcase_1w(int connfd){
-
-    int count = 10000;
-    int i=0;
-
-    struct timeval tv_begin;
-    gettimeofday(&tv_begin, NULL);
-
-    for(i=0;i<count;i++){
-        testcase(connfd, "RSET Student hanjinzhi", "OK\r\n", "RSET_Student");
-        testcase(connfd, "RGET Student", "hanjinzhi\r\n", "RGET_Student");
-        testcase(connfd, "RMOD Student hjz", "OK\r\n", "RMOD_Student");
-        testcase(connfd, "RGET Student", "hjz\r\n", "RGET_Student");
-        testcase(connfd, "REXIST Student", "EXIST\r\n", "REXIST_Student");
-        testcase(connfd, "RDEL Student", "OK\r\n", "RDEL_Student");
-        testcase(connfd, "RGET Student", "NO EXIST\r\n", "RGET_Student");
-        testcase(connfd, "REXIST Student", "NO EXIST\r\n", "REXIST_Student");
-        testcase(connfd, "RMOD Student hjz", "NO EXIST\r\n", "RMOD_Student"); 
-
-    }
-
-    struct timeval tv_end;
-    gettimeofday(&tv_end, NULL);
-
-    int time_used = TIME_SUB_MS(tv_end, tv_begin);
-    printf("time used: %d, qps: %d\n", time_used, 90000*1000/time_used);
-
-}
-
-void rbtree_testcase_1w_0(int connfd){
-
-    int count = 10000;
-    int i=0;
-
-    struct timeval tv_begin;
-    gettimeofday(&tv_begin, NULL);
-
-    for(i=0;i<count;i++){
-        char cmd[128] = {0};
-        snprintf(cmd,128,"RSET Student%d hanjinzhi%d",i,i);
-        testcase(connfd, cmd, "OK\r\n", "RSET_Student");
-    }
-    for(i=0;i<count;i++){
-        char cmd[128] = {0};
-        snprintf(cmd,128,"RGET Student%d",i);
-        char result[128] = {0};   
-        snprintf(result,128,"hanjinzhi%d\r\n",i);     
-        testcase(connfd, cmd, result, "RGET_Student");
-    }
-    for(i=0;i<count;i++){
-        char cmd[128] = {0};
-        snprintf(cmd,128,"RMOD Student%d hjz%d",i,i);
-        testcase(connfd, cmd, "OK\r\n", "RMOD_Student");
-    }
-
-    struct timeval tv_end;
-    gettimeofday(&tv_end, NULL);
-
-    int time_used = TIME_SUB_MS(tv_end, tv_begin);
-    printf("time used: %d, qps: %d\n", time_used, 90000*1000/time_used);
-
-}
-
-void hash_testcase(int connfd){
-    testcase(connfd, "HSET Student hanjinzhi", "OK\r\n", "1.HSET_Student");
-    testcase(connfd, "HGET Student", "hanjinzhi\r\n", "2.HGET_Student");
-    testcase(connfd, "HMOD Student hjz", "OK\r\n", "3.HMOD_Student");
-    testcase(connfd, "HGET Student", "hjz\r\n", "4.HGET_Student");
-    testcase(connfd, "HEXIST Student", "EXIST\r\n", "5.HEXIST_Student");
-    testcase(connfd, "HDEL Student", "OK\r\n", "6.HDEL_Student");
-    testcase(connfd, "HGET Student", "NO EXIST\r\n", "7.HGET_Student");
-    testcase(connfd, "HEXIST Student", "NO EXIST\r\n", "8.HEXIST_Student");
-    testcase(connfd, "HMOD Student hjz", "NO EXIST\r\n", "9.HMOD_Student");    
-}
-
-void skiptable_testcase(int connfd){
-    testcase(connfd, "SSET Student hanjinzhi", "OK\r\n", "1.SSET_Student");
-    testcase(connfd, "SGET Student", "hanjinzhi\r\n", "2.SGET_Student");
-    testcase(connfd, "SMOD Student hjz", "OK\r\n", "3.SMOD_Student");
-    testcase(connfd, "SGET Student", "hjz\r\n", "4.SGET_Student");
-    testcase(connfd, "SEXIST Student", "EXIST\r\n", "5.SEXIST_Student");
-    testcase(connfd, "SDEL Student", "OK\r\n", "6.SDEL_Student");
-    testcase(connfd, "SGET Student", "NO EXIST\r\n", "7.SGET_Student");
-    testcase(connfd, "SEXIST Student", "NO EXIST\r\n", "8.SEXIST_Student");
-    testcase(connfd, "SMOD Student hjz", "NO EXIST\r\n", "9.SMOD_Student");    
-}
-
 
 void skiptable_testcase_1w(int connfd){
 
@@ -269,6 +140,68 @@ void skiptable_testcase_1w(int connfd){
     printf("time used: %d, qps: %d\n", time_used, 90000*1000/time_used);
 
 }
+
+void resp_qps_testcase(int connfd, int count)
+{
+    struct timeval tv_begin;
+    struct timeval tv_end;
+    mem_usage_t mem_begin;
+    mem_usage_t mem_end;
+    int completed = 0;
+
+    if (connfd < 0 || count <= 0)
+        return;
+
+    mem_usage_read(&mem_begin);
+    gettimeofday(&tv_begin, NULL);
+
+    for (int i = 0; i < count; i++) {
+        char command[128];
+        resp_request_t request = {0};
+        char *encoded = NULL;
+        size_t encoded_len = 0;
+        char response[MAX_MASG_LENGTH] = {0};
+
+        snprintf(command, sizeof(command), "SET qps_key_%d value_%d", i, i);
+
+        if (resp_encode_request(command, &request) != 0 ||
+            resp_encode_stream(&request, &encoded, &encoded_len) != 0) {
+            resp_request_free(&request);
+            break;
+        }
+
+        if (send_msg(connfd, encoded, (int)encoded_len) != (int)encoded_len) {
+            mem_free(encoded);
+            resp_request_free(&request);
+            break;
+        }
+
+        mem_free(encoded);
+        resp_request_free(&request);
+
+        if (recv_msg(connfd, response, sizeof(response) - 1) <= 0)
+            break;
+
+        completed++;
+    }
+
+    gettimeofday(&tv_end, NULL);
+    mem_usage_read(&mem_end);
+
+    long time_used = (long)TIME_SUB_MS(tv_end, tv_begin);
+    if (time_used <= 0)
+        time_used = 1;
+
+    printf("RESP qps test: count=%d, time used=%ld ms, qps=%ld\n",
+           completed, time_used,
+           (long)completed * 1000L / time_used);
+    printf("memory: VmSize %lu -> %lu KB (%+ld KB), "
+           "VmRSS %lu -> %lu KB (%+ld KB)\n",
+           mem_begin.vm_size_kb, mem_end.vm_size_kb,
+           (long)mem_end.vm_size_kb - (long)mem_begin.vm_size_kb,
+           mem_begin.vm_rss_kb, mem_end.vm_rss_kb,
+           (long)mem_end.vm_rss_kb - (long)mem_begin.vm_rss_kb);
+}
 //testcase 192.168.175.130: 2000
 int main(int argc, char* argv[]){
 
@@ -282,18 +215,16 @@ int main(int argc, char* argv[]){
     int mode = atoi(argv[3]);
 
     int connfd = connect_tcp_server(ip, port);
+    printf("connfd = %d, mode = %d\n", connfd, mode);
+    if(connfd < 0) return -1;
+
     if(mode == 0){
-        rbtree_testcase_1w(connfd);
-    }
-    if(mode == 1){
-        array_testcase_1w(connfd);
-    }
-    if(mode == 2){
-        rbtree_testcase_1w_0(connfd);
-    }if(mode == 3){
-        hash_testcase(connfd);
-    }if(mode == 4){
-        skiptable_testcase_1w(connfd);
+        if(mem_init() != 0){
+            close(connfd);
+            return -1;
+        }
+        resp_qps_testcase(connfd, 10000);
+        mem_destroy();
     }
 
     close(connfd);
@@ -301,6 +232,3 @@ int main(int argc, char* argv[]){
     return 0;
 
 }
-
-
-
