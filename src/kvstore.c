@@ -158,7 +158,7 @@ int kvs_split_token(char *cmd, char *tokens[]){
 
         if (idx >= KVS_MAX_TROKENS - 1) return -1;
         tokens[idx++] = token;   
-        printf("%s\n", token);
+        //printf("%s\n", token);
         token = strtok(NULL, " ");  
         
     }
@@ -188,14 +188,14 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
     int ret = 0;
     char *opnd_1;
     char *opnd_2;
-    printf("%s",request->argv[0]);
+    //printf("%s",request->argv[0]);
     if(request->argc>1){
         opnd_1 = request->argv[1];
-        printf("%s",request->argv[1]);
+        //printf("%s",request->argv[1]);
     }
     if(request->argc>2){
         opnd_2 = request->argv[2];
-        printf("%s",request->argv[2]);
+        //printf("%s",request->argv[2]);
     }
 
     switch(cmd){

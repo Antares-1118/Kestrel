@@ -141,6 +141,41 @@ void skiptable_testcase_1w(int connfd){
 
 }
 
+static int resp_testcase(int connfd, const char *command,
+                         const char *expected)
+{
+    resp_request_t request = {0};
+    char *encoded = NULL;
+    size_t encoded_len = 0;
+    char response[MAX_MASG_LENGTH] = {0};
+    int ret;
+
+    if (resp_encode_request(command, &request) != 0 ||
+        resp_encode_stream(&request, &encoded, &encoded_len) != 0) {
+        resp_request_free(&request);
+        return -1;
+    }
+
+    ret = send_msg(connfd, encoded, (int)encoded_len);
+    mem_free(encoded);
+    resp_request_free(&request);
+    if (ret != (int)encoded_len)
+        return -1;
+
+    ret = recv_msg(connfd, response, sizeof(response) - 1);
+    if (ret <= 0)
+        return -1;
+    response[ret] = '\0';
+
+    if (strcmp(response, expected) != 0) {
+        printf("==> FAILED -> %s, '%s' != '%s'\n",
+               command, response, expected);
+        return -1;
+    }
+
+    return 0;
+}
+
 void resp_qps_testcase(int connfd, int count)
 {
     struct timeval tv_begin;
@@ -148,42 +183,60 @@ void resp_qps_testcase(int connfd, int count)
     mem_usage_t mem_begin;
     mem_usage_t mem_end;
     int completed = 0;
+    char file_path[256];
+    char command[512];
 
     if (connfd < 0 || count <= 0)
         return;
 
+    snprintf(file_path, sizeof(file_path),
+             "/tmp/kvs_qps_%ld.csv", (long)getpid());
+
     mem_usage_read(&mem_begin);
     gettimeofday(&tv_begin, NULL);
 
+    snprintf(command, sizeof(command), "CREATE \"%s\"", file_path);
+    if (resp_testcase(connfd, command, "+CREATED\r\n") != 0)
+        goto done;
+
     for (int i = 0; i < count; i++) {
         char command[128];
-        resp_request_t request = {0};
-        char *encoded = NULL;
-        size_t encoded_len = 0;
-        char response[MAX_MASG_LENGTH] = {0};
+        char expected[128];
+        char value[64];
 
-        snprintf(command, sizeof(command), "SET qps_key_%d value_%d", i, i);
+        snprintf(command, sizeof(command),
+                 "SET qps_key_%d value_%d", i, i);
+        if (resp_testcase(connfd, command, "+OK\r\n") != 0)
+            goto done;
 
-        if (resp_encode_request(command, &request) != 0 ||
-            resp_encode_stream(&request, &encoded, &encoded_len) != 0) {
-            resp_request_free(&request);
-            break;
-        }
+        snprintf(command, sizeof(command), "GET qps_key_%d", i);
+        snprintf(value, sizeof(value), "value_%d", i);
+        snprintf(expected, sizeof(expected), "$%zu\r\n%s\r\n",
+                 strlen(value), value);
+        if (resp_testcase(connfd, command, expected) != 0)
+            goto done;
 
-        if (send_msg(connfd, encoded, (int)encoded_len) != (int)encoded_len) {
-            mem_free(encoded);
-            resp_request_free(&request);
-            break;
-        }
+        snprintf(command, sizeof(command),
+                 "MOD qps_key_%d modified_%d", i, i);
+        if (resp_testcase(connfd, command, "+OK\r\n") != 0)
+            goto done;
 
-        mem_free(encoded);
-        resp_request_free(&request);
+        snprintf(command, sizeof(command), "GET qps_key_%d", i);
+        snprintf(value, sizeof(value), "modified_%d", i);
+        snprintf(expected, sizeof(expected), "$%zu\r\n%s\r\n",
+                 strlen(value), value);
+        if (resp_testcase(connfd, command, expected) != 0)
+            goto done;
 
-        if (recv_msg(connfd, response, sizeof(response) - 1) <= 0)
-            break;
-
-        completed++;
+        completed += 4;
     }
+
+    if (resp_testcase(connfd, "SAVE", "+SAVED\r\n") != 0)
+        goto done;
+    resp_testcase(connfd, "CLOSE", "+CLOSED\r\n");
+
+done:
+    unlink(file_path);
 
     gettimeofday(&tv_end, NULL);
     mem_usage_read(&mem_end);
