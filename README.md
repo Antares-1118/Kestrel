@@ -15,12 +15,24 @@
 - 主从同步: 采用首次同步+增量同步的机制, 主节点监听到从节点连接后, 主动发送完整的KV存储快照，再发送快照生成期间产生的 RESP 日志(首次同步), 主节点每次操作数据库, 将客户端消息广播给从节点(增量同步)
 
 ## 快速开始
+
+### 编译
 ```
 cd kvstore
 make -f Makefile.master  #编译主节点
 make -f Makefile.slave   #编译从节点
 make -f Makefile.client  #编译客户端
-
+```
+### 启动主节点
+```
+./kvstore <客户端连接port> <从节点连接port>
+```
+### 启动从节点
+```
+./kvstore_slave <客户端连接port> <主节点连接port>
+```
+### 客户端
+```
 ./kvs_client <ip> <port> #开启客户端并连接主机, 输入命令+空行+回车发送一条完整的命令
 
 CREATE "file name"       #创建数据库
