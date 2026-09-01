@@ -78,6 +78,7 @@ int kvs_st_init(kvs_skiptable_t *inst){
 
     inst->sentinel_node = node;
     
+    
 
     return 0;
 
@@ -102,9 +103,8 @@ int kvs_st_create(kvs_skiptable_t *inst, char* file_path){
     if(inst == NULL) return -1;
 
     if(access(file_path, F_OK) == 0){
-        printf("File Exist\n");
-
-        return -1;
+        int ret = kvs_st_load(inst, file_path);
+        return 0;
     }
 
     int ret = kvs_st_init(inst);

@@ -282,7 +282,7 @@ void resp_request_free(resp_request_t *request)
     if (request == NULL)
         return;
 
-    if (request->argv != NULL) {
+    if (request->argv != NULL) {//逐项释放参数,再释放参数指针数组
         for (int i = 0; i < request->argc; i++) {
             if (request->argv[i] != NULL)
                 mem_free(request->argv[i]);
@@ -293,7 +293,7 @@ void resp_request_free(resp_request_t *request)
     if (request->argv_len != NULL)
         mem_free(request->argv_len);
 
-    request->argc = 0;
+    request->argc = 0;//重置请求,避免调用方继续使用已释放的数据
     request->argv = NULL;
     request->argv_len = NULL;
 }
@@ -335,6 +335,7 @@ int resp_encode_stream(const resp_request_t *request, char **out_buf, size_t *ou
     *out_buf = NULL;
     *out_len = 0;
 
+    //第一遍计算数组头和所有参数编码后的总长度。
     header_len = snprintf(number_buf, sizeof(number_buf),
                           "*%d\r\n", request->argc);
     if (header_len < 0 || (size_t)header_len >= sizeof(number_buf)) {
@@ -357,6 +358,7 @@ int resp_encode_stream(const resp_request_t *request, char **out_buf, size_t *ou
             return -1;
         }
 
+        //累加前检查size_t溢出,确保后续分配长度可信。
         if (total_len > (size_t)-1 - (size_t)bulk_header_len ||
             total_len + (size_t)bulk_header_len > (size_t)-1 - arg_len ||
             total_len + (size_t)bulk_header_len + arg_len > (size_t)-1 - 2) {
@@ -374,6 +376,7 @@ int resp_encode_stream(const resp_request_t *request, char **out_buf, size_t *ou
         return -2;
     }
 
+    //第二遍按RESP数组格式连续写入头部、参数和结尾\r\n。
     p = encoded;
     p += snprintf(p, total_len + 1, "*%d\r\n", request->argc);
 

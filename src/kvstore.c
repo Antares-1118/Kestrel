@@ -13,7 +13,6 @@
 char *file_path = NULL;
 char *tmplog_path = NULL;
 char *log_path = NULL;
-State cur_state = STATE_IDLE;
 
 
 #if ENABLE_ARRAY
@@ -38,7 +37,7 @@ const char *command[] = {
     "ASET", "AGET", "ADEL", "AMOD", "AEXIST", 
     "RSET", "RGET", "RDEL", "RMOD", "REXIST",
     "HSET", "HGET", "HDEL", "HMOD", "HEXIST", 
-    "SET", "GET", "DEL", "MOD", "EXIST", "SAVE","LOAD","CLOSE","CREATE",
+    "SSET", "SGET", "SDEL", "SMOD", "SEXIST", "SSAVE",
 };
 
 enum {
@@ -62,15 +61,12 @@ enum {
     KVS_CMD_HMOD,
     KVS_CMD_HEXIST,
     // skiptable
-    KVS_CMD_SET,
-    KVS_CMD_GET,
-    KVS_CMD_DEL,
-    KVS_CMD_MOD,
-    KVS_CMD_EXIST,
-    KVS_CMD_SAVE,
-    KVS_CMD_LOAD,
-    KVS_CMD_CLOSE,
-    KVS_CMD_CREATE,
+    KVS_CMD_SSET,
+    KVS_CMD_SGET,
+    KVS_CMD_SDEL,
+    KVS_CMD_SMOD,
+    KVS_CMD_SEXIST,
+    KVS_CMD_SSAVE,
 
     KVS_CMD_COUNT,
 };
@@ -78,6 +74,30 @@ enum {
 const char *response[] = {
 
 };
+
+int load_file(char *kvs_path){
+    if(file_path == NULL) return -1;
+    int ret = kvs_st_create(&global_skiptable, kvs_path);
+    if(ret == 0){
+        mem_free(kvs_path);
+        file_path = mem_alloc(strlen(kvs_path)+1);
+        strcpy(file_path, kvs_path);
+        printf("%s\n", file_path);
+        if(file_path==NULL){
+            printf("File_path error!\n");
+            return -1;
+        }
+        mem_free(tmplog_path);
+        mem_free(log_path);
+        tmplog_path = file2tmplog(file_path);
+        log_path = file2log(file_path);
+        FILE *fp = fopen(tmplog_path, "w");
+        if(fp){
+            fclose(fp);
+        }
+    }
+    return 0;
+}
 
 int init_kvengine(void){
 
@@ -101,6 +121,11 @@ int init_kvengine(void){
 #if ENABLE_SKIPTABLE
     memset(&global_skiptable, 0 ,sizeof(kvs_skiptable_t));
     kvs_st_init(&global_skiptable);
+    int ret = load_file("kvs_file");
+    if(ret != 0){
+        printf("File load failed: load_file\n");
+        return -1;
+    }
 #endif
 
     return 0;
@@ -125,52 +150,6 @@ void dest_kvengine(void){
     mem_free(file_path);
 }
 
-int kvs_split_cmd(char *msg, char *cmds[]){
-    if(msg == NULL || cmds == NULL) return -1;
-
-    int cmd_idx = 0;
-    char *cmd = strtok(msg, "\r\n");
-    while(cmd!=NULL){
-        cmds[cmd_idx++] = cmd;
-        cmd = strtok(NULL, "\r\n");
-    }
-
-    return cmd_idx;
-}
-
-int kvs_split_token(char *cmd, char *tokens[]){
-    if(cmd == NULL || tokens == NULL) return -1;
-
-    int idx=0;
-    char *token = strtok(cmd, " ");
-
-    while(token!=NULL){
-        //printf("idx: %d, token: %s\n",idx,token);
-        
-        size_t len = strlen(token);
-        if(len>0 && token[0]=='\''){
-            token++;
-            len--;
-            if(len>0 && token[len-1]=='\''){
-                token[len-1] = '\0';
-            }
-        }
-
-        if (idx >= KVS_MAX_TROKENS - 1) return -1;
-        tokens[idx++] = token;   
-        //printf("%s\n", token);
-        token = strtok(NULL, " ");  
-        
-    }
-
-    return idx;
-
-}
-
-//SET KEY VALUE
-//tokens[0]:SET
-//tokens[1]:KEY
-//tokens[2]:VALUE
 
 int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t* request){
 
@@ -389,6 +368,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
 
 #if ENABLE_SKIPTABLE
 //rbtree
+
+/*
         case KVS_CMD_CREATE:
             if(cur_state == STATE_WORK) {
                 length = sprintf(response, "-ERR Working on file now!\r\n");
@@ -418,7 +399,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 mem_free(file_path);
             }
             break;
-
+*/
+/*
         case KVS_CMD_LOAD:
             if(cur_state == STATE_WORK) {
                 length = sprintf(response, "-ERR Working on file now!\r\n");
@@ -457,7 +439,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 length = sprintf(response, "-ERR Load failed!\r\n");
             }
             break;
-
+*/
+/*
         case KVS_CMD_CLOSE:
             if(cur_state == STATE_IDLE) {
                 length = sprintf(response, "-ERR No file opened!\r\n");
@@ -480,12 +463,9 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 cur_state = STATE_IDLE;
             }
             break;
+*/
 
-        case KVS_CMD_SET:
-            if(cur_state == STATE_IDLE) {
-                length = sprintf(response, "-ERR No file opened!\r\n");
-                break;
-            }
+        case KVS_CMD_SSET:
             ret = kvs_st_set(&global_skiptable, opnd_1, opnd_2);
             if(ret < 0){
                 length = sprintf(response, "-ERR Set failed\r\n");
@@ -502,11 +482,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             }                 
             break;
 
-        case KVS_CMD_GET:{
-            if(cur_state == STATE_IDLE) {
-                length = sprintf(response, "-ERR No file opened!\r\n");
-                break;
-            }
+        case KVS_CMD_SGET:{
             char *result = kvs_st_get(&global_skiptable, opnd_1);
             if(result == NULL){
                 length = sprintf(response, "+NO EXIST\r\n");
@@ -516,11 +492,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             }
             break;
         }
-        case KVS_CMD_DEL:
-            if(cur_state == STATE_IDLE) {
-                length = sprintf(response, "-ERR No file opened\r\n");
-                break;
-            }
+        case KVS_CMD_SDEL:
             ret = kvs_st_delete(&global_skiptable, opnd_1);
             if(ret < 0){
                 length = sprintf(response, "-ERR Delete failed\r\n");
@@ -537,11 +509,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             }
             break;
 
-        case KVS_CMD_MOD:
-            if(cur_state == STATE_IDLE) {
-                length = sprintf(response, "-ERR No file opened\r\n");
-                break;
-            }
+        case KVS_CMD_SMOD:
             ret = kvs_st_mod(&global_skiptable, opnd_1, opnd_2);
             if(ret < 0){
                 length = sprintf(response, "-ERR Mod failed\r\n");
@@ -558,11 +526,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             }   
             break;
         
-        case KVS_CMD_EXIST:
-            if(cur_state == STATE_IDLE) {
-                length = sprintf(response, "-ERR No file opened\r\n");
-                break;
-            }
+        case KVS_CMD_SEXIST:
             ret = kvs_st_exist(&global_skiptable, opnd_1);
             if(ret == 0){
                 length = sprintf(response, "+EXIST\r\n");
@@ -572,11 +536,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             }
             break;
 
-        case KVS_CMD_SAVE:
-            if(cur_state == STATE_IDLE) {
-                length = sprintf(response, "-ERR No file opened\r\n");
-                break;
-            }
+        case KVS_CMD_SSAVE:
             ret = kvs_st_save(&global_skiptable, file_path);
             if(ret == 0){
                 length = sprintf(response, "+SAVED\r\n");
@@ -586,7 +546,6 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 length = sprintf(response, "-ERR Save failed\r\n");
             }
             break;
-
 
 #endif
 
@@ -599,34 +558,6 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
 
 }
 
-
-/*
-int kvs_protocol(char *msg, int length, char *response){
-    if(msg==NULL || length<=0 || response==NULL)return -1;
-
-    char *_msg = mem_alloc(length + 1);
-    if (_msg == NULL)
-        return -1;
-    memcpy(_msg, msg, length);
-    _msg[length] = '\0';
-
-    msg[length] = '\0';
-    //printf("recv %d: %s\n", length, cmd);
-
-    char *tokens[KVS_MAX_TROKENS] = {0};
-
-    int count = kvs_split_token(msg, tokens);
-    if(count == -1) return -1;
-
-    //memcpy(response, msg, length);
-
-    int ret =  kvs_filter_protocol(tokens, count, response, _msg);
-    mem_free(_msg);
-    _msg = NULL;
-
-    return ret;
-}
-*/
 size_t kvs_response_capacity(char **tokens, int count, int msg_length)
 {
     size_t capacity = (size_t)msg_length + 3;
@@ -659,40 +590,7 @@ size_t kvs_response_capacity(char **tokens, int count, int msg_length)
     return capacity;
 }
 
-/*int kvs_protocol(char *msg, int length, char **response)
-{
-    if (msg == NULL || length <= 0 || response == NULL)
-        return -1;
-
-    char *original_msg = mem_alloc((size_t)length + 1);
-    if (original_msg == NULL)
-        return -1;
-    memcpy(original_msg, msg, (size_t)length);
-    original_msg[length] = '\0';
-    msg[length] = '\0';
-
-    char *tokens[KVS_MAX_TROKENS] = {0};
-    int count = kvs_split_token(msg, tokens);
-    if (count <= 0) {
-        mem_free(original_msg);
-        return -1;
-    }
-
-    size_t capacity = kvs_response_capacity(tokens, count, length);
-    *response = mem_alloc(capacity);
-    if (*response == NULL) {
-        mem_free(original_msg);
-        return -1;
-    }
-    memset(*response, 0, capacity);
-
-    int ret = kvs_filter_protocol(tokens, count, *response, original_msg);
-    mem_free(original_msg);
-    return ret;
-}
-*/
 int execute_request(resp_request_t *request, char **response){
-
 	if(request==NULL||response==NULL) return -1;
     char *tokens[request->argc];
 	size_t request_len=0;
