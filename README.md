@@ -43,3 +43,12 @@ MOD "key"  "value"       #修改键值对
 SAVE                     #保存数据库
 CLOSE                    #关闭当前数据库
 ```
+## 性能测试
+1.对比不同内存池下的性能(多次测试取平均值)
+```
+./testcase <ip> <port> <testmode>
+```
+|method|虚拟内存|物理内存|qps|
+|malloc|25340|8736|5700|
+|jemalloc|43304|9960|5796|
+|ksv_mem|25340|8738|5715|
