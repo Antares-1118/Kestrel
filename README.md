@@ -49,6 +49,7 @@ CLOSE                    #关闭当前数据库
 ./testcase <ip> <port> <testmode>
 ```
 |method|虚拟内存|物理内存|qps|
+|---|---|---|---|
 |malloc|25340|8736|5700|
 |jemalloc|43304|9960|5796|
 |ksv_mem|25340|8738|5715|
