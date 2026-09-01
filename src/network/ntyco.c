@@ -126,7 +126,7 @@ void server_reader(void *arg) {
 	recv_buf_init(&recv_buf);
 	int connection_error = 0;
 
-	while (!connection_error) {
+	while (!connection_error) {//接收请求字节流并扩容缓冲区
 		char tmp_buf[1024];
 		int ret = recv(fd, tmp_buf, sizeof(tmp_buf), 0);
 		if (ret <= 0)
@@ -136,7 +136,7 @@ void server_reader(void *arg) {
 			break;
 		}
 
-		while (recv_buf.len > 0) {
+		while (recv_buf.len > 0) {//处理请求
 			resp_request_t request = {0};
 			size_t consumed = 0;
 			char *response = NULL;

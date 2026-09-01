@@ -190,9 +190,9 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
 
     size_t parse_result = 0;
 
-    if(buf[p] == '*' && (p+1) < buf_len){
+    if(buf[p] == '*' && (p+1) < buf_len){//解析到数组
         int start = p;
-        while(!(buf[p] == '\r' && buf[p + 1] == '\n')){
+        while(!(buf[p] == '\r' && buf[p + 1] == '\n')){//扫描最近的\r\n
             if (p + 1 >= buf_len)
                 return -1;
 
@@ -201,17 +201,17 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
 
             p++;
         }
-        int len = p - start -1;
+        int len = p - start -1;//记录数组长度
         char tmp_buf[len+1];
         memcpy(tmp_buf, buf+1, len);
         tmp_buf[len] = '\0';
         char *endptr;
         unsigned long ul_val = strtoul(tmp_buf, &endptr, 10);
-        request->argc = (size_t)ul_val;
+        request->argc = (size_t)ul_val;//数组长度赋值
         if(request->argc > RESP_MAX_ARGS){
             return 2;
         }
-        if((p+2)<=buf_len){
+        if((p+2)<=buf_len){//跳过\r\n继续扫描
             p+=2;
         }else{
             return -1;
@@ -221,7 +221,7 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
         return -1;
     }
     
-    request->argv = (char**)mem_alloc(sizeof(char*) * request->argc);
+    request->argv = (char**)mem_alloc(sizeof(char*) * request->argc);//初始化参数数组,参数长度数组
     if (request->argv == NULL) {
         return 1;
     }
@@ -237,10 +237,10 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
         request->argv_len[i] = 0;
     }
 
-    for(int i=0;i<request->argc;i++){
+    for(int i=0;i<request->argc;i++){//扫描所有参数
         if(buf[p] == '$' && (p+1)<=buf_len){
             int start = p;
-            while(!(buf[p] == '\r' && buf[p + 1] == '\n')){
+            while(!(buf[p] == '\r' && buf[p + 1] == '\n')){//扫描到最近的\r\n
                 if (p + 1 >= buf_len)
                     return -1;
 
@@ -249,32 +249,31 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
 
                 p++;
             }
-            int len = p - start - 1;
+            int len = p - start - 1;//记录参数长度
             char tmp_buf[len+1];
             memcpy(tmp_buf, buf + start + 1, len);
             tmp_buf[len] = '\0';
             char *endptr;
             unsigned long ul_val = strtoul(tmp_buf, &endptr, 10);
-            request->argv_len[i] = (size_t)ul_val;
+            request->argv_len[i] = (size_t)ul_val;//参数长度数组赋值
             if((p+2)<buf_len){
                 p+=2;
             }else{
                 return -1;
             }
-            request->argv[i] = mem_alloc(request->argv_len[i] + 1);
+            request->argv[i] = mem_alloc(request->argv_len[i] + 1);//为参数分配空间,并为参数数组赋值
             if (request->argv[i] == NULL) return -2;
             memcpy(request->argv[i], buf + p, request->argv_len[i]);
             request->argv[i][request->argv_len[i]] = '\0';
             p += request->argv_len[i];
-            if (p + 2 > buf_len ||
-                buf[p] != '\r' || buf[p + 1] != '\n')
+            if (p + 2 > buf_len || buf[p] != '\r' || buf[p + 1] != '\n')//判断是否以\r\n结尾(完整性)
                 return -1;
             p += 2;
         }else{
             return -1;
         }        
     }
-    *consumed = p;
+    *consumed = p;//记录p的位置,消费缓冲区
     return 0;
 }
 
