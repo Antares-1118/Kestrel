@@ -31,7 +31,7 @@ make -f Makefile.client  #编译客户端
 ```
 ./kvstore_slave <客户端连接port> <主节点连接port>
 ```
-### 客户端
+### 客户端操作
 ```
 ./kvs_client <ip> <port> #开启客户端并连接节点, 输入命令+空行+回车发送一条完整的命令
 
