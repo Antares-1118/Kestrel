@@ -7,6 +7,8 @@
 #include "../kvstore.h"
 #include "../kvs_wal.h"
 #include "../RESP2/kvs_resp.h"
+#include "kvs_engine.h"
+#include <zlib.h>
 
 #if ENABLE_SKIPTABLE
 #if 0
@@ -434,28 +436,135 @@ static int load_snapshot_and_logs(kvs_skiptable_t *inst, char *file_path)
 
 //全量持久化
 #if FULL_SYNC
-int kvs_st_load(kvs_skiptable_t *inst, char* file_path){
-    return load_snapshot_and_logs(inst, file_path);
+int kvs_st_load(kvs_skiptable_t *inst, const char* file_path){
+    if(inst==NULL||file_path==NULL) return -1;
+    
+    FILE *fp = fopen(file_path, "rb");
+    for(;;){
+        uint32_t key_len, value_len;
+        size_t ret = fread(&key_len, sizeof(uint32_t), 1, fp);
+        if(ret == 0){
+            break;
+        }
+        
+        char *key = malloc(key_len + 1);
+        if(key == NULL){
+            fclose(fp);
+            return -1;
+        }
+        ret = fread(key, 1, key_len, fp);
+        if(ret != key_len){
+            free(key);
+            fclose(fp);
+            return -1;
+        }
+        key[key_len] = '\0';
+
+        ret = fread(&value_len, sizeof(uint32_t), 1, fp);
+        if(ret == 0){
+            free(key);
+            fclose(fp);
+            return -1;           
+        }
+        char *value = malloc(value_len + 1);
+        if(value == NULL){
+            free(key);
+            fclose(fp);
+            return -1;
+        }
+        ret = fread(value, 1, value_len, fp);
+        if(ret != value_len){
+            free(key);
+            free(value);
+            fclose(fp);
+            return -1;        
+        }
+        value[value_len] = '\0';
+        //=======================crc校验逻辑开始=======================
+        uLong saved_crc;
+        ret = fread(&saved_crc, sizeof(uLong), 1, fp);
+        if(ret != 1){ // 读不到crc，文件截断损坏
+                    free(key);
+                    free(value);
+                    fclose(fp);
+                    return -1;
+        }  
+        uLong calc_crc = crc32(0, Z_NULL, 0);
+        calc_crc = crc32(calc_crc, (Bytef *)&key_len, sizeof(uint32_t));
+        calc_crc = crc32(calc_crc, (const Bytef *)key, key_len);
+        calc_crc = crc32(calc_crc, (Bytef *)&value_len, sizeof(uint32_t));
+        calc_crc = crc32(calc_crc, (const Bytef *)value, value_len);   
+        if(calc_crc != saved_crc){
+                    printf("crc check failed! record corrupted\n");
+                    free(key);
+                    free(value);
+                    fclose(fp);
+                    return -1;
+        }   
+        //=======================crc校验逻辑结束=======================
+        ret = kvs_st_set(inst, key, value);
+        free(key);
+        free(value);
+        if(ret != 0){
+            fclose(fp);
+            return -1;
+        }
+    }
+    fclose(fp);
+    return 0;
 }
 
 int kvs_st_save(kvs_skiptable_t *inst, char* file_path){
 
     if(inst==NULL||file_path==NULL) return -1;
 
-    FILE *fp = fopen(file_path, "w+");
+    FILE *fp = fopen(file_path, "wb");
     if(fp==NULL){
         printf("fopen failed");
         return -1;
     }
 
     kvs_st_node_t *p = inst->sentinel_node;
+
     if(p==NULL){
         fclose(fp);
         printf("list no exist\n");
         return -1;
     }
     while(p->next[0]!=NULL){
-        fprintf(fp, "%s,%s\r\n", p->next[0]->key, p->next[0]->value);
+        uint32_t key_len = strlen(p->next[0]->key);
+        uint32_t value_len = strlen(p->next[0]->value);
+        uLong rec_crc = crc32(0, Z_NULL, 0);
+
+        int ret = fwrite(&key_len, sizeof(uint32_t), 1, fp);
+        rec_crc = crc32(rec_crc, (Bytef *)&key_len, sizeof(uint32_t));
+        if(ret != 1){
+            fclose(fp);
+            return -1;
+        }
+        ret = fwrite(p->next[0]->key, 1, key_len, fp);
+        rec_crc = crc32(rec_crc, (const Bytef *)p->next[0]->key, key_len);
+        if(ret != key_len){
+            fclose(fp);
+            return -1;
+        }
+        ret = fwrite(&value_len, sizeof(uint32_t), 1, fp);
+        rec_crc = crc32(rec_crc, (Bytef *)&value_len, sizeof(uint32_t));
+        if(ret != 1){
+            fclose(fp);
+            return -1;
+        }
+        ret = fwrite(p->next[0]->value, 1, value_len, fp);
+        rec_crc = crc32(rec_crc, (const Bytef *)p->next[0]->value, value_len);
+        if(ret != value_len){
+            fclose(fp);
+            return -1;
+        }
+        ret = fwrite(&rec_crc, sizeof(uLong), 1, fp);
+        if(ret != 1){
+                    fclose(fp);
+                    return -1;
+        }
         p=p->next[0];
     }
     int ret = fflush(fp);

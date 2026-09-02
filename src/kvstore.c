@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include "config.h"
+#include "./persist/kvs_pers.h"
 
 extern int config_load(const char *filename, AppConfig *config);
 extern void config_init(AppConfig *config);
@@ -79,29 +80,7 @@ const char *response[] = {
 
 };
 
-int load_file(char *kvs_path){
-    if(file_path == NULL) return -1;
-    int ret = kvs_st_create(&global_skiptable, kvs_path);
-    if(ret == 0){
-        mem_free(kvs_path);
-        file_path = mem_alloc(strlen(kvs_path)+1);
-        strcpy(file_path, kvs_path);
-        printf("%s\n", file_path);
-        if(file_path==NULL){
-            printf("File_path error!\n");
-            return -1;
-        }
-        mem_free(tmplog_path);
-        mem_free(log_path);
-        tmplog_path = file2tmplog(file_path);
-        log_path = file2log(file_path);
-        FILE *fp = fopen(tmplog_path, "w");
-        if(fp){
-            fclose(fp);
-        }
-    }
-    return 0;
-}
+
 
 int init_kvengine(void){
 
@@ -169,14 +148,16 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
 
     int length = 0;
     int ret = 0;
-    char *opnd_1;
-    char *opnd_2;
+    char *opnd_1=NULL;
+    char *opnd_2=NULL;
     //printf("%s",request->argv[0]);
     if(request->argc>1){
+        
         opnd_1 = request->argv[1];
         //printf("%s",request->argv[1]);
     }
     if(request->argc>2){
+        
         opnd_2 = request->argv[2];
         //printf("%s",request->argv[2]);
     }
@@ -470,6 +451,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
 */
 
         case KVS_CMD_SSET:
+            if(opnd_1 == NULL||opnd_2 == NULL){
+                length = sprintf(response, "-ERR Wrong CMD!\r\n");
+                break;               
+            }
             ret = kvs_st_set(&global_skiptable, opnd_1, opnd_2);
             if(ret < 0){
                 length = sprintf(response, "-ERR Set failed\r\n");
@@ -487,6 +472,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             break;
 
         case KVS_CMD_SGET:{
+            if(opnd_1 == NULL||opnd_2 != NULL){
+                length = sprintf(response, "-ERR Wrong CMD!\r\n");
+                break;               
+            }
             char *result = kvs_st_get(&global_skiptable, opnd_1);
             if(result == NULL){
                 length = sprintf(response, "+NO EXIST\r\n");
@@ -497,6 +486,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             break;
         }
         case KVS_CMD_SDEL:
+            if(opnd_1 == NULL||opnd_2 != NULL){
+                length = sprintf(response, "-ERR Wrong CMD!\r\n");
+                break;               
+            }
             ret = kvs_st_delete(&global_skiptable, opnd_1);
             if(ret < 0){
                 length = sprintf(response, "-ERR Delete failed\r\n");
@@ -514,6 +507,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             break;
 
         case KVS_CMD_SMOD:
+            if(opnd_1 == NULL||opnd_2 != NULL){
+                length = sprintf(response, "-ERR Wrong CMD!\r\n");
+                break;               
+            }
             ret = kvs_st_mod(&global_skiptable, opnd_1, opnd_2);
             if(ret < 0){
                 length = sprintf(response, "-ERR Mod failed\r\n");
@@ -531,6 +528,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             break;
         
         case KVS_CMD_SEXIST:
+            if(opnd_1 == NULL||opnd_2 != NULL){
+                length = sprintf(response, "-ERR Wrong CMD!\r\n");
+                break;               
+            }
             ret = kvs_st_exist(&global_skiptable, opnd_1);
             if(ret == 0){
                 length = sprintf(response, "+EXIST\r\n");
@@ -541,6 +542,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
             break;
 
         case KVS_CMD_SSAVE:
+            if(opnd_1 != NULL||opnd_2 != NULL){
+                length = sprintf(response, "-ERR Wrong CMD!\r\n");
+                break;               
+            }
             ret = kvs_st_save(&global_skiptable, file_path);
             if(ret == 0){
                 length = sprintf(response, "+SAVED\r\n");
@@ -693,7 +698,7 @@ int main(){
 
     config_init(&g_config);
 
-    int ret = config_load("../config/config.ini", &g_config);
+    int ret = config_load("./config/config.ini", &g_config);
 
     int port_1 = g_config.port;
     int port_2 = g_config.m2s_port;

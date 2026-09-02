@@ -87,6 +87,9 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
         if(strcmp(key, "PERSISTENCE_MODE") == 0){
             snprintf(config->PERSISTENCE_MODE, sizeof(config->PERSISTENCE_MODE), "%s", value);
         }
+        if(strcmp(key, "ENGINE") == 0){
+            snprintf(config->ENGINE, sizeof(config->ENGINE), "%s", value);
+        }
     }
 
     fclose(fp);
@@ -104,5 +107,6 @@ void config_init(AppConfig *config){
     strcpy(config->file_path, "kvs_file");
     strcpy(config->ROLE, "ROLE_MASTER");
     strcpy(config->PERSISTENCE_MODE, "RDB");
-
+    strcpy(config->ENGINE, "skiptable");
+    
 }

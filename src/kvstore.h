@@ -161,6 +161,8 @@ typedef struct skiptable_s{
     int current_max_level;
 }kvs_skiptable_t;
 
+extern kvs_skiptable_t global_skiptable;
+
 int kvs_split_token(char *msg, char *tokens[]);
 //int kvs_protocol(char *msg, int length, char **response);
 int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t* request);
@@ -170,7 +172,7 @@ char *get_filename(const char *path);
 int kvs_st_init(kvs_skiptable_t *inst);
 
 int kvs_st_create(kvs_skiptable_t *inst, char* file_path);
-int kvs_st_load(kvs_skiptable_t *inst, char *file_path);
+int kvs_st_load(kvs_skiptable_t *inst, const char *file_path);
 int kvs_st_save(kvs_skiptable_t *inst, char *file_path);
 
 int kvs_st_destory(kvs_skiptable_t *inst);

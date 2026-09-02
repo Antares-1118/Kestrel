@@ -10,7 +10,8 @@ typedef struct{
     char file_path[256];
     char ROLE[16];
     char PERSISTENCE_MODE[8];
-
+    char ENGINE[16];
+    
 }AppConfig;
 
 extern AppConfig g_config;
