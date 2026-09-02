@@ -83,63 +83,6 @@ int connect_tcp_server(const char *ip, unsigned short port){
 }
 
 
-void skiptable_testcase_1w(int connfd){
-
-    int count = 15000;
-    int i=0;
-    
-    struct timeval tv_begin;
-    gettimeofday(&tv_begin, NULL);
-    testcase(connfd, "SCREATE /home/hjz/linux_hyper/9.1/teacher3.csv", "CREATED\r\n", "SCREATE");
-
-    for(i=0;i<count;i++){
-        char cmd[128] = {0};
-        snprintf(cmd,128,"SSET Student%d hanjinzhi%d",i,i);
-        testcase(connfd, cmd, "OK\r\n", "SSET_Student");
-    }
-    for(i=0;i<count;i++){
-        char cmd[128] = {0};
-        snprintf(cmd,128,"SGET Student%d",i);
-        char result[128] = {0};   
-        snprintf(result,128,"hanjinzhi%d\r\n",i);     
-        testcase(connfd, cmd, result, "SGET_Student");
-    }
-    for(i=0;i<count;i++){
-        char cmd[128] = {0};
-        snprintf(cmd,128,"SMOD Student%d hjz%d",i,i);
-        testcase(connfd, cmd, "OK\r\n", "SMOD_Student");
-    }
-
-    testcase(connfd, "SSAVE", "SAVED\r\n", "SSAVE");
-    testcase(connfd, "SCLOSE", "CLOSED\r\n", "CLOSE");
-    testcase(connfd, "SLOAD /home/hjz/linux_hyper/9.1/teacher3.csv", "LOADED\r\n", "SLOAD");
-    for(i=0;i<count;i++){
-        char cmd[128] = {0};
-        snprintf(cmd,128,"SSET teacher%d hanjinzhi%d",i,i);
-        testcase(connfd, cmd, "OK\r\n", "RSET_taecher");
-    }
-    for(i=0;i<count;i++){
-        char cmd[128] = {0};
-        snprintf(cmd,128,"SGET teacher%d",i);
-        char result[128] = {0};   
-        snprintf(result,128,"hanjinzhi%d\r\n",i);     
-        testcase(connfd, cmd, result, "SGET_taecher");
-    }
-    for(i=0;i<count;i++){
-        char cmd[128] = {0};
-        snprintf(cmd,128,"SMOD teacher%d hjz%d",i,i);
-        testcase(connfd, cmd, "OK\r\n", "SMOD_taecher");
-    }
-
-    testcase(connfd, "SSAVE", "SAVED\r\n", "SSAVE");
-    testcase(connfd, "SCLOSE", "CLOSED\r\n", "CLOSE");
-    struct timeval tv_end;
-    gettimeofday(&tv_end, NULL);
-    int time_used = TIME_SUB_MS(tv_end, tv_begin);
-
-    printf("time used: %d, qps: %d\n", time_used, 90000*1000/time_used);
-
-}
 
 static int resp_testcase(int connfd, const char *command,
                          const char *expected)

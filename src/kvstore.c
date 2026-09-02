@@ -6,9 +6,13 @@
 #include <limits.h>
 #include "kvstore.h"
 #include "RESP2/kvs_resp.h"
-#include "wal.h"
+#include "kvs_wal.h"
 #include <sys/socket.h>
 #include <sys/types.h>
+#include "config.h"
+
+extern int config_load(const char *filename, AppConfig *config);
+extern void config_init(AppConfig *config);
 
 char *file_path = NULL;
 char *tmplog_path = NULL;
@@ -683,27 +687,20 @@ int kvs_psync(int fd, char* path, char* response, size_t response_size){
 
 
 //port, kvs_protocol
-int main(int argc, char *argv[]){
-
-    if(argc != 3) return -1;
+int main(){
 
     mem_init();
 
-    int port_1 = atoi(argv[1]);
-    int port_2 = atoi(argv[2]);
+    config_init(&g_config);
+
+    int ret = config_load("../config/config.ini", &g_config);
+
+    int port_1 = g_config.port;
+    int port_2 = g_config.m2s_port;
 
     init_kvengine();
 
-#if (NETWORK_SELECT == NETWORK_REACTOR)
-    reactor_start(port, kvs_protocol);
-
-#elif (NETWORK_SELECT == NETWORK_PROACTOR)
-    proactor_start(port, kvs_protocol);
-
-#elif (NETWORK_SELECT == NETWORK_NTYCO)
     ntyco_start(port_1, port_2, execute_request);
-
-#endif
 
     mem_destroy();
 

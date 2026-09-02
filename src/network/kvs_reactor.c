@@ -13,7 +13,7 @@
 #include <errno.h>
 #include <sys/time.h>
 
-#include "../server.h"
+#include "../kvs_server.h"
 
 
 #define CONNECTION_SIZE			1024 // 1024 * 1024

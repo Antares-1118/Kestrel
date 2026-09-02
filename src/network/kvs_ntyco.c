@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include "../kvstore.h"
 #include "../RESP2/kvs_resp.h"
+#include "../config.h"
 
 typedef struct{
 	char *buf;
@@ -276,7 +277,7 @@ void s_server(void *arg) {
 	struct sockaddr_in serv;
 	serv.sin_family = AF_INET;
 	serv.sin_port = htons(port);
-	inet_pton(AF_INET, "192.168.175.130", &serv.sin_addr);
+	inet_pton(AF_INET, g_config.server_ip, &serv.sin_addr);
 	
 	int ret = connect(fd, (struct sockaddr*)&serv, sizeof(serv));
 	char buf[1024]={0};

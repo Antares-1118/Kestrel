@@ -3,14 +3,10 @@
 
 #include <stddef.h>
 
-typedef struct resp_request resp_request_t;
 
-#define NETWORK_REACTOR         0
-#define NETWORK_PROACTOR        1
-#define NETWORK_NTYCO           2
+
 #define KVS_MAX_TROKENS         1024
 #define KVS_MAX_CMDS			1024
-#define NETWORK_SELECT          NETWORK_NTYCO
 
 #define ENABLE_ARRAY            0
 #define ENABLE_RBTREE           0
@@ -22,17 +18,11 @@ typedef struct resp_request resp_request_t;
 #define ROLE_MASTER             1
 #endif
 
-typedef enum {
-    STATE_IDLE,
-    STATE_WORK,
-} State;
-
-
+typedef struct resp_request resp_request_t;
 
 extern char *file_path;
 extern char *tmplog_path;
 extern char *log_path;
-extern State cur_state;
 extern int slave_fd;
 
 typedef int (*msg_handler)(char *rmsg, int length, char *kvs_response);

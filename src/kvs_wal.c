@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "kvstore.h"
-#include "wal.h"
+#include "kvs_wal.h"
 
 char *file2tmplog(const char *path){
     //拷贝副本接收kv文件路径

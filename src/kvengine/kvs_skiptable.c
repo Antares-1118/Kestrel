@@ -5,7 +5,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include "../kvstore.h"
-#include "../wal.h"
+#include "../kvs_wal.h"
 #include "../RESP2/kvs_resp.h"
 
 #if ENABLE_SKIPTABLE
