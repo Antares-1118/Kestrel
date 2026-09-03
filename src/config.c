@@ -49,7 +49,7 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
 
     char line[512];
     while(fgets(line, sizeof(line), fp)){
-        line[strspn(line, "\r\n")] = '\0';
+        line[strcspn(line, "\r\n")] = '\0';
 
         if(line[0] == ' ' || line[0] == '#' || line[0] == ';' || line[0] == '['){
             continue;
@@ -61,7 +61,7 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
         *equal = '\0';
 
         char *key = line;
-        char *value = line + 1;
+        char *value = equal + 1;
 
         key = trim(key);
         value = trim(value);

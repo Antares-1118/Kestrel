@@ -9,8 +9,8 @@
 #include "../RESP2/kvs_resp.h"
 #include "kvs_engine.h"
 #include <zlib.h>
+#include "../config.h"
 
-#if ENABLE_SKIPTABLE
 #if 0
 #define MAX_LEVEL 20
 
@@ -27,6 +27,8 @@ typedef struct skiptable_s{
 #endif
 
 kvs_skiptable_t global_skiptable;
+
+
 
 kvs_st_node_t *sentinel_init(void)
 {
@@ -405,38 +407,10 @@ static int replay_resp_log(kvs_skiptable_t *inst, const char *log_path)
     return 0;
 }
 
-static int load_snapshot_and_logs(kvs_skiptable_t *inst, char *file_path)
-{
-    char *log_path;
-    char *tmplog_path;
-    int ret;
 
-    if(inst == NULL || file_path == NULL) return -1;
-    if(kvs_st_init(inst) != 0) return -1;
-
-    ret = load_snapshot(inst, file_path);
-    if(ret != 0) return -1;
-
-    log_path = file2log(file_path);
-    tmplog_path = file2tmplog(file_path);
-    if(log_path == NULL || tmplog_path == NULL){
-        if(log_path != NULL) mem_free(log_path);
-        if(tmplog_path != NULL) mem_free(tmplog_path);
-        return -1;
-    }
-
-    ret = replay_resp_log(inst, log_path);
-    if(ret == 0)
-        ret = replay_resp_log(inst, tmplog_path);
-
-    mem_free(log_path);
-    mem_free(tmplog_path);
-    return ret;
-}
 
 //全量持久化
-#if FULL_SYNC
-int kvs_st_load(kvs_skiptable_t *inst, const char* file_path){
+static int kvs_st_rdb_load(kvs_skiptable_t *inst, const char* file_path){
     if(inst==NULL||file_path==NULL) return -1;
     
     FILE *fp = fopen(file_path, "rb");
@@ -514,7 +488,7 @@ int kvs_st_load(kvs_skiptable_t *inst, const char* file_path){
     return 0;
 }
 
-int kvs_st_save(kvs_skiptable_t *inst, char* file_path){
+static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
 
     if(inst==NULL||file_path==NULL) return -1;
 
@@ -577,111 +551,67 @@ int kvs_st_save(kvs_skiptable_t *inst, char* file_path){
     return 0;
 }
 
-#endif
 
-#if DELTA_SYNC
-int kvs_st_load(kvs_skiptable_t *inst, char *file_path)
+static int kvs_st_aof_load(kvs_skiptable_t *inst, const char *file_path)
 {
-    return load_snapshot_and_logs(inst, file_path);
-}
+    char *log_path;
+    char *tmplog_path;
+    int ret;
 
-int kvs_st_save(kvs_skiptable_t *inst, char* file_path){
+    if(inst == NULL || file_path == NULL) return -1;
+    if(kvs_st_init(inst) != 0) return -1;
 
-    if(inst==NULL||file_path==NULL) return -1;
+    ret = load_snapshot(inst, file_path);
+    if(ret != 0) return -1;
 
-    char *log_path = file2log(file_path);
-
-    if(log_path == NULL||access(log_path, F_OK) != 0) {
+    log_path = file2log(file_path);
+    tmplog_path = file2tmplog(file_path);
+    if(log_path == NULL || tmplog_path == NULL){
+        if(log_path != NULL) mem_free(log_path);
+        if(tmplog_path != NULL) mem_free(tmplog_path);
         return -1;
     }
 
-    FILE *log = fopen(log_path, "r+");
-    long lines = 0;
-    int ch;
-    while ((ch = fgetc(log)) != EOF)
-    {
-        if (ch == '\n')
-            lines++;
-    }
-    fclose(log);
-    if(lines <= 0){
-        return 0;
-    }else{
-        FILE *fp = fopen(file_path, "w+");
-        if(fp==NULL){
-            printf("fopen failed");
-            return -1;
-        }
+    ret = replay_resp_log(inst, log_path);
+    if(ret == 0)
+        ret = replay_resp_log(inst, tmplog_path);
 
-        kvs_st_node_t *p = inst->sentinel_node;
-        if(p==NULL){
-            fclose(fp);
-            printf("list no exist\n");
-            return -1;
-        }
-        while(p->next[0]!=NULL){
-            fprintf(fp, "%s,%s\r\n", p->next[0]->key, p->next[0]->value);
-            p=p->next[0];
-        }
-        int ret = fflush(fp);
-        if(ret!=0){
-            fclose(fp);
-            printf("fflush failed\n");
-            return -1;
-        }
-        log = fopen(log_path, "w");
-        if (log == NULL)
-        {
-            perror("fopen failed");
-            return -1;
-        }
-        fclose(log);
-        fclose(fp);
-        return 0;
-    }
-
+    mem_free(log_path);
+    mem_free(tmplog_path);
+    return ret;
 }
-#endif
 
-
-
-
-
-
-
-#if 0
-int main(int argc, char*argv[]){
-
-    srand((unsigned int)time(NULL));
-
-    int ret = st_create(&global_skiptable);
-
-    if(ret!=0){
-        printf("st_create");
-        return -1;
-    }
-    char *key="hjz";
-    char *value="187";
-    kvs_st_node_t *node= st_get(&global_skiptable,key);
-    if(node==NULL){
-        printf("1.st_get->PASS\n");
-    }
-
-    ret = st_set(&global_skiptable,key,value);
-    if(ret==0){
-    printf("2.st_set->PASS\n");
-    }   
-    node= st_get(&global_skiptable,key);
-    if(strcmp(node->key, key) == 0){
-        printf("3.value:%s, st_get->PASS\n",node->value);
-    }
-
+int kvs_st_aof_save(kvs_skiptable_t *inst, const char* file_path){
 
     return 0;
 
-
-
 }
-#endif
 
-#endif
+int kvs_st_save(kvs_skiptable_t *inst, const char *path){
+    if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0){
+        printf("rdb_save\n");
+        return kvs_st_rdb_save(inst, path);
+    }
+
+    if(strcmp(g_config.PERSISTENCE_MODE, "AOF") == 0){
+        printf("aof_save\n");
+        return kvs_st_aof_save(inst, path);
+    }
+
+    return -1;
+}
+
+int kvs_st_load(kvs_skiptable_t *inst, const char *path){
+
+    if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0){
+        printf("rdb_load\n");
+        return kvs_st_rdb_load(inst, path);
+    }
+
+    if(strcmp(g_config.PERSISTENCE_MODE, "AOF") == 0){
+        printf("aof_load\n");
+        return kvs_st_aof_load(inst, path);
+    }
+
+    return -1;
+}

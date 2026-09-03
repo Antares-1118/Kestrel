@@ -84,7 +84,26 @@ const char *response[] = {
 
 int init_kvengine(void){
 
-    file_path = mem_alloc(1024);
+    //===================日志初始化==========================
+    if(file_path != NULL){
+        mem_free(file_path);
+    }
+    file_path = mem_alloc(strlen(g_config.file_path)+1);
+    strcpy(file_path, g_config.file_path);
+    printf("%s\n", file_path);
+    if(file_path==NULL){
+        printf("File_path error!\n");
+        return -1;
+    }
+    mem_free(tmplog_path);
+    mem_free(log_path);
+    tmplog_path = file2tmplog(file_path);
+    log_path = file2log(file_path);
+    FILE *fp = fopen(tmplog_path, "w");
+    if(fp){
+        fclose(fp);
+    }
+    //===================日志初始化结束==========================
 
 #if ENABLE_ARRAY
     memset(&global_array, 0 ,sizeof(kvs_array_t));
@@ -104,7 +123,7 @@ int init_kvengine(void){
 #if ENABLE_SKIPTABLE
     memset(&global_skiptable, 0 ,sizeof(kvs_skiptable_t));
     kvs_st_init(&global_skiptable);
-    int ret = load_file("kvs_file");
+    int ret = kvs_st_load(&global_skiptable, file_path);
     if(ret != 0){
         printf("File load failed: load_file\n");
         return -1;

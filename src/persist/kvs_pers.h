@@ -10,6 +10,7 @@ typedef struct{
     uint32_t crc32;
 }KvRecord;
 
+
 int load_file(char *kvs_path);
 
 #endif

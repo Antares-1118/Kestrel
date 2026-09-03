@@ -173,7 +173,7 @@ int kvs_st_init(kvs_skiptable_t *inst);
 
 int kvs_st_create(kvs_skiptable_t *inst, char* file_path);
 int kvs_st_load(kvs_skiptable_t *inst, const char *file_path);
-int kvs_st_save(kvs_skiptable_t *inst, char *file_path);
+int kvs_st_save(kvs_skiptable_t *inst, const char *file_path);
 
 int kvs_st_destory(kvs_skiptable_t *inst);
 char* kvs_st_get(kvs_skiptable_t *inst, char *key);
