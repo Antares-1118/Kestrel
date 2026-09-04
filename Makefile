@@ -4,7 +4,7 @@ CFLAGS_SLAVE  = -DROLE_MASTER=0
 TARGET_MASTER = kvstore_master
 TARGET_SLAVE = kvstore_slave
 TARGET_CLIENT = kvs_client
-SRCS =  ./src/persist/kvs_RDB.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c ./src/network/kvs_reactor.c ./src/network/kvs_proactor.c ./src/network/kvs_ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c ./src/tools/kvs_mem_tracker.c
+SRCS =  ./src/persist/kvs_pers.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c ./src/network/kvs_reactor.c ./src/network/kvs_proactor.c ./src/network/kvs_ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c ./src/tools/kvs_mem_tracker.c
 CLI_SRCS = src/client/kvs_client.c src/RESP2/kvs_resp.c src/kvs_mempool.c
 INC = -I NtyCo/core -I./src -I./src/RESP2
 LIBS = -L NtyCo -lntyco -luring -lpthread -ldl -lz

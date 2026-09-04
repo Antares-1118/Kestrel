@@ -6,25 +6,17 @@
 #include <sys/stat.h>
 #include "../kvstore.h"
 #include "../kvs_wal.h"
+#include "../persist/kvs_pers.h"
 #include "../RESP2/kvs_resp.h"
 #include "kvs_engine.h"
 #include <zlib.h>
 #include "../config.h"
+#include <fcntl.h>
+#include <unistd.h>
+#include <liburing.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
-#if 0
-#define MAX_LEVEL 20
-
-typedef struct st_node_s{
-    char *key;
-    char *value;
-    struct st_node_s *next[MAX_LEVEL];
-}kvs_st_node_t;
-
-typedef struct skiptable_s{
-    kvs_st_node_t *sentinel_node;
-    int current_max_level;
-}kvs_skiptable_t;
-#endif
 
 kvs_skiptable_t global_skiptable;
 
@@ -320,17 +312,17 @@ static int load_snapshot(kvs_skiptable_t *inst, const char *file_path)
 
 static int replay_request(kvs_skiptable_t *inst, resp_request_t *request)
 {
-    if(request->argc == 3 && strcmp(request->argv[0], "SET") == 0){
+    if(request->argc == 3 && strcmp(request->argv[0], "SSET") == 0){
         int ret = kvs_st_set(inst, request->argv[1], request->argv[2]);
         return ret == 1 ? 0 : ret;
     }
 
-    if(request->argc == 2 && strcmp(request->argv[0], "DEL") == 0){
+    if(request->argc == 2 && strcmp(request->argv[0], "SDEL") == 0){
         int ret = kvs_st_delete(inst, request->argv[1]);
         return ret == 1 ? 0 : ret;
     }
 
-    if(request->argc == 3 && strcmp(request->argv[0], "MOD") == 0){
+    if(request->argc == 3 && strcmp(request->argv[0], "SMOD") == 0){
         int ret = kvs_st_mod(inst, request->argv[1], request->argv[2]);
         return ret == 1 ? 0 : ret;
     }
@@ -340,214 +332,249 @@ static int replay_request(kvs_skiptable_t *inst, resp_request_t *request)
 
 static int replay_resp_log(kvs_skiptable_t *inst, const char *log_path)
 {
-    FILE *fp;
-    char *buf;
-    long file_len;
+    int fd = -1;
+    void *mapping = MAP_FAILED;
+    struct stat st;
     size_t offset = 0;
+    int result = -1;
 
     if(log_path == NULL || access(log_path, F_OK) != 0)
         return 0;
 
-    fp = fopen(log_path, "rb");
-    if(fp == NULL) return -1;
+    fd = open(log_path, O_RDONLY);
+    if(fd <0) return -1;
 
-    if(fseek(fp, 0, SEEK_END) != 0){
-        fclose(fp);
-        return -1;
-    }
-    file_len = ftell(fp);
-    if(file_len < 0){
-        fclose(fp);
-        return -1;
-    }
-    rewind(fp);
-
-    if(file_len == 0){
-        fclose(fp);
-        return 0;
+    if(fstat(fd, &st) < 0){
+        goto cleanup;
     }
 
-    buf = malloc((size_t)file_len);
-    if(buf == NULL){
-        fclose(fp);
-        return -1;
+    if(st.st_size == 0){
+        result = 0;
+        goto cleanup;
     }
 
-    if(fread(buf, 1, (size_t)file_len, fp) != (size_t)file_len){
-        free(buf);
-        fclose(fp);
-        return -1;
+    if(st.st_size <= 0){
+        goto cleanup;
     }
-    fclose(fp);
 
-    while(offset < (size_t)file_len){
+    size_t file_len = (size_t)st.st_size;
+
+    mapping = mmap(NULL, file_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if(mapping == MAP_FAILED){
+        goto cleanup;
+    }
+
+    const char *data = mapping;
+
+    while(offset < file_len){
         resp_request_t request = {0};
         size_t consumed = 0;
-        int ret = resp_decode_request(buf + offset,
-                                      (size_t)file_len - offset,
-                                      &request, &consumed);
+
+        int ret = resp_decode_request(data + offset, file_len - offset,
+        &request, &consumed);
 
         if(ret != RESP_COMPLETE || consumed == 0){
             resp_request_free(&request);
-            free(buf);
-            return -1;
+            goto cleanup;
         }
 
         ret = replay_request(inst, &request);
-        offset += consumed;
         resp_request_free(&request);
 
-        if(ret != 0){
-            free(buf);
-            return -1;
-        }
+        if(ret!=0) goto cleanup;
+
+        offset += consumed;
     }
 
-    free(buf);
-    return 0;
+    result = 0;
+
+cleanup:
+    if(mapping != MAP_FAILED)
+        munmap(mapping, (size_t)st.st_size);
+    if(fd >=0)
+        close(fd);
+    return result;
 }
 
-
-
-//全量持久化
+//================================全量持久化================================
 static int kvs_st_rdb_load(kvs_skiptable_t *inst, const char* file_path){
     if(inst==NULL||file_path==NULL) return -1;
     
-    FILE *fp = fopen(file_path, "rb");
-    for(;;){
-        uint32_t key_len, value_len;
-        size_t ret = fread(&key_len, sizeof(uint32_t), 1, fp);
-        if(ret == 0){
-            break;
-        }
-        
-        char *key = malloc(key_len + 1);
-        if(key == NULL){
-            fclose(fp);
-            return -1;
-        }
-        ret = fread(key, 1, key_len, fp);
-        if(ret != key_len){
-            free(key);
-            fclose(fp);
-            return -1;
-        }
-        key[key_len] = '\0';
+    int fd = -1;
+    void *mapping = MAP_FAILED;
+    int result = -1;
 
-        ret = fread(&value_len, sizeof(uint32_t), 1, fp);
-        if(ret == 0){
+    fd = open(file_path, O_RDONLY | O_CREAT,  0644);
+    if(fd < 0)
+        goto cleanup;
+
+    struct stat st;
+    if(fstat(fd, &st)<0)
+        goto cleanup;
+
+    size_t file_len = (size_t)st.st_size;
+
+    if(file_len == 0){
+        result = 0;
+        goto cleanup;
+    }
+
+    mapping = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+
+    if(mapping == MAP_FAILED){
+        goto cleanup;
+    }
+
+    size_t offset = 0;
+    
+
+    while(offset < file_len){
+        size_t record_start = offset;
+        uint32_t key_len, value_len, saved_crc;
+        char *key = NULL;
+        char *value = NULL;       
+
+        if(file_len - offset < sizeof(uint32_t))
+            goto cleanup;
+        memcpy(&key_len, mapping + offset, sizeof(key_len));
+        offset += sizeof(key_len);
+
+        if(key_len > file_len - offset)
+            goto cleanup;
+        
+        key = malloc(key_len + 1);
+        if(key == NULL) goto cleanup;
+        memcpy(key, mapping + offset ,key_len);
+        key[key_len] = '\0';
+        offset += key_len;
+
+        if(file_len - offset < sizeof(uint32_t))
+            goto cleanup;
+        
+        memcpy(&value_len, mapping + offset, sizeof(value_len));
+        offset += sizeof(value_len);
+
+        if(value_len > file_len - offset)
+            goto cleanup;
+        
+        value = malloc(value_len + 1);
+        if(value == NULL) {
             free(key);
-            fclose(fp);
-            return -1;           
+            goto cleanup;
         }
-        char *value = malloc(value_len + 1);
-        if(value == NULL){
-            free(key);
-            fclose(fp);
-            return -1;
-        }
-        ret = fread(value, 1, value_len, fp);
-        if(ret != value_len){
+        memcpy(value, mapping + offset, value_len);
+        value[value_len] = '\0';
+        offset += value_len;
+
+        size_t record_payload_len = offset - record_start;
+        if (file_len - offset < sizeof(uint32_t))
+            goto cleanup;
+
+        memcpy(&saved_crc, mapping + offset, sizeof(saved_crc));
+        offset += sizeof(saved_crc);
+
+        uint32_t calc_crc = crc32(0, mapping + record_start, record_payload_len);
+        if (calc_crc != saved_crc){
             free(key);
             free(value);
-            fclose(fp);
-            return -1;        
+            goto cleanup;
         }
-        value[value_len] = '\0';
-        //=======================crc校验逻辑开始=======================
-        uLong saved_crc;
-        ret = fread(&saved_crc, sizeof(uLong), 1, fp);
-        if(ret != 1){ // 读不到crc，文件截断损坏
-                    free(key);
-                    free(value);
-                    fclose(fp);
-                    return -1;
-        }  
-        uLong calc_crc = crc32(0, Z_NULL, 0);
-        calc_crc = crc32(calc_crc, (Bytef *)&key_len, sizeof(uint32_t));
-        calc_crc = crc32(calc_crc, (const Bytef *)key, key_len);
-        calc_crc = crc32(calc_crc, (Bytef *)&value_len, sizeof(uint32_t));
-        calc_crc = crc32(calc_crc, (const Bytef *)value, value_len);   
-        if(calc_crc != saved_crc){
-                    printf("crc check failed! record corrupted\n");
-                    free(key);
-                    free(value);
-                    fclose(fp);
-                    return -1;
-        }   
-        //=======================crc校验逻辑结束=======================
-        ret = kvs_st_set(inst, key, value);
+
+        if (kvs_st_set(inst, key, value) != 0){
+            free(key);
+            free(value);
+            goto cleanup;
+        }
         free(key);
         free(value);
-        if(ret != 0){
-            fclose(fp);
-            return -1;
-        }
     }
-    fclose(fp);
-    return 0;
+    result = 0;
+cleanup:
+    if(mapping != MAP_FAILED)
+        munmap(mapping, file_len);
+    if(fd>=0)
+        close(fd);
+    return result;
 }
 
+
+
+//================================增量持久化================================
 static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
 
     if(inst==NULL||file_path==NULL) return -1;
-
-    FILE *fp = fopen(file_path, "wb");
-    if(fp==NULL){
-        printf("fopen failed");
-        return -1;
-    }
-
-    kvs_st_node_t *p = inst->sentinel_node;
-
-    if(p==NULL){
-        fclose(fp);
+    //-----------------------打开文件----------------------------
+    int fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if(fd < 0){
+        close(fd);
         printf("list no exist\n");
         return -1;
     }
-    while(p->next[0]!=NULL){
-        uint32_t key_len = strlen(p->next[0]->key);
-        uint32_t value_len = strlen(p->next[0]->value);
-        uLong rec_crc = crc32(0, Z_NULL, 0);
-
-        int ret = fwrite(&key_len, sizeof(uint32_t), 1, fp);
-        rec_crc = crc32(rec_crc, (Bytef *)&key_len, sizeof(uint32_t));
-        if(ret != 1){
-            fclose(fp);
-            return -1;
-        }
-        ret = fwrite(p->next[0]->key, 1, key_len, fp);
-        rec_crc = crc32(rec_crc, (const Bytef *)p->next[0]->key, key_len);
-        if(ret != key_len){
-            fclose(fp);
-            return -1;
-        }
-        ret = fwrite(&value_len, sizeof(uint32_t), 1, fp);
-        rec_crc = crc32(rec_crc, (Bytef *)&value_len, sizeof(uint32_t));
-        if(ret != 1){
-            fclose(fp);
-            return -1;
-        }
-        ret = fwrite(p->next[0]->value, 1, value_len, fp);
-        rec_crc = crc32(rec_crc, (const Bytef *)p->next[0]->value, value_len);
-        if(ret != value_len){
-            fclose(fp);
-            return -1;
-        }
-        ret = fwrite(&rec_crc, sizeof(uLong), 1, fp);
-        if(ret != 1){
-                    fclose(fp);
-                    return -1;
-        }
-        p=p->next[0];
-    }
-    int ret = fflush(fp);
-    if(ret!=0){
-        fclose(fp);
-        printf("fflush failed\n");
+    //--------创建oi_uring的ring----------------
+    struct io_uring ring;
+    int ret = io_uring_queue_init(64, &ring, 0);
+    if(ret != 0) {
         return -1;
     }
-    fclose(fp);
+    unsigned int pending = 0;
+    off_t offset = 0;
+    //遍历链表
+    for(kvs_st_node_t *node = inst->sentinel_node->next[0];
+    node!=NULL;node=node->next[0]){
+        //1.对于每个kv数据,首先建立req结构体
+        rdb_write_req_t *req = build_record(node->key, node->value, offset);
+        if(req == NULL){
+            close(fd);
+            return -1;
+        }
+        //2.将堆中的结构体保存的二进制数据提交到写请求,并将结构体指针存入sqe的user_data
+        if(submit_write(fd, &ring, req)!=0){
+            free(req->buf);
+            free(req);
+            return -1;
+        }
+        offset += (off_t)req->len;
+        pending++;
+        //3.判断是否满足队列深度,如果满足,一次性提交队列深度数量的请求
+        if(pending == 64){
+            if(io_uring_submit(&ring)<0){
+                return -1;
+            }
+            while(pending>0){//循环取完成项
+                struct io_uring_cqe *cqe;
+                if(io_uring_wait_cqe(&ring,&cqe)<0){//取一个完成项
+                    return -1;
+                }
+                int result = handle_write_cqe(fd, &ring, cqe);//判断是否真正完成,如果未完成,继续提交
+                if(result == 0){
+                    pending--;
+                }else if(result < 0){
+                    return -1;
+                }
+            }
+        }
+    }
+    if(pending > 0){
+        if(io_uring_submit(&ring)<0){
+            return -1;
+        }
+        while(pending>0){
+            struct io_uring_cqe *cqe;
+            if(io_uring_wait_cqe(&ring,&cqe)<0){
+                return -1;
+            }
+            int result = handle_write_cqe(fd, &ring, cqe);
+            if(result == 0){
+                pending--;
+            }else if(result < 0){
+                return -1;
+            }
+        }        
+    }
+    fsync(fd);
+    close(fd);
+    io_uring_queue_exit(&ring);
+
     return 0;
 }
 
@@ -558,17 +585,26 @@ static int kvs_st_aof_load(kvs_skiptable_t *inst, const char *file_path)
     char *tmplog_path;
     int ret;
 
-    if(inst == NULL || file_path == NULL) return -1;
+    if(inst == NULL || file_path == NULL){
+        FILE *fp = fopen(file_path, "rb");
+        if(fp==NULL){
+            fp = fopen(file_path, "wb+");
+            if(fp==NULL) return -1;
+            fclose(fp);
+        }
+        fclose(fp);
+    }
+
     if(kvs_st_init(inst) != 0) return -1;
 
-    ret = load_snapshot(inst, file_path);
-    if(ret != 0) return -1;
+    //ret = load_snapshot(inst, file_path);
+    //if(ret != 0) return -1;
 
     log_path = file2log(file_path);
     tmplog_path = file2tmplog(file_path);
     if(log_path == NULL || tmplog_path == NULL){
-        if(log_path != NULL) mem_free(log_path);
-        if(tmplog_path != NULL) mem_free(tmplog_path);
+        mem_free(log_path);
+        mem_free(tmplog_path);
         return -1;
     }
 
@@ -581,7 +617,7 @@ static int kvs_st_aof_load(kvs_skiptable_t *inst, const char *file_path)
     return ret;
 }
 
-int kvs_st_aof_save(kvs_skiptable_t *inst, const char* file_path){
+static int kvs_st_aof_save(kvs_skiptable_t *inst, const char* file_path){
 
     return 0;
 
