@@ -4,14 +4,8 @@
 #include <stddef.h>
 
 
-
 #define KVS_MAX_TROKENS         1024
 #define KVS_MAX_CMDS			1024
-
-#define ENABLE_ARRAY            0
-#define ENABLE_RBTREE           0
-#define ENABLE_HASH				0
-#define ENABLE_SKIPTABLE 		1
 
 #define ENABLE_MEM_TRACK		1
 #ifndef ROLE_MASTER
@@ -33,7 +27,7 @@ extern int ntyco_start(int port_1, int port_2, msg_alloc_handler handler);
 extern int proactor_start(int port, msg_handler handler);
 
 
-#if ENABLE_ARRAY
+//================ARRAY===================
 
 #define KVS_ARRAY_SIZE      1024
 
@@ -48,18 +42,18 @@ typedef struct kvs_array_s{
     int total;
 }kvs_array_t;
 
-int kvs_array_create(kvs_array_t *inst);
+int kvs_array_create(kvs_array_t *inst, const char *file_path);
 void kvs_array_destroy(kvs_array_t *inst);
 char* kvs_array_get(kvs_array_t *inst, char *key);
 int kvs_array_set(kvs_array_t *inst, char *key, char *value);
 int kvs_array_del(kvs_array_t *inst, char *key);
 int kvs_array_mod(kvs_array_t *inst, char *key, char *value);
 int kvs_array_exist(kvs_array_t *inst, char *key);
+int kvs_array_save(kvs_array_t *inst, const char *path);
+int kvs_array_load(kvs_array_t *inst, const char *path);
 
-#endif
 
-#if ENABLE_RBTREE
-
+//================RBTREE===================
 #define RED				1
 #define BLACK 			2
 #define ENABLE_KEY_CHAR 1
@@ -86,17 +80,19 @@ typedef struct _rbtree {
 
 typedef struct _rbtree kvs_rbtree_t;
 
-int kvs_rbtree_create(kvs_rbtree_t *inst);
+int kvs_rbtree_create(kvs_rbtree_t *inst, const char *file_path);
 void kvs_rbtree_destroy(kvs_rbtree_t *inst);
 char* kvs_rbtree_get(kvs_rbtree_t *inst, char *key);
 int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value);
 int kvs_rbtree_del(kvs_rbtree_t *inst, char *key);
 int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value);
 int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key);
+int kvs_rbtree_save(kvs_rbtree_t *inst, const char *path);
+int kvs_rbtree_load(kvs_rbtree_t *inst, const char *path);
 
-#endif
 
-#if ENABLE_HASH
+//================HASH===================
+
 #define MAX_KEY_LEN	            128
 #define MAX_VALUE_LEN	        512
 #define MAX_TABLE_SIZE	        1024
@@ -126,22 +122,23 @@ typedef struct hashtable_s {
 } hashtable_t;
 typedef struct hashtable_s kvs_hash_t;
 
-int kvs_hash_create(kvs_hash_t *hash);
+int kvs_hash_create(kvs_hash_t *hash, const char *file_path);
 void kvs_hash_destroy(kvs_hash_t *hash);
 int kvs_hash_set(kvs_hash_t *hash, char *key, char *value);
 char * kvs_hash_get(kvs_hash_t *hash, char *key);
 int kvs_hash_delete(kvs_hash_t *hash, char *key);
 int kvs_hash_exist(kvs_hash_t *hash, char *key);
 int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value);
-#endif
+int kvs_hash_save(kvs_hash_t *hash, const char *path);
+int kvs_hash_load(kvs_hash_t *hash, const char *path);
+
 
 void *mem_alloc(size_t size);
 int mem_free(void *ptr);
 int mem_init();
 int mem_destroy();
 
-
-#if ENABLE_SKIPTABLE
+//================SKIPTABLE===================
 
 #define MAX_LEVEL 	8
 #ifndef FULL_SYNC
@@ -171,7 +168,7 @@ int kvs_protocol_alloc(char *msg, int length, char **response);
 char *get_filename(const char *path);
 int kvs_st_init(kvs_skiptable_t *inst);
 
-int kvs_st_create(kvs_skiptable_t *inst, char* file_path);
+int kvs_st_create(kvs_skiptable_t *inst, const char* file_path);
 int kvs_st_load(kvs_skiptable_t *inst, const char *file_path);
 int kvs_st_save(kvs_skiptable_t *inst, const char *file_path);
 
@@ -183,9 +180,5 @@ int kvs_st_mod(kvs_skiptable_t *inst, char *key, char *value);
 int kvs_st_exist(kvs_skiptable_t *inst, char *key);
 int kvs_psync(int fd, char* path, char* response, size_t response_size);
 int execute_request(resp_request_t *request, char **response);
-
-#endif
-
-
 
 #endif

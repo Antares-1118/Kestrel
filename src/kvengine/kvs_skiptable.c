@@ -95,16 +95,17 @@ int node_level_init(int max_table_deep){
     return node_level;
 }
 
-int kvs_st_create(kvs_skiptable_t *inst, char* file_path){
+int kvs_st_create(kvs_skiptable_t *inst, const char* file_path){
     if(inst == NULL) return -1;
+
+    int ret = kvs_st_init(inst);
+    if(ret!=0) return -1;
 
     if(access(file_path, F_OK) == 0){
         int ret = kvs_st_load(inst, file_path);
         return 0;
     }
-
-    int ret = kvs_st_init(inst);
-    if(ret!=0) return -1;
+    
     FILE *fp = fopen(file_path, "w");
     if(fp==NULL) return -1;
     fclose(fp);
@@ -497,9 +498,6 @@ cleanup:
     return result;
 }
 
-
-
-//================================增量持久化================================
 static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
 
     if(inst==NULL||file_path==NULL) return -1;
@@ -578,7 +576,7 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
     return 0;
 }
 
-
+//================================增量持久化================================
 static int kvs_st_aof_load(kvs_skiptable_t *inst, const char *file_path)
 {
     char *log_path;
@@ -595,10 +593,7 @@ static int kvs_st_aof_load(kvs_skiptable_t *inst, const char *file_path)
         fclose(fp);
     }
 
-    if(kvs_st_init(inst) != 0) return -1;
-
-    //ret = load_snapshot(inst, file_path);
-    //if(ret != 0) return -1;
+    if(kvs_st_create(inst, file_path) != 0) return -1;
 
     log_path = file2log(file_path);
     tmplog_path = file2tmplog(file_path);

@@ -91,11 +91,9 @@ int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe){
         if(io_uring_submit(ring) < 0){
             return -1;
         }
-        return -1;
+        return 1;
     }
     free(req->buf);
     free(req);
     return 0;
 }
-
-

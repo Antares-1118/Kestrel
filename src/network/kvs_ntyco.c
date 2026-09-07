@@ -90,6 +90,12 @@ static int is_read_command(resp_request_t *request)
 	//从节点仅允许执行不会修改数据的命令。
 	return strcmp(request->argv[0], "GET") == 0 ||
 	       strcmp(request->argv[0], "EXIST") == 0 ||
+	       strcmp(request->argv[0], "AGET") == 0 ||
+	       strcmp(request->argv[0], "AEXIST") == 0 ||
+	       strcmp(request->argv[0], "RGET") == 0 ||
+	       strcmp(request->argv[0], "REXIST") == 0 ||
+	       strcmp(request->argv[0], "HGET") == 0 ||
+	       strcmp(request->argv[0], "HEXIST") == 0 ||
 	       strcmp(request->argv[0], "SGET") == 0 ||
 	       strcmp(request->argv[0], "SEXIST") == 0;
 }

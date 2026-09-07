@@ -4,9 +4,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <liburing.h>
+#include <zlib.h>
 #include "../kvstore.h"
+#include "../kvs_wal.h"
+#include "../persist/kvs_pers.h"
+#include "../RESP2/kvs_resp.h"
+#include "../config.h"
 
-#if ENABLE_RBTREE
+
 
 rbtree_node *rbtree_mini(rbtree *T, rbtree_node *x) {
 	while (x->left != T->nil) {
@@ -275,19 +286,18 @@ rbtree_node *rbtree_delete(rbtree *T, rbtree_node *z) {
 
 	if (y != z) { 
 #if	ENABLE_KEY_CHAR
-		void *tmp = z->key;
-		z->key = y->key;
-		y->key = tmp;
+			void *tmp = z->key;
+			z->key = y->key;
+			y->key = tmp;
 
 		tmp = z->value;
 		z->value = y->value;
-		y->value = tmp;
+			y->value = tmp;
 #else
-
+			z->key = y->key;
+			z->value = y->value;
 #endif
-		z->key = y->key;
-		z->value = y->value;
-	}
+		}
 
 	if (y->color == BLACK) {
 		rbtree_delete_fixup(T, x);
@@ -428,13 +438,24 @@ int main() {
 typedef struct _rbtree kvs_rbtree_t;
 kvs_rbtree_t global_rbtree;
 
-int kvs_rbtree_create(kvs_rbtree_t *inst){
+int kvs_rbtree_create(kvs_rbtree_t *inst, const char *file_path){
 
-	if(inst == NULL) return -1;
+	if(inst == NULL || file_path == NULL) return -1;
 
-	inst->nil = (rbtree_node*)kvs_malloc(sizeof(rbtree_node));
+	inst->nil = (rbtree_node*)calloc(1, sizeof(rbtree_node));
+	if(inst->nil == NULL) return -1;
 	inst->nil->color = BLACK;
+	inst->nil->left = inst->nil;
+	inst->nil->right = inst->nil;
+	inst->nil->parent = inst->nil;
 	inst->root = inst->nil;
+
+	if(access(file_path, F_OK) == 0)
+		return kvs_rbtree_load(inst, file_path);
+
+	FILE *fp = fopen(file_path, "wb");
+	if(fp == NULL) return -1;
+	fclose(fp);
 
 	return 0;
 }
@@ -449,10 +470,12 @@ void kvs_rbtree_destroy(kvs_rbtree_t *inst){
 		while((node = inst->root)!=inst->nil){
 			rbtree_node *mini = rbtree_mini(inst, node);
 			rbtree_node *cur = rbtree_delete(inst, mini);
+			free(cur->key);
+			free(cur->value);
 			free(cur);
 		}
 
-		kvs_free(inst->nil);
+		free(inst->nil);
 }
 
 
@@ -470,16 +493,18 @@ char* kvs_rbtree_get(kvs_rbtree_t *inst, char *key){
 int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value){
 
 	if(inst==NULL||key==NULL||value==NULL) {
-		return -1;
-	}
-	rbtree_node *node = (rbtree_node*)kvs_malloc(sizeof(rbtree_node));
-	node->key = kvs_malloc(strlen(key)+1);
-	if(node->key == NULL) return -2;
+			return -1;
+		}
+	if(rbtree_search(inst, key) != inst->nil) return 1;
+	rbtree_node *node = (rbtree_node*)malloc(sizeof(rbtree_node));
+	if(node == NULL) return -1;
+	node->key = malloc(strlen(key)+1);
+	if(node->key == NULL) { free(node); return -2; }
 	memset(node->key, 0, strlen(key)+1);
 	strcpy(node->key, key);
 
-	node->value = kvs_malloc(strlen(value)+1);
-	if(node->value == NULL) return -2;
+	node->value = malloc(strlen(value)+1);
+	if(node->value == NULL) { free(node->key); free(node); return -2; }
 	memset(node->value, 0, strlen(value)+1);
 	strcpy(node->value, value);
 
@@ -497,7 +522,9 @@ int kvs_rbtree_del(kvs_rbtree_t *inst, char *key){
 	if(node == inst->nil) return 1;
 
 	rbtree_node *cur = rbtree_delete(inst, node);
-	kvs_free(cur);
+	free(cur->key);
+	free(cur->value);
+	free(cur);
 
 	return 0;
 }
@@ -508,8 +535,8 @@ int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value){
 	if(node == NULL) return 1;
 	if(node == inst->nil) return 1;
 
-	kvs_free(node->value);
-	node->value = kvs_malloc(strlen(value)+1);
+	free(node->value);
+	node->value = malloc(strlen(value)+1);
 	if(node->value == NULL) return -2;
 	memset(node->value, 0, (strlen(value)+1));
 	strcpy(node->value, value);
@@ -520,6 +547,7 @@ int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value){
 int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key){
 
 	if(inst==NULL||key==NULL) return -1;
+	rbtree_node *node = rbtree_search(inst, key);
 	char *str = kvs_rbtree_get(inst, key);
 	if(str == NULL) return 1;
 	if(node == inst->nil) return 1;
@@ -528,5 +556,179 @@ int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key){
 
 }
 
+static int rbtree_replay_request(kvs_rbtree_t *inst, resp_request_t *request)
+{
+	int ret;
+	if(request->argc == 3 && strcmp(request->argv[0], "RSET") == 0){
+		ret = kvs_rbtree_set(inst, request->argv[1], request->argv[2]);
+		return ret == 1 ? 0 : ret;
+	}
+	if(request->argc == 2 && strcmp(request->argv[0], "RDEL") == 0){
+		ret = kvs_rbtree_del(inst, request->argv[1]);
+		return ret == 1 ? 0 : ret;
+	}
+	if(request->argc == 3 && strcmp(request->argv[0], "RMOD") == 0){
+		ret = kvs_rbtree_mod(inst, request->argv[1], request->argv[2]);
+		return ret == 1 ? 0 : ret;
+	}
+	return -1;
+}
 
-#endif
+static int rbtree_replay_log(kvs_rbtree_t *inst, const char *path)
+{
+	int fd = -1, result = -1;
+	void *mapping = MAP_FAILED;
+	struct stat st;
+	size_t offset = 0;
+
+	if(path == NULL || access(path, F_OK) != 0) return 0;
+	fd = open(path, O_RDONLY);
+	if(fd < 0 || fstat(fd, &st) < 0) goto cleanup;
+	if(st.st_size == 0){ result = 0; goto cleanup; }
+	if(st.st_size < 0) goto cleanup;
+	mapping = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if(mapping == MAP_FAILED) goto cleanup;
+
+	while(offset < (size_t)st.st_size){
+		resp_request_t request = {0};
+		size_t consumed = 0;
+		int ret = resp_decode_request((const char *)mapping + offset,
+			(size_t)st.st_size - offset, &request, &consumed);
+		if(ret != RESP_COMPLETE || consumed == 0){
+			resp_request_free(&request);
+			goto cleanup;
+		}
+		ret = rbtree_replay_request(inst, &request);
+		resp_request_free(&request);
+		if(ret != 0) goto cleanup;
+		offset += consumed;
+	}
+	result = 0;
+
+cleanup:
+	if(mapping != MAP_FAILED) munmap(mapping, (size_t)st.st_size);
+	if(fd >= 0) close(fd);
+	return result;
+}
+
+static int rbtree_rdb_load(kvs_rbtree_t *inst, const char *path)
+{
+	int fd = -1, result = -1;
+	void *mapping = MAP_FAILED;
+	struct stat st;
+	size_t file_len = 0, offset = 0;
+	const unsigned char *data;
+
+	fd = open(path, O_RDONLY | O_CREAT, 0644);
+	if(fd < 0 || fstat(fd, &st) < 0) goto cleanup;
+	file_len = (size_t)st.st_size;
+	if(file_len == 0){ result = 0; goto cleanup; }
+	mapping = mmap(NULL, file_len, PROT_READ, MAP_PRIVATE, fd, 0);
+	if(mapping == MAP_FAILED) goto cleanup;
+	data = mapping;
+
+	while(offset < file_len){
+		size_t start = offset, payload_len;
+		uint32_t key_len, value_len, saved_crc, calc_crc;
+		char *key = NULL, *value = NULL;
+		if(file_len - offset < sizeof(key_len)) goto record_fail;
+		memcpy(&key_len, data + offset, sizeof(key_len)); offset += sizeof(key_len);
+		if(key_len > file_len - offset) goto record_fail;
+		key = malloc((size_t)key_len + 1);
+		if(key == NULL) goto record_fail;
+		memcpy(key, data + offset, key_len); key[key_len] = '\0'; offset += key_len;
+		if(file_len - offset < sizeof(value_len)) goto record_fail;
+		memcpy(&value_len, data + offset, sizeof(value_len)); offset += sizeof(value_len);
+		if(value_len > file_len - offset) goto record_fail;
+		value = malloc((size_t)value_len + 1);
+		if(value == NULL) goto record_fail;
+		memcpy(value, data + offset, value_len); value[value_len] = '\0'; offset += value_len;
+		payload_len = offset - start;
+		if(file_len - offset < sizeof(saved_crc)) goto record_fail;
+		memcpy(&saved_crc, data + offset, sizeof(saved_crc)); offset += sizeof(saved_crc);
+		calc_crc = (uint32_t)crc32(0, data + start, payload_len);
+		if(calc_crc != saved_crc || kvs_rbtree_set(inst, key, value) != 0) goto record_fail;
+		free(key); free(value);
+		continue;
+record_fail:
+		free(key); free(value);
+		goto cleanup;
+	}
+	result = 0;
+cleanup:
+	if(mapping != MAP_FAILED) munmap(mapping, file_len);
+	if(fd >= 0) close(fd);
+	return result;
+}
+
+static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
+{
+	int fd, ret = -1;
+	struct io_uring ring;
+	unsigned int pending = 0;
+	off_t offset = 0;
+
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if(fd < 0) return -1;
+	if(io_uring_queue_init(64, &ring, 0) != 0){ close(fd); return -1; }
+
+	for(rbtree_node *node = inst->root == inst->nil ? inst->nil : rbtree_mini(inst, inst->root);
+		node != inst->nil; node = rbtree_successor(inst, node)){
+		rdb_write_req_t *req = build_record(node->key, (const char *)node->value, offset);
+		if(req == NULL || submit_write(fd, &ring, req) != 0){
+			if(req != NULL){ free(req->buf); free(req); }
+			goto cleanup;
+		}
+		offset += (off_t)req->len;
+		pending++;
+		if(pending == 64){
+			if(io_uring_submit(&ring) < 0) goto cleanup;
+			while(pending > 0){
+				struct io_uring_cqe *cqe;
+				if(io_uring_wait_cqe(&ring, &cqe) < 0) goto cleanup;
+				int done = handle_write_cqe(fd, &ring, cqe);
+				if(done < 0) goto cleanup;
+				if(done == 0) pending--;
+			}
+		}
+	}
+	if(pending > 0){
+		if(io_uring_submit(&ring) < 0) goto cleanup;
+		while(pending > 0){
+			struct io_uring_cqe *cqe;
+			if(io_uring_wait_cqe(&ring, &cqe) < 0) goto cleanup;
+			int done = handle_write_cqe(fd, &ring, cqe);
+			if(done < 0) goto cleanup;
+			if(done == 0) pending--;
+		}
+	}
+	if(fsync(fd) == 0) ret = 0;
+cleanup:
+	io_uring_queue_exit(&ring);
+	close(fd);
+	return ret;
+}
+
+int kvs_rbtree_load(kvs_rbtree_t *inst, const char *path)
+{
+	char *log_path, *tmplog_path;
+	int ret;
+	if(inst == NULL || path == NULL) return -1;
+	if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0) return rbtree_rdb_load(inst, path);
+	if(strcmp(g_config.PERSISTENCE_MODE, "AOF") != 0) return -1;
+	log_path = file2log(path);
+	tmplog_path = file2tmplog(path);
+	if(log_path == NULL || tmplog_path == NULL){ mem_free(log_path); mem_free(tmplog_path); return -1; }
+	ret = rbtree_replay_log(inst, log_path);
+	if(ret == 0) ret = rbtree_replay_log(inst, tmplog_path);
+	mem_free(log_path); mem_free(tmplog_path);
+	return ret;
+}
+
+int kvs_rbtree_save(kvs_rbtree_t *inst, const char *path)
+{
+	if(inst == NULL || path == NULL) return -1;
+	if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0) return rbtree_rdb_save(inst, path);
+	if(strcmp(g_config.PERSISTENCE_MODE, "AOF") == 0) return 0;
+	return -1;
+}

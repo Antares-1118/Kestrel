@@ -5,10 +5,18 @@
 #include <string.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <liburing.h>
+#include <zlib.h>
 #include "../kvstore.h"
-
-
-#if ENABLE_HASH
+#include "../kvs_wal.h"
+#include "../persist/kvs_pers.h"
+#include "../RESP2/kvs_resp.h"
+#include "../config.h"
 
 #if 0
 typedef struct hashnode_s {
@@ -57,21 +65,21 @@ static int _hash(char *key, int size) {
 
 hashnode_t *_create_node(char *key, char *value) {
 
-	hashnode_t *node = (hashnode_t*)kvs_malloc(sizeof(hashnode_t));
+	hashnode_t *node = (hashnode_t*)malloc(sizeof(hashnode_t));
 	if (!node) return NULL;
 #if ENABLE_KEY_POINTER
-    char *kcopy = kvs_malloc(strlen(key) + 1);
+    char *kcopy = malloc(strlen(key) + 1);
     if(kcopy == NULL) return NULL;
     memset(kcopy, 0, strlen(key)+1);
     strncpy(kcopy, key, strlen(key));
 
     node->key = kcopy;
 
-    char *kvalue = kvs_malloc(strlen(value) + 1);
+    char *kvalue = malloc(strlen(value) + 1);
 
     memset(kvalue, 0, strlen(value)+1);
     if(kvalue == NULL) {
-        kvs_free(kvalue);
+        free(kvalue);
         return NULL;
     }
     strncpy(kvalue, value, strlen(value));
@@ -88,15 +96,22 @@ hashnode_t *_create_node(char *key, char *value) {
 
 
 //
-int kvs_hash_create(kvs_hash_t *hash) {
+int kvs_hash_create(kvs_hash_t *hash, const char *file_path) {
 
-	if (!hash) return -1;
+	if (!hash || !file_path) return -1;
 
-	hash->nodes = (hashnode_t**)kvs_malloc(sizeof(hashnode_t*) * MAX_TABLE_SIZE);
+	hash->nodes = (hashnode_t**)calloc(MAX_TABLE_SIZE, sizeof(hashnode_t*));
 	if (!hash->nodes) return -1;
 
 	hash->max_slots = MAX_TABLE_SIZE;
 	hash->count = 0; 
+
+	if(access(file_path, F_OK) == 0)
+		return kvs_hash_load(hash, file_path);
+
+	FILE *fp = fopen(file_path, "wb");
+	if(fp == NULL) return -1;
+	fclose(fp);
 
 	return 0;
 }
@@ -116,12 +131,14 @@ void kvs_hash_destroy(kvs_hash_t *hash) {
 			node = node->next;
 			hash->nodes[i] = node;
 			
-			kvs_free(tmp);
+				free(tmp->key);
+				free(tmp->value);
+				free(tmp);
 			
 		}
 	}
 
-	kvs_free(hash->nodes);
+	free(hash->nodes);
 	
 }
 
@@ -146,6 +163,7 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 #endif
 
 	hashnode_t *new_node = _create_node(key, value);
+	if(new_node == NULL) return -1;
 	new_node->next = hash->nodes[idx];
 	hash->nodes[idx] = new_node;
 	
@@ -193,7 +211,9 @@ int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 		hashnode_t *tmp = head->next;
 		hash->nodes[idx] = tmp;
 		
-		kvs_free(head);
+			free(head->key);
+			free(head->value);
+			free(head);
 		hash->count --;
 		
 		return 0;
@@ -213,9 +233,9 @@ int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 
 	hashnode_t *tmp = cur->next;
 	cur->next = tmp->next;
-    kvs_free(tmp->key);
-    kvs_free(tmp->value);
-	kvs_free(tmp);
+    free(tmp->key);
+    free(tmp->value);
+	free(tmp);
 	hash->count --;
 	
 	return 0;
@@ -253,8 +273,8 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value){
 	}
     if(node == NULL) return 1;
 
-    kvs_free(node->value);
-    char *kvalue = kvs_malloc(strlen(value) + 1);
+    free(node->value);
+    char *kvalue = malloc(strlen(value) + 1);
     memset(kvalue, 0, strlen(value)+1);
     if(kvalue == NULL) return -2;
     strncpy(kvalue, value, strlen(value));
@@ -263,6 +283,174 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value){
 	return 0;
 
 
+}
+
+static int hash_replay_request(kvs_hash_t *hash, resp_request_t *request)
+{
+	int ret;
+	if(request->argc == 3 && strcmp(request->argv[0], "HSET") == 0){
+		ret = kvs_hash_set(hash, request->argv[1], request->argv[2]);
+		return ret == 1 ? 0 : ret;
+	}
+	if(request->argc == 2 && strcmp(request->argv[0], "HDEL") == 0){
+		ret = kvs_hash_delete(hash, request->argv[1]);
+		return ret < 0 ? 0 : ret;
+	}
+	if(request->argc == 3 && strcmp(request->argv[0], "HMOD") == 0){
+		ret = kvs_hash_mod(hash, request->argv[1], request->argv[2]);
+		return ret == 1 ? 0 : ret;
+	}
+	return -1;
+}
+
+static int hash_replay_log(kvs_hash_t *hash, const char *path)
+{
+	int fd = -1, result = -1;
+	void *mapping = MAP_FAILED;
+	struct stat st;
+	size_t offset = 0;
+	if(path == NULL || access(path, F_OK) != 0) return 0;
+	fd = open(path, O_RDONLY);
+	if(fd < 0 || fstat(fd, &st) < 0) goto cleanup;
+	if(st.st_size == 0){ result = 0; goto cleanup; }
+	if(st.st_size < 0) goto cleanup;
+	mapping = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if(mapping == MAP_FAILED) goto cleanup;
+	while(offset < (size_t)st.st_size){
+		resp_request_t request = {0};
+		size_t consumed = 0;
+		int ret = resp_decode_request((const char *)mapping + offset,
+			(size_t)st.st_size - offset, &request, &consumed);
+		if(ret != RESP_COMPLETE || consumed == 0){ resp_request_free(&request); goto cleanup; }
+		ret = hash_replay_request(hash, &request);
+		resp_request_free(&request);
+		if(ret != 0) goto cleanup;
+		offset += consumed;
+	}
+	result = 0;
+cleanup:
+	if(mapping != MAP_FAILED) munmap(mapping, (size_t)st.st_size);
+	if(fd >= 0) close(fd);
+	return result;
+}
+
+static int hash_rdb_load(kvs_hash_t *hash, const char *path)
+{
+	int fd = -1, result = -1;
+	void *mapping = MAP_FAILED;
+	struct stat st;
+	size_t file_len = 0, offset = 0;
+	const unsigned char *data;
+	fd = open(path, O_RDONLY | O_CREAT, 0644);
+	if(fd < 0 || fstat(fd, &st) < 0) goto cleanup;
+	file_len = (size_t)st.st_size;
+	if(file_len == 0){ result = 0; goto cleanup; }
+	mapping = mmap(NULL, file_len, PROT_READ, MAP_PRIVATE, fd, 0);
+	if(mapping == MAP_FAILED) goto cleanup;
+	data = mapping;
+	while(offset < file_len){
+		size_t start = offset, payload_len;
+		uint32_t key_len, value_len, saved_crc, calc_crc;
+		char *key = NULL, *value = NULL;
+		if(file_len - offset < sizeof(key_len)) goto record_fail;
+		memcpy(&key_len, data + offset, sizeof(key_len)); offset += sizeof(key_len);
+		if(key_len > file_len - offset) goto record_fail;
+		key = malloc((size_t)key_len + 1);
+		if(key == NULL) goto record_fail;
+		memcpy(key, data + offset, key_len); key[key_len] = '\0'; offset += key_len;
+		if(file_len - offset < sizeof(value_len)) goto record_fail;
+		memcpy(&value_len, data + offset, sizeof(value_len)); offset += sizeof(value_len);
+		if(value_len > file_len - offset) goto record_fail;
+		value = malloc((size_t)value_len + 1);
+		if(value == NULL) goto record_fail;
+		memcpy(value, data + offset, value_len); value[value_len] = '\0'; offset += value_len;
+		payload_len = offset - start;
+		if(file_len - offset < sizeof(saved_crc)) goto record_fail;
+		memcpy(&saved_crc, data + offset, sizeof(saved_crc)); offset += sizeof(saved_crc);
+		calc_crc = (uint32_t)crc32(0, data + start, payload_len);
+		if(calc_crc != saved_crc || kvs_hash_set(hash, key, value) != 0) goto record_fail;
+		free(key); free(value);
+		continue;
+record_fail:
+		free(key); free(value);
+		goto cleanup;
+	}
+	result = 0;
+cleanup:
+	if(mapping != MAP_FAILED) munmap(mapping, file_len);
+	if(fd >= 0) close(fd);
+	return result;
+}
+
+static int hash_rdb_save(kvs_hash_t *hash, const char *path)
+{
+	int fd, ret = -1;
+	struct io_uring ring;
+	unsigned int pending = 0;
+	off_t offset = 0;
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if(fd < 0) return -1;
+	if(io_uring_queue_init(64, &ring, 0) != 0){ close(fd); return -1; }
+	for(int i = 0; i < hash->max_slots; i++){
+		for(hashnode_t *node = hash->nodes[i]; node != NULL; node = node->next){
+			rdb_write_req_t *req = build_record(node->key, node->value, offset);
+			if(req == NULL || submit_write(fd, &ring, req) != 0){
+				if(req != NULL){ free(req->buf); free(req); }
+				goto cleanup;
+			}
+			offset += (off_t)req->len;
+			pending++;
+			if(pending == 64){
+				if(io_uring_submit(&ring) < 0) goto cleanup;
+				while(pending > 0){
+					struct io_uring_cqe *cqe;
+					if(io_uring_wait_cqe(&ring, &cqe) < 0) goto cleanup;
+					int done = handle_write_cqe(fd, &ring, cqe);
+					if(done < 0) goto cleanup;
+					if(done == 0) pending--;
+				}
+			}
+		}
+	}
+	if(pending > 0){
+		if(io_uring_submit(&ring) < 0) goto cleanup;
+		while(pending > 0){
+			struct io_uring_cqe *cqe;
+			if(io_uring_wait_cqe(&ring, &cqe) < 0) goto cleanup;
+			int done = handle_write_cqe(fd, &ring, cqe);
+			if(done < 0) goto cleanup;
+			if(done == 0) pending--;
+		}
+	}
+	if(fsync(fd) == 0) ret = 0;
+cleanup:
+	io_uring_queue_exit(&ring);
+	close(fd);
+	return ret;
+}
+
+int kvs_hash_load(kvs_hash_t *hash, const char *path)
+{
+	char *log_path, *tmplog_path;
+	int ret;
+	if(hash == NULL || path == NULL) return -1;
+	if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0) return hash_rdb_load(hash, path);
+	if(strcmp(g_config.PERSISTENCE_MODE, "AOF") != 0) return -1;
+	log_path = file2log(path);
+	tmplog_path = file2tmplog(path);
+	if(log_path == NULL || tmplog_path == NULL){ mem_free(log_path); mem_free(tmplog_path); return -1; }
+	ret = hash_replay_log(hash, log_path);
+	if(ret == 0) ret = hash_replay_log(hash, tmplog_path);
+	mem_free(log_path); mem_free(tmplog_path);
+	return ret;
+}
+
+int kvs_hash_save(kvs_hash_t *hash, const char *path)
+{
+	if(hash == NULL || path == NULL) return -1;
+	if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0) return hash_rdb_save(hash, path);
+	if(strcmp(g_config.PERSISTENCE_MODE, "AOF") == 0) return 0;
+	return -1;
 }
 
 #if 0
@@ -295,5 +483,5 @@ int main(){
     kvs_hash_destroy(&hash);
     return 0;
 }
-#endif
+
 #endif
