@@ -12,6 +12,7 @@
 #include "../src/RESP2/kvs_resp.h"
 
 #define MAX_MSG_LENGTH 1024
+#define RECV_BUFFER_SIZE 8192
 #define GET_COUNT      100000
 
 #define TIME_SUB_MS(tv1, tv2) \
@@ -36,20 +37,52 @@ int send_msg(int connfd, char *msg, int length)
     return sent;
 }
 
-int recv_msg(int connfd, char *msg, int length)
+typedef struct recv_buffer_s {
+    char data[RECV_BUFFER_SIZE];
+    size_t offset;
+    size_t length;
+} recv_buffer_t;
+
+static int recv_buffer_fill(int connfd, recv_buffer_t *buffer)
 {
-    int received = 0;
+    int ret;
+
+    do {
+        ret = recv(connfd, buffer->data, sizeof(buffer->data), 0);
+    } while (ret < 0 && errno == EINTR);
+
+    if (ret <= 0)
+        return -1;
+
+    buffer->offset = 0;
+    buffer->length = (size_t)ret;
+    return 0;
+}
+
+static int recv_buffer_read(int connfd, recv_buffer_t *buffer,
+                            char *msg, size_t length)
+{
+    size_t received = 0;
 
     while (received < length) {
-        int ret = recv(connfd, msg + received,
-                       (size_t)(length - received), 0);
-        if (ret < 0 && errno == EINTR)
-            continue;
-        if (ret <= 0)
+        size_t available;
+        size_t copy_len;
+
+        if (buffer->offset == buffer->length &&
+            recv_buffer_fill(connfd, buffer) != 0)
             return -1;
-        received += ret;
+
+        available = buffer->length - buffer->offset;
+        copy_len = length - received;
+        if (copy_len > available)
+            copy_len = available;
+
+        memcpy(msg + received, buffer->data + buffer->offset, copy_len);
+        buffer->offset += copy_len;
+        received += copy_len;
     }
-    return received;
+
+    return (int)received;
 }
 
 int connect_tcp_server(const char *ip, unsigned short port)
@@ -73,12 +106,13 @@ int connect_tcp_server(const char *ip, unsigned short port)
     return connfd;
 }
 
-static int recv_line(int connfd, char *line, size_t capacity)
+static int recv_line(int connfd, recv_buffer_t *buffer,
+                     char *line, size_t capacity)
 {
     size_t length = 0;
 
     while (length + 1 < capacity) {
-        if (recv_msg(connfd, line + length, 1) != 1)
+        if (recv_buffer_read(connfd, buffer, line + length, 1) != 1)
             return -1;
 
         length++;
@@ -91,7 +125,8 @@ static int recv_line(int connfd, char *line, size_t capacity)
 }
 
 /* 接收并校验一条 RESP Bulk String。 */
-static int check_get_response(int connfd, const char *expected)
+static int check_get_response(int connfd, recv_buffer_t *buffer,
+                              const char *expected)
 {
     char line[MAX_MSG_LENGTH];
     char value[MAX_MSG_LENGTH];
@@ -99,7 +134,7 @@ static int check_get_response(int connfd, const char *expected)
     char *end = NULL;
     long bulk_len;
 
-    if (recv_line(connfd, line, sizeof(line)) < 0 || line[0] != '$')
+    if (recv_line(connfd, buffer, line, sizeof(line)) < 0 || line[0] != '$')
         return -1;
 
     errno = 0;
@@ -108,8 +143,9 @@ static int check_get_response(int connfd, const char *expected)
         bulk_len >= (long)sizeof(value))
         return -1;
 
-    if (recv_msg(connfd, value, (int)bulk_len) != bulk_len ||
-        recv_msg(connfd, crlf, sizeof(crlf)) != (int)sizeof(crlf) ||
+    if (recv_buffer_read(connfd, buffer, value, (size_t)bulk_len) != bulk_len ||
+        recv_buffer_read(connfd, buffer, crlf, sizeof(crlf)) !=
+            (int)sizeof(crlf) ||
         crlf[0] != '\r' || crlf[1] != '\n')
         return -1;
 
@@ -117,7 +153,8 @@ static int check_get_response(int connfd, const char *expected)
     return strcmp(value, expected) == 0 ? 0 : -1;
 }
 
-static int resp_get(int connfd, const char *command, const char *expected)
+static int resp_get(int connfd, recv_buffer_t *buffer,
+                    const char *command, const char *expected)
 {
     resp_request_t request = {0};
     char *encoded = NULL;
@@ -136,13 +173,14 @@ static int resp_get(int connfd, const char *command, const char *expected)
     if (ret != (int)encoded_len)
         return -1;
 
-    return check_get_response(connfd, expected);
+    return check_get_response(connfd, buffer, expected);
 }
 
 static int get_100k_testcase(int connfd)
 {
     char command[32];
     char expected[32];
+    recv_buffer_t recv_buffer = {0};
     struct timeval tv_begin;
     struct timeval tv_end;
 
@@ -152,7 +190,7 @@ static int get_100k_testcase(int connfd)
         snprintf(command, sizeof(command), "GET %06d", i);
         snprintf(expected, sizeof(expected), "user%06d", i);
 
-        if (resp_get(connfd, command, expected) != 0) {
+        if (resp_get(connfd, &recv_buffer, command, expected) != 0) {
             fprintf(stderr,
                     "FAILED at record %d: key=%06d, expected=%s\n",
                     i, i, expected);

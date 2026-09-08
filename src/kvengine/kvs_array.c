@@ -506,7 +506,6 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
 static int kvs_array_aof_load(kvs_array_t *inst, const char *file_path)
 {
     char *log_path;
-    char *tmplog_path;
     int ret;
 
     if(inst == NULL || file_path == NULL){
@@ -526,19 +525,14 @@ static int kvs_array_aof_load(kvs_array_t *inst, const char *file_path)
     //if(ret != 0) return -1;
 
     log_path = file2log(file_path);
-    tmplog_path = file2tmplog(file_path);
-    if(log_path == NULL || tmplog_path == NULL){
+    if(log_path == NULL){
         mem_free(log_path);
-        mem_free(tmplog_path);
         return -1;
     }
 
     ret = replay_resp_log(inst, log_path);
-    if(ret == 0)
-        ret = replay_resp_log(inst, tmplog_path);
 
     mem_free(log_path);
-    mem_free(tmplog_path);
     return ret;
 }
 
@@ -576,6 +570,5 @@ int kvs_array_load(kvs_array_t *inst, const char *path){
 
     return -1;
 }
-
 
 

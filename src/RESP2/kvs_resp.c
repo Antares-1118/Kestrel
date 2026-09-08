@@ -9,8 +9,6 @@
 #define RESP_MAX_MESSAGE    (4 * 1024 * 1024)
 
 extern resp_request_t state;
-extern int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t* request);
-extern size_t kvs_response_capacity(char **tokens, int count, int msg_length);
 
 
 /*协议解析示例
@@ -184,14 +182,12 @@ int resp_encode_request(const char *cmd, resp_request_t *request)
 
 int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request, size_t *consumed){//接收缓冲区, buf中有效字节, 数解析后的resp_request_t, resp_request_t占用字节数
     
-    int p = 0;
+    size_t p = 0;
     request->argv = NULL;
     request->argv_len = NULL;
 
-    size_t parse_result = 0;
-
-    if(buf[p] == '*' && (p+1) < buf_len){//解析到数组
-        int start = p;
+    if(buf_len >= 2 && buf[p] == '*' && p + 1 < buf_len){//解析到数组
+        size_t start = p;
         while(!(buf[p] == '\r' && buf[p + 1] == '\n')){//扫描最近的\r\n
             if (p + 1 >= buf_len)
                 return -1;
@@ -201,7 +197,7 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
 
             p++;
         }
-        int len = p - start -1;//记录数组长度
+        size_t len = p - start - 1;//记录数组长度
         char tmp_buf[len+1];
         memcpy(tmp_buf, buf+1, len);
         tmp_buf[len] = '\0';
@@ -237,9 +233,9 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
         request->argv_len[i] = 0;
     }
 
-    for(int i=0;i<request->argc;i++){//扫描所有参数
-        if(buf[p] == '$' && (p+1)<=buf_len){
-            int start = p;
+    for(int i = 0; i < request->argc; i++){//扫描所有参数
+        if(p < buf_len && buf[p] == '$' && p + 1 < buf_len){
+            size_t start = p;
             while(!(buf[p] == '\r' && buf[p + 1] == '\n')){//扫描到最近的\r\n
                 if (p + 1 >= buf_len)
                     return -1;
@@ -249,7 +245,7 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
 
                 p++;
             }
-            int len = p - start - 1;//记录参数长度
+            size_t len = p - start - 1;//记录参数长度
             char tmp_buf[len+1];
             memcpy(tmp_buf, buf + start + 1, len);
             tmp_buf[len] = '\0';

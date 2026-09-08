@@ -102,8 +102,7 @@ int kvs_st_create(kvs_skiptable_t *inst, const char* file_path){
     if(ret!=0) return -1;
 
     if(access(file_path, F_OK) == 0){
-        int ret = kvs_st_load(inst, file_path);
-        return 0;
+        return kvs_st_load(inst, file_path);
     }
     
     FILE *fp = fopen(file_path, "w");
@@ -580,35 +579,24 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
 static int kvs_st_aof_load(kvs_skiptable_t *inst, const char *file_path)
 {
     char *log_path;
-    char *tmplog_path;
     int ret;
 
-    if(inst == NULL || file_path == NULL){
-        FILE *fp = fopen(file_path, "rb");
-        if(fp==NULL){
-            fp = fopen(file_path, "wb+");
-            if(fp==NULL) return -1;
-            fclose(fp);
-        }
-        fclose(fp);
-    }
+    if(inst == NULL || file_path == NULL)
+        return -1;
 
-    if(kvs_st_create(inst, file_path) != 0) return -1;
+    /* kvs_st_create() has already initialized the sentinel node before it
+     * dispatches here. Calling it again would recurse through
+     * create -> load -> aof_load until the process exhausts its stack. */
 
     log_path = file2log(file_path);
-    tmplog_path = file2tmplog(file_path);
-    if(log_path == NULL || tmplog_path == NULL){
+    if(log_path == NULL){
         mem_free(log_path);
-        mem_free(tmplog_path);
         return -1;
     }
 
     ret = replay_resp_log(inst, log_path);
-    if(ret == 0)
-        ret = replay_resp_log(inst, tmplog_path);
 
     mem_free(log_path);
-    mem_free(tmplog_path);
     return ret;
 }
 

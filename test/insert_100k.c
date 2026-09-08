@@ -12,6 +12,7 @@
 #include "../src/RESP2/kvs_resp.h"
 
 #define MAX_MSG_LENGTH 1024
+#define RECV_BUFFER_SIZE 8192
 #define INSERT_COUNT   100000
 
 #define TIME_SUB_MS(tv1, tv2) \
@@ -36,12 +37,64 @@ int send_msg(int connfd, char *msg, int length)
     return sent;
 }
 
-int recv_msg(int connfd, char *msg, int length)
+typedef struct recv_buffer_s {
+    char data[RECV_BUFFER_SIZE];
+    size_t offset;
+    size_t length;
+} recv_buffer_t;
+
+static int recv_buffer_fill(int connfd, recv_buffer_t *buffer)
 {
-    int res = recv(connfd, msg, (size_t)length, 0);
-    if (res < 0)
-        perror("recv");
-    return res;
+    int ret;
+
+    do {
+        ret = recv(connfd, buffer->data, sizeof(buffer->data), 0);
+    } while (ret < 0 && errno == EINTR);
+
+    if (ret <= 0)
+        return -1;
+
+    buffer->offset = 0;
+    buffer->length = (size_t)ret;
+    return 0;
+}
+
+static int recv_line(int connfd, recv_buffer_t *buffer,
+                     char *line, size_t capacity)
+{
+    size_t line_len = 0;
+
+    while (line_len + 1 < capacity) {
+        size_t available;
+        size_t copy_len;
+        char *newline;
+
+        if (buffer->offset == buffer->length &&
+            recv_buffer_fill(connfd, buffer) != 0)
+            return -1;
+
+        available = buffer->length - buffer->offset;
+        newline = memchr(buffer->data + buffer->offset, '\n', available);
+        copy_len = newline != NULL
+                       ? (size_t)(newline - (buffer->data + buffer->offset)) + 1
+                       : available;
+
+        if (copy_len > capacity - line_len - 1)
+            return -1;
+
+        memcpy(line + line_len, buffer->data + buffer->offset, copy_len);
+        buffer->offset += copy_len;
+        line_len += copy_len;
+
+        if (newline != NULL) {
+            if (line_len < 2 || line[line_len - 2] != '\r')
+                return -1;
+            line[line_len] = '\0';
+            return (int)line_len;
+        }
+    }
+
+    return -1;
 }
 
 int connect_tcp_server(const char *ip, unsigned short port)
@@ -65,8 +118,8 @@ int connect_tcp_server(const char *ip, unsigned short port)
     return connfd;
 }
 
-/* 仿照 resp_testcase() 编码和收发，但不检查响应内容。 */
-static int resp_insert(int connfd, const char *command)
+/* 编码并发送请求，然后完整读取一条 RESP 简单字符串响应。 */
+static int resp_insert(int connfd, recv_buffer_t *buffer, const char *command)
 {
     resp_request_t request = {0};
     char *encoded = NULL;
@@ -86,12 +139,22 @@ static int resp_insert(int connfd, const char *command)
     if (ret != (int)encoded_len)
         return -1;
 
-    /* 只消费响应，防止 TCP 接收缓冲区塞满。 */
-    ret = recv_msg(connfd, response, sizeof(response));
-    return ret > 0 ? 0 : -1;
+    ret = recv_line(connfd, buffer, response, sizeof(response));
+    if (ret < 0) {
+        fprintf(stderr, "failed to receive complete response for: %s\n",
+                command);
+        return -1;
+    }
+
+    if (response[0] != '+') {
+        fprintf(stderr, "server rejected '%s': %s", command, response);
+        return -1;
+    }
+
+    return 0;
 }
 
-static int insert_100k_testcase(int connfd)
+static int insert_100k_testcase(int connfd, recv_buffer_t *buffer)
 {
     char command[64];
     struct timeval tv_begin;
@@ -102,7 +165,7 @@ static int insert_100k_testcase(int connfd)
     for (int i = 1; i <= INSERT_COUNT; i++) {
         snprintf(command, sizeof(command), "SET %06d user%06d", i, i);
 
-        if (resp_insert(connfd, command) != 0) {
+        if (resp_insert(connfd, buffer, command) != 0) {
             fprintf(stderr, "send stopped at record %d\n", i);
             return -1;
         }
@@ -129,6 +192,7 @@ int main(int argc, char *argv[])
 {
     int connfd;
     int ret;
+    recv_buffer_t recv_buffer = {0};
 
     if (argc != 3) {
         printf("usage: %s <master-ip> <master-port>\n", argv[0]);
@@ -145,11 +209,11 @@ int main(int argc, char *argv[])
         return -1;
     }
 
-    ret = insert_100k_testcase(connfd);
+    ret = insert_100k_testcase(connfd, &recv_buffer);
 
     if (ret == 0) {
-        /* 插入完成后执行一次全量保存；这里只消费响应，不校验响应内容。 */
-        if (resp_insert(connfd, "SAVE") != 0) {
+        /* 插入完成后执行一次全量保存。 */
+        if (resp_insert(connfd, &recv_buffer, "SAVE") != 0) {
             fprintf(stderr, "SAVE request failed\n");
             ret = -1;
         } else {

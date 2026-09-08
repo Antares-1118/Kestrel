@@ -431,17 +431,15 @@ cleanup:
 
 int kvs_hash_load(kvs_hash_t *hash, const char *path)
 {
-	char *log_path, *tmplog_path;
+	char *log_path;
 	int ret;
 	if(hash == NULL || path == NULL) return -1;
 	if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0) return hash_rdb_load(hash, path);
 	if(strcmp(g_config.PERSISTENCE_MODE, "AOF") != 0) return -1;
 	log_path = file2log(path);
-	tmplog_path = file2tmplog(path);
-	if(log_path == NULL || tmplog_path == NULL){ mem_free(log_path); mem_free(tmplog_path); return -1; }
+	if(log_path == NULL){ mem_free(log_path); return -1; }
 	ret = hash_replay_log(hash, log_path);
-	if(ret == 0) ret = hash_replay_log(hash, tmplog_path);
-	mem_free(log_path); mem_free(tmplog_path);
+	mem_free(log_path);
 	return ret;
 }
 

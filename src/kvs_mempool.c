@@ -3,6 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include "kvstore.h"
+
+#if MEM_BACKEND == MEM_BACKEND_JEMALLOC
+#include <jemalloc/jemalloc.h>
+#endif
 
 #define MEM_POOL_SIZE   4096*1024
 #define PAGE_SIZE       4096
@@ -392,7 +397,7 @@ static int mem_free_ctx(free_list_t *list, mem_pool_t *pool, void *ptr)
     return -3;
 }
 
-int mem_init(void){
+int mempool_init(void){
     int ret;
 
     if (g_mem_initialized) return 0;
@@ -413,17 +418,9 @@ int mem_init(void){
     return 0;
 }
 
-void *mem_alloc(size_t size){
-    if (!g_mem_initialized) return NULL;
-    return mem_alloc_ctx(&g_free_list, &g_mem_pool, size);
-}
 
-int mem_free(void *ptr){
-    if (!g_mem_initialized) return -1;
-    return mem_free_ctx(&g_free_list, &g_mem_pool, ptr);
-}
 
-int mem_destroy(void)
+int mempool_destroy(void)
 {
     int ret;
 
@@ -446,5 +443,61 @@ int mem_destroy(void)
     return 0;
 }
 
+#if MEM_BACKEND == MEM_BACKEND_CUSTOM
 
+void *mem_alloc(size_t size){
+    if (!g_mem_initialized) return NULL;
+    return mem_alloc_ctx(&g_free_list, &g_mem_pool, size);
+}
 
+int mem_free(void *ptr){
+    if (!g_mem_initialized) return -1;
+    return mem_free_ctx(&g_free_list, &g_mem_pool, ptr);
+}
+
+int mem_init(void){
+    return mempool_init();
+}
+
+int mem_destroy(void){
+    return mempool_destroy();
+}
+
+#elif MEM_BACKEND == MEM_BACKEND_SYSTEM
+
+void *mem_alloc(size_t size){
+    return malloc(size);
+}
+
+int mem_free(void *ptr){
+    free(ptr);
+    return 0;
+}
+
+int mem_init(void){
+    return 0;
+}
+
+int mem_destroy(void){
+    return 0;
+}
+
+#elif MEM_BACKEND == MEM_BACKEND_JEMALLOC
+
+void *mem_alloc(size_t size){
+    return je_malloc(size);
+}
+
+int mem_free(void *ptr){
+    je_free(ptr);
+    return 0;
+}
+
+int mem_init(void){
+    return 0;
+}
+
+int mem_destroy(void){
+    return 0;
+}
+#endif

@@ -711,17 +711,15 @@ cleanup:
 
 int kvs_rbtree_load(kvs_rbtree_t *inst, const char *path)
 {
-	char *log_path, *tmplog_path;
+	char *log_path;
 	int ret;
 	if(inst == NULL || path == NULL) return -1;
 	if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0) return rbtree_rdb_load(inst, path);
 	if(strcmp(g_config.PERSISTENCE_MODE, "AOF") != 0) return -1;
 	log_path = file2log(path);
-	tmplog_path = file2tmplog(path);
-	if(log_path == NULL || tmplog_path == NULL){ mem_free(log_path); mem_free(tmplog_path); return -1; }
+	if(log_path == NULL){ mem_free(log_path); return -1; }
 	ret = rbtree_replay_log(inst, log_path);
-	if(ret == 0) ret = rbtree_replay_log(inst, tmplog_path);
-	mem_free(log_path); mem_free(tmplog_path);
+	mem_free(log_path);
 	return ret;
 }
 

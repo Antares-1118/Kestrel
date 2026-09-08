@@ -262,12 +262,9 @@ void m_server(void *arg) {
 		strncpy(response, file_path, len);
 		int ret = send(slave_fd, response, len, 0);
 		ret = recv(slave_fd, response, sizeof(response), 0);
-		if(ret == len){
-			ret = kvs_psync(slave_fd, log_path, response, 1024);
-			if(ret > 0){
-				ret = kvs_psync(slave_fd, tmplog_path, response, 1024);
+			if(ret == len){
+				ret = kvs_psync(slave_fd, log_path, response, 1024);
 			}
-		}
 		printf("slave connected: %d\n", slave_fd);
 	}
 	
