@@ -29,7 +29,7 @@ extern int proactor_start(int port, msg_handler handler);
 
 //================ARRAY===================
 
-#define KVS_ARRAY_SIZE      1024
+#define KVS_ARRAY_SIZE      100000
 
 typedef struct kvs_array_item_s{
     char *key;

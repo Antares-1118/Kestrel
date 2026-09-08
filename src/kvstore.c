@@ -31,42 +31,18 @@ extern kvs_skiptable_t global_skiptable;
 extern int mem_track();
 
 const char *command[] = {
-    "ASET", "AGET", "ADEL", "AMOD", "AEXIST", "ASAVE",
-    "RSET", "RGET", "RDEL", "RMOD", "REXIST", "RSAVE",
-    "HSET", "HGET", "HDEL", "HMOD", "HEXIST", "HSAVE",
-    "SSET", "SGET", "SDEL", "SMOD", "SEXIST", "SSAVE",
+    "SET", "GET", "DEL", "MOD", "EXIST", "SAVE",
 };
 
 enum {
     KVS_CMD_START = 0,
-    // array
-    KVS_CMD_ASET = KVS_CMD_START,
-    KVS_CMD_AGET,
-    KVS_CMD_ADEL,
-    KVS_CMD_AMOD,
-    KVS_CMD_AEXIST,
-    KVS_CMD_ASAVE,
-    // rbtree
-    KVS_CMD_RSET,
-    KVS_CMD_RGET,
-    KVS_CMD_RDEL,
-    KVS_CMD_RMOD,
-    KVS_CMD_REXIST,
-    KVS_CMD_RSAVE,
-    // hash
-    KVS_CMD_HSET,
-    KVS_CMD_HGET,
-    KVS_CMD_HDEL,
-    KVS_CMD_HMOD,
-    KVS_CMD_HEXIST,
-    KVS_CMD_HSAVE,
-    // skiptable
-    KVS_CMD_SSET,
-    KVS_CMD_SGET,
-    KVS_CMD_SDEL,
-    KVS_CMD_SMOD,
-    KVS_CMD_SEXIST,
-    KVS_CMD_SSAVE,
+
+    KVS_CMD_SET = KVS_CMD_START,
+    KVS_CMD_GET,
+    KVS_CMD_DEL,
+    KVS_CMD_MOD,
+    KVS_CMD_EXIST,
+    KVS_CMD_SAVE,
 
     KVS_CMD_COUNT,
 };
@@ -195,7 +171,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
     
     if(strcmp(g_config.ENGINE, "ARRAY")==0){
         switch(cmd){
-            case KVS_CMD_ASET:
+            case KVS_CMD_SET:
                 if(opnd_1 == NULL||opnd_2 == NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -217,7 +193,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }                     
                 break;
 
-            case KVS_CMD_AGET:
+            case KVS_CMD_GET:
                 if(opnd_1 == NULL||opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -231,7 +207,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }
                 break;
             
-            case KVS_CMD_ADEL:
+            case KVS_CMD_DEL:
                 if(opnd_1 == NULL||opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -252,7 +228,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }     
                 break;
 
-            case KVS_CMD_AMOD:
+            case KVS_CMD_MOD:
                 if(opnd_1 == NULL||opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -274,7 +250,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }   
                 break;
             
-            case KVS_CMD_AEXIST:
+            case KVS_CMD_EXIST:
                 if(opnd_1 == NULL||opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -288,7 +264,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }
                 break;
 
-            case KVS_CMD_ASAVE:
+            case KVS_CMD_SAVE:
                 if(opnd_1 != NULL||opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -312,7 +288,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
     if(strcmp(g_config.ENGINE, "RBTREE")==0){
 //rbtree
         switch(cmd){
-            case KVS_CMD_RSET:
+            case KVS_CMD_SET:
                 if(opnd_1 == NULL || opnd_2 == NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -336,7 +312,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }                 
                 break;
 
-            case KVS_CMD_RGET:{
+            case KVS_CMD_GET:{
                 if(opnd_1 == NULL || opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -350,7 +326,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }
                 break;
             }
-            case KVS_CMD_RDEL:
+            case KVS_CMD_DEL:
                 if(opnd_1 == NULL || opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -374,7 +350,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }     
                 break;
 
-            case KVS_CMD_RMOD:
+            case KVS_CMD_MOD:
                 if(opnd_1 == NULL || opnd_2 == NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -398,7 +374,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }   
                 break;
             
-            case KVS_CMD_REXIST:
+            case KVS_CMD_EXIST:
                 if(opnd_1 == NULL || opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -412,7 +388,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }
                 break;
 
-            case KVS_CMD_RSAVE:
+            case KVS_CMD_SAVE:
                 if(opnd_1 != NULL || opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -435,7 +411,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
 
     if(strcmp(g_config.ENGINE, "HASH")==0){
         switch(cmd){
-            case KVS_CMD_HSET:
+            case KVS_CMD_SET:
                 if(opnd_1 == NULL || opnd_2 == NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -459,7 +435,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }                 
                 break;
 
-            case KVS_CMD_HGET:{
+            case KVS_CMD_GET:{
                 if(opnd_1 == NULL || opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -473,7 +449,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }
                 break;
             }
-            case KVS_CMD_HDEL:
+            case KVS_CMD_DEL:
                 if(opnd_1 == NULL || opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -494,7 +470,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }     
                 break;
 
-            case KVS_CMD_HMOD:
+            case KVS_CMD_MOD:
                 if(opnd_1 == NULL || opnd_2 == NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -518,7 +494,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }   
                 break;
             
-            case KVS_CMD_HEXIST:
+            case KVS_CMD_EXIST:
                 if(opnd_1 == NULL || opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -532,7 +508,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }
                 break;
 
-            case KVS_CMD_HSAVE:
+            case KVS_CMD_SAVE:
                 if(opnd_1 != NULL || opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;
@@ -555,7 +531,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
 //SKIPTABLE
     if(strcmp(g_config.ENGINE, "SKIPTABLE")==0){
         switch(cmd){
-            case KVS_CMD_SSET:
+            case KVS_CMD_SET:
                 if(opnd_1 == NULL||opnd_2 == NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -576,7 +552,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }                 
                 break;
 
-            case KVS_CMD_SGET:{
+            case KVS_CMD_GET:{
                 if(opnd_1 == NULL||opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -590,7 +566,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }
                 break;
             }
-            case KVS_CMD_SDEL:
+            case KVS_CMD_DEL:
                 if(opnd_1 == NULL||opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -611,7 +587,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }
                 break;
 
-            case KVS_CMD_SMOD:
+            case KVS_CMD_MOD:
                 if(opnd_1 == NULL||opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -632,7 +608,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }   
                 break;
             
-            case KVS_CMD_SEXIST:
+            case KVS_CMD_EXIST:
                 if(opnd_1 == NULL||opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -646,7 +622,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response, resp_request_t
                 }
                 break;
 
-            case KVS_CMD_SSAVE:
+            case KVS_CMD_SAVE:
                 if(opnd_1 != NULL||opnd_2 != NULL){
                     length = sprintf(response, "-ERR Wrong CMD!\r\n");
                     break;               
@@ -680,22 +656,22 @@ size_t kvs_response_capacity(char **tokens, int count, int msg_length)
         return capacity;
 
     if(strcmp(g_config.ENGINE, "ARRAY")==0){
-        if (strcmp(tokens[0], "AGET") == 0)
+        if (strcmp(tokens[0], "GET") == 0)
             result = kvs_array_get(&global_array, tokens[1]);
     }
 
     if(strcmp(g_config.ENGINE, "RBTREE")==0){
-        if (strcmp(tokens[0], "RGET") == 0)
+        if (strcmp(tokens[0], "GET") == 0)
             result = kvs_rbtree_get(&global_rbtree, tokens[1]);
     }
 
     if(strcmp(g_config.ENGINE, "HASH")==0){
-        if (strcmp(tokens[0], "HGET") == 0)
+        if (strcmp(tokens[0], "GET") == 0)
             result = kvs_hash_get(&global_hash, tokens[1]);
     }
 
     if(strcmp(g_config.ENGINE, "SKIPTABLE")==0){
-        if (strcmp(tokens[0], "SGET") == 0)
+        if (strcmp(tokens[0], "GET") == 0)
             result = kvs_st_get(&global_skiptable, tokens[1]);
     }
 

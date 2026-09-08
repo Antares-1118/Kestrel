@@ -559,15 +559,15 @@ int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key){
 static int rbtree_replay_request(kvs_rbtree_t *inst, resp_request_t *request)
 {
 	int ret;
-	if(request->argc == 3 && strcmp(request->argv[0], "RSET") == 0){
+	if(request->argc == 3 && strcmp(request->argv[0], "SET") == 0){
 		ret = kvs_rbtree_set(inst, request->argv[1], request->argv[2]);
 		return ret == 1 ? 0 : ret;
 	}
-	if(request->argc == 2 && strcmp(request->argv[0], "RDEL") == 0){
+	if(request->argc == 2 && strcmp(request->argv[0], "DEL") == 0){
 		ret = kvs_rbtree_del(inst, request->argv[1]);
 		return ret == 1 ? 0 : ret;
 	}
-	if(request->argc == 3 && strcmp(request->argv[0], "RMOD") == 0){
+	if(request->argc == 3 && strcmp(request->argv[0], "MOD") == 0){
 		ret = kvs_rbtree_mod(inst, request->argv[1], request->argv[2]);
 		return ret == 1 ? 0 : ret;
 	}

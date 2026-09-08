@@ -240,17 +240,17 @@ static int load_snapshot(kvs_array_t *inst, const char *file_path)
 
 static int replay_request(kvs_array_t *inst, resp_request_t *request)
 {
-    if(request->argc == 3 && strcmp(request->argv[0], "ASET") == 0){
+    if(request->argc == 3 && strcmp(request->argv[0], "SET") == 0){
         int ret = kvs_array_set(inst, request->argv[1], request->argv[2]);
         return ret == 1 ? 0 : ret;
     }
 
-    if(request->argc == 2 && strcmp(request->argv[0], "ADEL") == 0){
+    if(request->argc == 2 && strcmp(request->argv[0], "DEL") == 0){
         int ret = kvs_array_del(inst, request->argv[1]);
         return ret == 1 ? 0 : ret;
     }
 
-    if(request->argc == 3 && strcmp(request->argv[0], "AMOD") == 0){
+    if(request->argc == 3 && strcmp(request->argv[0], "MOD") == 0){
         int ret = kvs_array_mod(inst, request->argv[1], request->argv[2]);
         return ret == 1 ? 0 : ret;
     }

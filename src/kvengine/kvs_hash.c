@@ -288,15 +288,15 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value){
 static int hash_replay_request(kvs_hash_t *hash, resp_request_t *request)
 {
 	int ret;
-	if(request->argc == 3 && strcmp(request->argv[0], "HSET") == 0){
+	if(request->argc == 3 && strcmp(request->argv[0], "SET") == 0){
 		ret = kvs_hash_set(hash, request->argv[1], request->argv[2]);
 		return ret == 1 ? 0 : ret;
 	}
-	if(request->argc == 2 && strcmp(request->argv[0], "HDEL") == 0){
+	if(request->argc == 2 && strcmp(request->argv[0], "DEL") == 0){
 		ret = kvs_hash_delete(hash, request->argv[1]);
 		return ret < 0 ? 0 : ret;
 	}
-	if(request->argc == 3 && strcmp(request->argv[0], "HMOD") == 0){
+	if(request->argc == 3 && strcmp(request->argv[0], "MOD") == 0){
 		ret = kvs_hash_mod(hash, request->argv[1], request->argv[2]);
 		return ret == 1 ? 0 : ret;
 	}

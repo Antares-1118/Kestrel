@@ -1,12 +1,19 @@
-CC = gcc
-INCS =  -I../src -I../src/RESP2
-SRCS = testcase.c ../src/RESP2/kvs_resp.c ../src/tools/mem_tracker.c ../src/mempool.c
-TARGET = testcase
+CC := gcc
+CFLAGS := -Wall -Wextra -O2
+INCLUDES := -I../src -I../src/RESP2
 
-all: $(TARGET)
+COMMON_SRCS := ../src/RESP2/kvs_resp.c ../src/kvs_mempool.c
+TARGETS := insert_100k get_100k
 
-$(TARGET): $(SRCS)
-	$(CC) $(INCS) $(SRCS) -o $(TARGET)
+.PHONY: all clean
+
+all: $(TARGETS)
+
+insert_100k: insert_100k.c $(COMMON_SRCS)
+	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@
+
+get_100k: get_100k.c $(COMMON_SRCS)
+	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGETS)
