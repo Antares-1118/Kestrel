@@ -10,7 +10,11 @@
 
 extern resp_request_t state;
 
-
+typedef struct {
+    char *value;
+    size_t len;
+    int quoted;
+} parsed_token_t;
 /*协议解析示例
   SSET "my key" "hello world"
   *3\r\n$4\r\nSSET\r\n$6\r\nmy key\r\n$11\r\nhello world\r\n
@@ -174,6 +178,7 @@ int resp_encode_request(const char *cmd, resp_request_t *request)
 
         *dst = '\0';
     }
+
 
     return 0;
 }

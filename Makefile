@@ -17,24 +17,25 @@ else
 $(error Unsupported MEMORY=$(MEMORY))
 endif
 
-SRCS =  ./src/persist/kvs_pers.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c ./src/network/kvs_reactor.c ./src/network/kvs_proactor.c ./src/network/kvs_ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c ./src/tools/kvs_mem_tracker.c
+SRCS =  ./src/kvs_sync.c ./src/persist/kvs_pers.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c  ./src/network/kvs_ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c ./src/tools/kvs_mem_tracker.c
 CLI_SRCS = src/client/kvs_client.c src/RESP2/kvs_resp.c src/kvs_mempool.c
 INC = -I NtyCo/core -I./src -I./src/RESP2
-CFLAGS += $(MEM_CFLAGS)
-LIBS = -L NtyCo -lntyco -luring -lpthread -ldl -lz $(MEM_LIBS)
+CFLAGS += $(MEM_CFLAGS) -g -O0
+SERVER_LIBS = -L NtyCo -lntyco -luring -lrdmacm -libverbs -lpthread -ldl -lz $(MEM_LIBS)
+CLIENT_LIBS = $(MEM_LIBS)
 
 .PHONY: all ntyco clean
 
-all: ntyco $(TARGET_MASTER) $(TARGET_SLAVE) $(TARGET_CLIENT)
+all: $(TARGET_SERVER) $(TARGET_CLIENT)
 
 ntyco:
 	$(MAKE) -C NtyCo
 
-$(TARGET_SERVER): $(SRCS)
-	$(CC) $(CFLAGS) $(INC) $(SRCS) -o $(TARGET_SERVER) $(LIBS)
+$(TARGET_SERVER): ntyco $(SRCS)
+	$(CC) $(CFLAGS) $(INC) $(SRCS) -o $(TARGET_SERVER) $(SERVER_LIBS)
 
 $(TARGET_CLIENT):  $(CLI_SRCS)
-	$(CC) $(CFLAGS) $(INC) $(CLI_SRCS) -o $(TARGET_CLIENT) $(LIBS)
+	$(CC) $(CFLAGS) $(INC) $(CLI_SRCS) -o $(TARGET_CLIENT) $(CLIENT_LIBS)
 
 clean: 
 	rm -rf $(TARGET_SERVER)  $(TARGET_CLIENT)

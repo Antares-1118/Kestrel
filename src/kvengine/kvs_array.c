@@ -8,7 +8,6 @@
 #include "../kvs_wal.h"
 #include "../persist/kvs_pers.h"
 #include "../RESP2/kvs_resp.h"
-#include "kvs_engine.h"
 #include <zlib.h>
 #include "../config.h"
 #include <fcntl.h>

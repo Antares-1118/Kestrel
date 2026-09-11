@@ -485,11 +485,11 @@ int mem_destroy(void){
 #elif MEM_BACKEND == MEM_BACKEND_JEMALLOC
 
 void *mem_alloc(size_t size){
-    return je_malloc(size);
+    return malloc(size);
 }
 
 int mem_free(void *ptr){
-    je_free(ptr);
+    free(ptr);
     return 0;
 }
 

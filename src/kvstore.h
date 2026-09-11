@@ -50,6 +50,8 @@ typedef struct kvs_array_s{
     int total;
 }kvs_array_t;
 
+extern kvs_array_t global_array;
+
 int kvs_array_create(kvs_array_t *inst, const char *file_path);
 void kvs_array_destroy(kvs_array_t *inst);
 char* kvs_array_get(kvs_array_t *inst, char *key);
@@ -88,7 +90,11 @@ typedef struct _rbtree {
 
 typedef struct _rbtree kvs_rbtree_t;
 
+extern kvs_rbtree_t global_rbtree;
+
 int kvs_rbtree_create(kvs_rbtree_t *inst, const char *file_path);
+rbtree_node *rbtree_mini(rbtree *T, rbtree_node *x);
+rbtree_node *rbtree_successor(rbtree *T, rbtree_node *x);
 void kvs_rbtree_destroy(kvs_rbtree_t *inst);
 char* kvs_rbtree_get(kvs_rbtree_t *inst, char *key);
 int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value);
@@ -129,6 +135,8 @@ typedef struct hashtable_s {
 
 } hashtable_t;
 typedef struct hashtable_s kvs_hash_t;
+
+extern kvs_hash_t global_hash;
 
 int kvs_hash_create(kvs_hash_t *hash, const char *file_path);
 void kvs_hash_destroy(kvs_hash_t *hash);

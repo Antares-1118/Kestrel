@@ -9,6 +9,7 @@
 #include <string.h>
 #include "kvstore.h"
 #include "kvs_wal.h"
+#include "kvs_sync.h"
 
 #define WAL_RING_ENTRIES 64
 

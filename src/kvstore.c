@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include "config.h"
 #include "./persist/kvs_pers.h"
+#include "kvs_sync.h"
 
 extern int config_load(const char *filename, AppConfig *config);
 extern void config_init(AppConfig *config);
