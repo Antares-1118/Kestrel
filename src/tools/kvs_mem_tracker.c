@@ -2,51 +2,87 @@
 #include <unistd.h>
 #include <string.h>
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <stdbool.h>
+
 typedef struct {
-    unsigned long vm_size_kb;
-    unsigned long vm_rss_kb;
-} mem_usage_t;
+    unsigned long start_vmsize;
+    unsigned long start_vmrss;
 
-int mem_usage_read(mem_usage_t *usage)
+    unsigned long peak_vmsize;
+    unsigned long peak_vmrss;
+
+    unsigned long end_vmsize;
+    unsigned long end_vmrss;
+} MemStat;
+
+// 读取 /proc/pid/status 获取 VmSize VmRSS，单位KB
+bool get_proc_mem(int pid, unsigned long *vmsize, unsigned long *vmrss)
 {
+    char path[128];
     FILE *fp;
     char line[256];
 
-    if (usage == NULL)
-        return -1;
-
-    usage->vm_size_kb = 0;
-    usage->vm_rss_kb = 0;
-    fp = fopen("/proc/self/status", "r");
-    if (fp == NULL)
-        return -1;
-
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        if (sscanf(line, "VmSize: %lu", &usage->vm_size_kb) == 1)
-            continue;
-        if (sscanf(line, "VmRSS: %lu", &usage->vm_rss_kb) == 1)
-            continue;
-    }
-
-    fclose(fp);
-    return 0;
-}
-
-int mem_track(void){
-    FILE *fp;
-
-    fp = fopen("/proc/self/status", "r");
-
-    char line[256];
-
-    while(fgets(line, sizeof(line), fp))
-    {
-        if(strncmp(line,"VmSize",6)==0 ||
-           strncmp(line,"VmRSS",5)==0)
-        {
-            printf("%s", line);
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    fp = fopen(path, "r");
+    if (!fp) return false;
+    
+    *vmsize = 0;
+    *vmrss = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strstr(line, "VmSize:")) {
+            sscanf(line, "VmSize: %lu kB", vmsize);
+        } else if (strstr(line, "VmRSS:")) {
+            sscanf(line, "VmRSS: %lu kB", vmrss);
         }
     }
     fclose(fp);
+    return true;
+}
+
+// 监控主函数
+void monitor_pid(int pid, MemStat *stat, int interval_ms)
+{
+    unsigned long vs = 0, rs = 0;
+    bool first = true;
+    stat->peak_vmsize = 0;
+    stat->peak_vmrss = 0;
+
+    while (get_proc_mem(pid, &vs, &rs)) {
+        if (first) {
+            stat->start_vmsize = vs;
+            stat->start_vmrss = rs;
+            first = false;
+        }
+        if (vs > stat->peak_vmsize) stat->peak_vmsize = vs;
+        if (rs > stat->peak_vmrss) stat->peak_vmrss = rs;
+
+        usleep(interval_ms * 1000);
+    }
+    // 进程退出，最后一次采集的值作为终止值
+    stat->end_vmsize = vs;
+    stat->end_vmrss = rs;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc != 2) {
+        printf("usage: %s pid\n", argv[0]);
+        return 1;
+    }
+    int pid = atoi(argv[1]);
+    MemStat ms = {0};
+    monitor_pid(pid, &ms, 100); // 100ms采样一次
+
+    printf("==== Memory Stat (KB) ====\n");
+    printf("Start VmSize: %lu\n", ms.start_vmsize);
+    printf("Start VmRSS:  %lu\n", ms.start_vmrss);
+    printf("Peak VmSize:  %lu\n", ms.peak_vmsize);
+    printf("Peak VmRSS:   %lu\n", ms.peak_vmrss);
+    printf("End VmSize:   %lu\n", ms.end_vmsize);
+    printf("End VmRSS:    %lu\n", ms.end_vmrss);
     return 0;
 }

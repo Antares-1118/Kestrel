@@ -37,21 +37,21 @@ kvs_st_node_t *sentinel_init(void)
 kvs_st_node_t* node_init(char*key, char*value){
     if(key==NULL||value==NULL) return NULL;
 
-    kvs_st_node_t *node = malloc(sizeof(kvs_st_node_t));
+    kvs_st_node_t *node = mem_alloc(sizeof(kvs_st_node_t));
     if(node==NULL) return NULL;
     memset(node, 0, sizeof(kvs_st_node_t));
 
-    char *copyk = malloc(strlen(key)+1);
+    char *copyk = mem_alloc(strlen(key)+1);
     if(copyk==NULL) {
-        free(node);
+        mem_free(node);
         return NULL;
     }
     strcpy(copyk, key);
 
-    char *copyv = malloc(strlen(value)+1);
+    char *copyv = mem_alloc(strlen(value)+1);
     if(copyv==NULL){
-        free(copyk);
-        free(node);
+        mem_free(copyk);
+        mem_free(node);
         return NULL;
     }
     strcpy(copyv, value);
@@ -136,9 +136,9 @@ int node_insert(kvs_skiptable_t *inst, char *key, char *value){
     }
     //如果找到了key所在的节点, 返回1(exist)
     if(p->next[0] != NULL && strcmp(p->next[0]->key, node->key) == 0){
-        free(node->key);
-        free(node->value);
-        free(node);
+        mem_free(node->key);
+        mem_free(node->value);
+        mem_free(node);
         return 1;//遍历后找到了,节点已存在
     }
 
@@ -153,14 +153,16 @@ int node_insert(kvs_skiptable_t *inst, char *key, char *value){
 int kvs_st_destory(kvs_skiptable_t *inst){
     if (inst == NULL || inst->sentinel_node == NULL) return -1;
 
-    kvs_st_node_t *node = inst->sentinel_node;
+    kvs_st_node_t *sentinel = inst->sentinel_node;
+    kvs_st_node_t *node = sentinel->next[0];
     while (node != NULL) {
         kvs_st_node_t *next = node->next[0];
-        free(node->key);
-        free(node->value);
-        free(node);
+        mem_free(node->key);
+        mem_free(node->value);
+        mem_free(node);
         node = next;
     }
+    free(sentinel);
     inst->sentinel_node = NULL;
     inst->current_max_level = 0;
     return 0;
@@ -214,9 +216,9 @@ int kvs_st_delete(kvs_skiptable_t *inst, char *key){
             pre_node[i]->next[i] = target->next[i];
         }
     }
-    free(target->key);
-    free(target->value);
-    free(target);
+    mem_free(target->key);
+    mem_free(target->value);
+    mem_free(target);
     return 0;
 }
 
@@ -227,10 +229,10 @@ int kvs_st_mod(kvs_skiptable_t *inst, char *key, char *value){
     kvs_st_node_t *node = st_search(inst, key);
     if(node==NULL) return 1;
 
-    char *new_value = malloc(strlen(value) + 1);
+    char *new_value = mem_alloc(strlen(value) + 1);
     if (new_value == NULL) return -1;
     strcpy(new_value, value);
-    free(node->value);
+    mem_free(node->value);
     node->value = new_value;
     return 0;
 
@@ -441,7 +443,7 @@ static int kvs_st_rdb_load(kvs_skiptable_t *inst, const char* file_path){
         if(key_len > file_len - offset)
             goto cleanup;
         
-        key = malloc(key_len + 1);
+        key = mem_alloc(key_len + 1);
         if(key == NULL) goto cleanup;
         memcpy(key, mapping + offset ,key_len);
         key[key_len] = '\0';
@@ -456,9 +458,9 @@ static int kvs_st_rdb_load(kvs_skiptable_t *inst, const char* file_path){
         if(value_len > file_len - offset)
             goto cleanup;
         
-        value = malloc(value_len + 1);
+        value = mem_alloc(value_len + 1);
         if(value == NULL) {
-            free(key);
+            mem_free(key);
             goto cleanup;
         }
         memcpy(value, mapping + offset, value_len);
@@ -474,18 +476,18 @@ static int kvs_st_rdb_load(kvs_skiptable_t *inst, const char* file_path){
 
         uint32_t calc_crc = crc32(0, mapping + record_start, record_payload_len);
         if (calc_crc != saved_crc){
-            free(key);
-            free(value);
+            mem_free(key);
+            mem_free(value);
             goto cleanup;
         }
 
         if (kvs_st_set(inst, key, value) != 0){
-            free(key);
-            free(value);
+            mem_free(key);
+            mem_free(value);
             goto cleanup;
         }
-        free(key);
-        free(value);
+        mem_free(key);
+        mem_free(value);
     }
     result = 0;
 cleanup:
@@ -525,7 +527,7 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
         }
         //2.将堆中的结构体保存的二进制数据提交到写请求,并将结构体指针存入sqe的user_data
         if(submit_write(fd, &ring, req)!=0){
-            free(req->buf);
+            mem_free(req->buf);
             free(req);
             return -1;
         }

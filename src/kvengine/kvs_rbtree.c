@@ -353,25 +353,25 @@ int main() {
 	char* keyArray[10] = {"ab", "bc", "cd", "de", "ef", "fg", "gh", "hi", "ij", "jk" };
 	char* valueArray[10] = {"1a", "2b", "3c", "4d", "5e", "6f", "7g", "8h", "9i", "10j"};
 
-	rbtree *T = (rbtree *)malloc(sizeof(rbtree));
+	rbtree *T = (rbtree *)mem_alloc(sizeof(rbtree));
 	if (T == NULL) {
-		printf("malloc failed\n");
+		printf("mem_alloc failed\n");
 		return -1;
 	}
 	
-	T->nil = (rbtree_node*)malloc(sizeof(rbtree_node));
+	T->nil = (rbtree_node*)mem_alloc(sizeof(rbtree_node));
 	T->nil->color = BLACK;
 	T->root = T->nil;
 
 	rbtree_node *node = T->nil;
 	int i = 0;
 	for (i = 0;i < 10;i ++) {
-		node = (rbtree_node*)malloc(sizeof(rbtree_node));
-		node->key = malloc(strlen(keyArray[i])+1);
+		node = (rbtree_node*)mem_alloc(sizeof(rbtree_node));
+		node->key = mem_alloc(strlen(keyArray[i])+1);
 		memset(node->key, 0, strlen(keyArray[i])+1);
 		strcpy(node->key, keyArray[i]);
 
-		node->value = malloc(strlen(valueArray[i])+1);
+		node->value = mem_alloc(strlen(valueArray[i])+1);
 		memset(node->value, 0, strlen(valueArray[i])+1);
 		strcpy(node->value, valueArray[i]);
 
@@ -386,7 +386,7 @@ int main() {
 
 		rbtree_node *node = rbtree_search(T, keyArray[i]);
 		rbtree_node *cur = rbtree_delete(T, node);
-		free(cur);
+		mem_free(cur);
 
 		rbtree_traversal(T, T->root);
 		printf("----------------------------------------\n");
@@ -396,20 +396,20 @@ int main() {
 
 	int keyrbtree[20] = {24,25,13,35,23, 26,67,47,38,98, 20,19,17,49,12, 21,9,18,14,15};
 
-	rbtree *T = (rbtree *)malloc(sizeof(rbtree));
+	rbtree *T = (rbtree *)mem_alloc(sizeof(rbtree));
 	if (T == NULL) {
-		printf("malloc failed\n");
+		printf("mem_alloc failed\n");
 		return -1;
 	}
 	
-	T->nil = (rbtree_node*)malloc(sizeof(rbtree_node));
+	T->nil = (rbtree_node*)mem_alloc(sizeof(rbtree_node));
 	T->nil->color = BLACK;
 	T->root = T->nil;
 
 	rbtree_node *node = T->nil;
 	int i = 0;
 	for (i = 0;i < 20;i ++) {
-		node = (rbtree_node*)malloc(sizeof(rbtree_node));
+		node = (rbtree_node*)mem_alloc(sizeof(rbtree_node));
 		node->key = keyrbtree[i];
 		node->value = NULL;
 
@@ -424,7 +424,7 @@ int main() {
 
 		rbtree_node *node = rbtree_search(T, keyrbtree[i]);
 		rbtree_node *cur = rbtree_delete(T, node);
-		free(cur);
+		mem_free(cur);
 
 		rbtree_traversal(T, T->root);
 		printf("----------------------------------------\n");
@@ -470,9 +470,9 @@ void kvs_rbtree_destroy(kvs_rbtree_t *inst){
 		while((node = inst->root)!=inst->nil){
 			rbtree_node *mini = rbtree_mini(inst, node);
 			rbtree_node *cur = rbtree_delete(inst, mini);
-			free(cur->key);
-			free(cur->value);
-			free(cur);
+			mem_free(cur->key);
+			mem_free(cur->value);
+			mem_free(cur);
 		}
 
 		free(inst->nil);
@@ -496,15 +496,15 @@ int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value){
 			return -1;
 		}
 	if(rbtree_search(inst, key) != inst->nil) return 1;
-	rbtree_node *node = (rbtree_node*)malloc(sizeof(rbtree_node));
+	rbtree_node *node = (rbtree_node*)mem_alloc(sizeof(rbtree_node));
 	if(node == NULL) return -1;
-	node->key = malloc(strlen(key)+1);
-	if(node->key == NULL) { free(node); return -2; }
+	node->key = mem_alloc(strlen(key)+1);
+	if(node->key == NULL) { mem_free(node); return -2; }
 	memset(node->key, 0, strlen(key)+1);
 	strcpy(node->key, key);
 
-	node->value = malloc(strlen(value)+1);
-	if(node->value == NULL) { free(node->key); free(node); return -2; }
+	node->value = mem_alloc(strlen(value)+1);
+	if(node->value == NULL) { mem_free(node->key); mem_free(node); return -2; }
 	memset(node->value, 0, strlen(value)+1);
 	strcpy(node->value, value);
 
@@ -522,9 +522,9 @@ int kvs_rbtree_del(kvs_rbtree_t *inst, char *key){
 	if(node == inst->nil) return 1;
 
 	rbtree_node *cur = rbtree_delete(inst, node);
-	free(cur->key);
-	free(cur->value);
-	free(cur);
+	mem_free(cur->key);
+	mem_free(cur->value);
+	mem_free(cur);
 
 	return 0;
 }
@@ -535,8 +535,8 @@ int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value){
 	if(node == NULL) return 1;
 	if(node == inst->nil) return 1;
 
-	free(node->value);
-	node->value = malloc(strlen(value)+1);
+	mem_free(node->value);
+	node->value = mem_alloc(strlen(value)+1);
 	if(node->value == NULL) return -2;
 	memset(node->value, 0, (strlen(value)+1));
 	strcpy(node->value, value);
@@ -634,13 +634,13 @@ static int rbtree_rdb_load(kvs_rbtree_t *inst, const char *path)
 		if(file_len - offset < sizeof(key_len)) goto record_fail;
 		memcpy(&key_len, data + offset, sizeof(key_len)); offset += sizeof(key_len);
 		if(key_len > file_len - offset) goto record_fail;
-		key = malloc((size_t)key_len + 1);
+		key = mem_alloc((size_t)key_len + 1);
 		if(key == NULL) goto record_fail;
 		memcpy(key, data + offset, key_len); key[key_len] = '\0'; offset += key_len;
 		if(file_len - offset < sizeof(value_len)) goto record_fail;
 		memcpy(&value_len, data + offset, sizeof(value_len)); offset += sizeof(value_len);
 		if(value_len > file_len - offset) goto record_fail;
-		value = malloc((size_t)value_len + 1);
+		value = mem_alloc((size_t)value_len + 1);
 		if(value == NULL) goto record_fail;
 		memcpy(value, data + offset, value_len); value[value_len] = '\0'; offset += value_len;
 		payload_len = offset - start;
@@ -648,10 +648,10 @@ static int rbtree_rdb_load(kvs_rbtree_t *inst, const char *path)
 		memcpy(&saved_crc, data + offset, sizeof(saved_crc)); offset += sizeof(saved_crc);
 		calc_crc = (uint32_t)crc32(0, data + start, payload_len);
 		if(calc_crc != saved_crc || kvs_rbtree_set(inst, key, value) != 0) goto record_fail;
-		free(key); free(value);
+		mem_free(key); mem_free(value);
 		continue;
 record_fail:
-		free(key); free(value);
+		mem_free(key); mem_free(value);
 		goto cleanup;
 	}
 	result = 0;
@@ -676,7 +676,7 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 		node != inst->nil; node = rbtree_successor(inst, node)){
 		rdb_write_req_t *req = build_record(node->key, (const char *)node->value, offset);
 		if(req == NULL || submit_write(fd, &ring, req) != 0){
-			if(req != NULL){ free(req->buf); free(req); }
+			if(req != NULL){ mem_free(req->buf); free(req); }
 			goto cleanup;
 		}
 		offset += (off_t)req->len;

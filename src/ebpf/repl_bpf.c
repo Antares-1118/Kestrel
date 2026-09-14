@@ -1,7 +1,7 @@
 #include <linux/bpf.h>
+#include <linux/ptrace.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
-#include <asm/ptrace.h>
 
 #include "repl_common.h"
 
@@ -11,12 +11,14 @@ struct  resp_request{
     unsigned long *argv_len;
 };//用户态resp_request_t在ebpf的布局, 保持字段顺序和类型一致
 
-struct{
+//key 是执行写命令的 pid/tid, value 是本次 request 的地址. uprobe 返回后, execute_request() 函数体立即查询并删除这个标记。
 
-    __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 4*1024*1024);
-
-} events SEC(".maps");//ring buffer, ebpf将捕获到的命令写到这里, 用户态reple_forwarder从这里获取命令
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u64);
+    __type(value, struct repl_write_mark);
+} write_marks SEC(".maps");
 
 static __always_inline int command_equal(
     const char *command,
@@ -35,21 +37,14 @@ static __always_inline int command_equal(
 SEC("uprobe/execute_request")
 int capture_write_command(struct pt_regs *ctx){
     struct resp_request *request;
-    struct repl_event *event;
-
     char **argv = NULL;
-    char *commad_ptr = NULL;
-    char *key_ptr = NULL;
-    char *value_ptr = NULL;
-
-    char command[REPL_CMD_LEN] = {};
+    char *command_ptr = NULL;
+    char command[8] = {};
 
     int argc = 0;
     int command_len;
-    int key_len;
-    int value_len;
-
     __u64 pid_tgid;
+    struct repl_write_mark mark = {};
 
     //获取excute_request()的第一个参数
 
@@ -58,7 +53,7 @@ int capture_write_command(struct pt_regs *ctx){
     if(request == NULL)
         return 0;
     
-//===========uprobe访问用户态程序内存, 使用bpf_probe_read_user()获取请求信息到event中===============
+    //===========uprobe访问用户态程序内存, 使用bpf_probe_read_user()获取请求信息到event中===============
     if(bpf_probe_read_user(&argc, sizeof(argc), &request->argc)!=0){
         return 0;//首先获取参数量, 获取失败返回0
     }//读取参数量
@@ -74,7 +69,7 @@ int capture_write_command(struct pt_regs *ctx){
     }
     if(command_ptr==NULL)
         return 0;
-    command_len = bpf_prob_read_user_str(command, sizeof(command),command_ptr);//从用户态读取命令字符串
+    command_len = bpf_probe_read_user_str(command, sizeof(command), command_ptr);//从用户态读取命令字符串
     if(command_len <= 0) 
         return 0;
     int is_set = command_equal(command, 'S', 'E', 'T');
@@ -88,51 +83,13 @@ int capture_write_command(struct pt_regs *ctx){
     if(is_del &&argc !=2)
         return 0;
 
-    //在ring buffer中申请事件空间
-    event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
-    if(event == NULL)
-        return 0;
-    __builtin_memset(event, 0, sizeof(*event));
-    //获取当前任务pid+tid打包在64位无符号整数中,高32bit pid, 低32bit tid
+    /*
+     * 到这里已经确认是 SET/MOD/DEL。只记录发现结果和 request 地址，
+     * 不读取 key/value，因此单条命令不再受 eBPF 固定事件大小限制。
+     */
     pid_tgid = bpf_get_current_pid_tgid();
-
-    event->pid = pid_tgid >> 32;
-    event->tid = (__u32)pid_tgid;
-    event->argc = argc;
-
-    __builtin_memcpy(
-        event->command,
-        command,
-        sizeof(command));
-
-    //读取argv[1]
-    if(bpf_probe_read_user(&key_ptr, sizeof(key_ptr), &argv[1])!=0 || key_ptr == NULL){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-    //bpf_probe_read_user_str() 返回的长度包含结尾 '\0'
-    key_len = bpf_probe_read_user_str(event->key, sizeof(event->key), key_ptr);
-    if(key_len <= 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-    event->key_len = key_len - 1;
-
-    if(is_set || is_mod){
-        if(bpf_porb_read_user(&value_ptr, sizeof(value_ptr), &argv[2]) != 0 ||
-        value_ptr == NULL){
-            bpf_ringbuf_discard(event, 0);
-        }
-        return 0;
-    }
-    value_len = bpf_probe_read_user_str(event->value, sizeof(event->value), value_ptr);
-    if(value_len <= 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-    event->value_len = value_len - 1;   
-//=============提交event=============
-    bpf_ringbuf_submit(event, 0);
+    mark.request_addr = (__u64)request;
+    bpf_map_update_elem(&write_marks, &pid_tgid, &mark, BPF_ANY);
     return 0;
 }
 char LICENSE[] SEC("license") = "GPL";//声明 eBPF 程序的许可证

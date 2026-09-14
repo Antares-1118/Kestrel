@@ -1,9 +1,11 @@
 CC = gcc
+CLANG ?= clang
 TARGET_SERVER = kvstore
 TARGET_CLIENT = kvs_client
+BPF_OBJ = src/ebpf/repl_bpf.o
 
 #内存池控制
-MEMORY ?= custom
+MEMORY ?= jemalloc
 ifeq ($(MEMORY), custom)
 MEM_CFLAGS := -DMEM_BACKEND=MEM_BACKEND_CUSTOM
 MEM_LIBS :=
@@ -17,11 +19,11 @@ else
 $(error Unsupported MEMORY=$(MEMORY))
 endif
 
-SRCS =  ./src/kvs_sync.c ./src/persist/kvs_pers.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c  ./src/network/kvs_ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c ./src/tools/kvs_mem_tracker.c
+SRCS =   ./src/kvs_sync.c ./src/persist/kvs_pers.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c  ./src/network/kvs_ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c
 CLI_SRCS = src/client/kvs_client.c src/RESP2/kvs_resp.c src/kvs_mempool.c
 INC = -I NtyCo/core -I./src -I./src/RESP2
 CFLAGS += $(MEM_CFLAGS) -g -O0
-SERVER_LIBS = -L NtyCo -lntyco -luring -lrdmacm -libverbs -lpthread -ldl -lz $(MEM_LIBS)
+SERVER_LIBS = -L NtyCo -lntyco -luring -lrdmacm -libverbs -lbpf -lelf -lpthread -ldl -lz $(MEM_LIBS)
 CLIENT_LIBS = $(MEM_LIBS)
 
 .PHONY: all ntyco clean
@@ -31,12 +33,16 @@ all: $(TARGET_SERVER) $(TARGET_CLIENT)
 ntyco:
 	$(MAKE) -C NtyCo
 
-$(TARGET_SERVER): ntyco $(SRCS)
+$(BPF_OBJ): src/ebpf/repl_bpf.c src/ebpf/repl_common.h
+	$(CLANG) -O2 -g -target bpf -D__TARGET_ARCH_x86 \
+		-I/usr/include/x86_64-linux-gnu -c $< -o $@
+
+$(TARGET_SERVER): ntyco $(BPF_OBJ) $(SRCS)
 	$(CC) $(CFLAGS) $(INC) $(SRCS) -o $(TARGET_SERVER) $(SERVER_LIBS)
 
 $(TARGET_CLIENT):  $(CLI_SRCS)
 	$(CC) $(CFLAGS) $(INC) $(CLI_SRCS) -o $(TARGET_CLIENT) $(CLIENT_LIBS)
 
 clean: 
-	rm -rf $(TARGET_SERVER)  $(TARGET_CLIENT)
+	rm -rf $(TARGET_SERVER) $(TARGET_CLIENT) $(BPF_OBJ)
 	$(MAKE) -C NtyCo clean

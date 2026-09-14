@@ -23,7 +23,7 @@ rdb_write_req_t *build_record(const char*key, const char*value, off_t offset){
     rdb_write_req_t *req = calloc(1, sizeof(*req));//在堆上分配结构体
     if(req==NULL) return NULL;
 
-    req->buf = malloc(record_len);
+    req->buf = mem_alloc(record_len);
     if(req->buf==NULL){
         free(req);
         return NULL;
@@ -76,7 +76,7 @@ int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe){
         return -1;
     }
     if(cqe->res < 0){
-        free(req->buf);
+        mem_free(req->buf);
         free(req);
         io_uring_cqe_seen(ring, cqe);
         return -1;
@@ -93,7 +93,7 @@ int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe){
         }
         return 1;
     }
-    free(req->buf);
+    mem_free(req->buf);
     free(req);
     return 0;
 }

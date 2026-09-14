@@ -26,7 +26,7 @@ int kvs_array_create(kvs_array_t *inst, const char *file_path){
         return -1;
     }
 
-    inst->table = malloc(KVS_ARRAY_SIZE * sizeof(struct kvs_array_item_s));
+    inst->table = mem_alloc(KVS_ARRAY_SIZE * sizeof(struct kvs_array_item_s));
     if(inst->table == NULL) return -1;
 
     inst->total = 0;
@@ -54,7 +54,7 @@ int kvs_array_create(kvs_array_t *inst, const char *file_path){
 void kvs_array_destroy(kvs_array_t *inst){
     if(!inst) return;
     if(inst->table){
-        free(inst->table);
+        mem_free(inst->table);
     }
 }
 
@@ -89,12 +89,12 @@ return > 0, already exist;
     char *str = kvs_array_get(inst, key);
     if(str != NULL) return 1;
 
-    char *kcopy = malloc(strlen(key) + 1);
+    char *kcopy = mem_alloc(strlen(key) + 1);
     if(kcopy == NULL) return -2;
     memset(kcopy, 0, strlen(key)+1);
     strncpy(kcopy, key, strlen(key));
 
-    char *kvalue = malloc(strlen(value) + 1);
+    char *kvalue = mem_alloc(strlen(value) + 1);
     memset(kvalue, 0, strlen(value)+1);
     if(kvalue == NULL) return -2;
     strncpy(kvalue, value, strlen(value));
@@ -139,10 +139,10 @@ return > 0, no exit;
         }
         if(strcmp(inst->table[i].key, key) == 0){
 
-            free(inst->table[i].key);
+            mem_free(inst->table[i].key);
             inst->table[i].key = NULL;
 
-            free(inst->table[i].value);
+            mem_free(inst->table[i].value);
             inst->table[i].value = NULL;
 
             if(inst->total - 1 == i){
@@ -174,9 +174,9 @@ return > 0, no exit;
         }
         if(strcmp(inst->table[i].key, key) == 0){
 
-            free(inst->table[i].value);
+            mem_free(inst->table[i].value);
 
-            char *kvalue = malloc(strlen(value) + 1);
+            char *kvalue = mem_alloc(strlen(value) + 1);
             memset(kvalue, 0, strlen(value)+1);
             if(kvalue == NULL) return -2;
             strncpy(kvalue, value, strlen(value));
@@ -369,7 +369,7 @@ static int kvs_array_rdb_load(kvs_array_t *inst, const char* file_path){
         if(key_len > file_len - offset)
             goto cleanup;
         
-        key = malloc(key_len + 1);
+        key = mem_alloc(key_len + 1);
         if(key == NULL) goto cleanup;
         memcpy(key, mapping + offset ,key_len);
         key[key_len] = '\0';
@@ -384,9 +384,9 @@ static int kvs_array_rdb_load(kvs_array_t *inst, const char* file_path){
         if(value_len > file_len - offset)
             goto cleanup;
         
-        value = malloc(value_len + 1);
+        value = mem_alloc(value_len + 1);
         if(value == NULL) {
-            free(key);
+            mem_free(key);
             goto cleanup;
         }
         memcpy(value, mapping + offset, value_len);
@@ -402,18 +402,18 @@ static int kvs_array_rdb_load(kvs_array_t *inst, const char* file_path){
 
         uint32_t calc_crc = crc32(0, mapping + record_start, record_payload_len);
         if (calc_crc != saved_crc){
-            free(key);
-            free(value);
+            mem_free(key);
+            mem_free(value);
             goto cleanup;
         }
 
         if (kvs_array_set(inst, key, value) != 0){
-            free(key);
-            free(value);
+            mem_free(key);
+            mem_free(value);
             goto cleanup;
         }
-        free(key);
-        free(value);
+        mem_free(key);
+        mem_free(value);
     }
     result = 0;
 cleanup:
@@ -452,7 +452,7 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
         }
         //2.将堆中的结构体保存的二进制数据提交到写请求,并将结构体指针存入sqe的user_data
         if(submit_write(fd, &ring, req)!=0){
-            free(req->buf);
+            mem_free(req->buf);
             free(req);
             return -1;
         }
@@ -569,5 +569,4 @@ int kvs_array_load(kvs_array_t *inst, const char *path){
 
     return -1;
 }
-
 

@@ -8,13 +8,13 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <errno.h>
+#include <inttypes.h>
+#include <stdint.h>
 #include "../src/kvstore.h"
 #include "../src/RESP2/kvs_resp.h"
 
 #define MAX_MSG_LENGTH 1024
 #define RECV_BUFFER_SIZE 8192
-#define INSERT_COUNT   100000
-
 #define TIME_SUB_MS(tv1, tv2) \
     (((tv1).tv_sec - (tv2).tv_sec) * 1000L + \
      ((tv1).tv_usec - (tv2).tv_usec) / 1000L)
@@ -51,8 +51,14 @@ static int recv_buffer_fill(int connfd, recv_buffer_t *buffer)
         ret = recv(connfd, buffer->data, sizeof(buffer->data), 0);
     } while (ret < 0 && errno == EINTR);
 
-    if (ret <= 0)
+    if (ret == 0) {
+        fprintf(stderr, "server closed the connection\n");
         return -1;
+    }
+    if (ret < 0) {
+        perror("recv failed");
+        return -1;
+    }
 
     buffer->offset = 0;
     buffer->length = (size_t)ret;
@@ -154,7 +160,25 @@ static int resp_insert(int connfd, recv_buffer_t *buffer, const char *command)
     return 0;
 }
 
-static int insert_100k_testcase(int connfd, recv_buffer_t *buffer)
+static int parse_uint64(const char *text, uint64_t *value)
+{
+    char *end = NULL;
+    unsigned long long parsed;
+
+    if (text[0] == '\0' || text[0] == '-')
+        return -1;
+
+    errno = 0;
+    parsed = strtoull(text, &end, 10);
+    if (errno == ERANGE || *end != '\0' || parsed > UINT64_MAX)
+        return -1;
+
+    *value = (uint64_t)parsed;
+    return 0;
+}
+
+static int insert_testcase(int connfd, recv_buffer_t *buffer,
+                           uint64_t start, uint64_t count)
 {
     char command[64];
     struct timeval tv_begin;
@@ -162,16 +186,19 @@ static int insert_100k_testcase(int connfd, recv_buffer_t *buffer)
 
     gettimeofday(&tv_begin, NULL);
 
-    for (int i = 1; i <= INSERT_COUNT; i++) {
-        snprintf(command, sizeof(command), "SET %06d user%06d", i, i);
+    for (uint64_t offset = 0; offset < count; offset++) {
+        uint64_t value = start + offset;
+
+        snprintf(command, sizeof(command), "SET %06" PRIu64 " user%06" PRIu64,
+                 value, value);
 
         if (resp_insert(connfd, buffer, command) != 0) {
-            fprintf(stderr, "send stopped at record %d\n", i);
+            fprintf(stderr, "send stopped at value %" PRIu64 "\n", value);
             return -1;
         }
 
-        if (i % 10000 == 0) {
-            printf("sent %d/%d\n", i, INSERT_COUNT);
+        if ((offset + 1) % 10000 == 0 || offset + 1 == count) {
+            printf("sent %" PRIu64 "/%" PRIu64 "\n", offset + 1, count);
             fflush(stdout);
         }
     }
@@ -181,9 +208,9 @@ static int insert_100k_testcase(int connfd, recv_buffer_t *buffer)
     if (time_used <= 0)
         time_used = 1;
 
-    printf("insert count=%d, time used=%ld ms, qps=%ld\n",
-           INSERT_COUNT, time_used,
-           (long)INSERT_COUNT * 1000L / time_used);
+    printf("insert start=%" PRIu64 ", count=%" PRIu64
+           ", time used=%ld ms, qps=%" PRIu64 "\n",
+           start, count, time_used, count * 1000 / (uint64_t)time_used);
 
     return 0;
 }
@@ -192,24 +219,51 @@ int main(int argc, char *argv[])
 {
     int connfd;
     int ret;
+    uint64_t start;
+    uint64_t count;
+    uint64_t port;
     recv_buffer_t recv_buffer = {0};
 
-    if (argc != 3) {
-        printf("usage: %s <master-ip> <master-port>\n", argv[0]);
+    if (argc != 5) {
+        fprintf(stderr,
+                "usage: %s <master-ip> <master-port> <start> <count>\n",
+                argv[0]);
+        return -1;
+    }
+
+    if (parse_uint64(argv[2], &port) != 0 || port == 0 || port > 65535) {
+        fprintf(stderr, "invalid master port: %s\n", argv[2]);
+        return -1;
+    }
+
+    if (parse_uint64(argv[3], &start) != 0) {
+        fprintf(stderr, "invalid start value: %s\n", argv[3]);
+        return -1;
+    }
+
+    if (parse_uint64(argv[4], &count) != 0 || count == 0) {
+        fprintf(stderr, "invalid insert count: %s\n", argv[4]);
+        return -1;
+    }
+
+    if (start > UINT64_MAX - (count - 1)) {
+        fprintf(stderr, "insert range exceeds uint64_t: start=%" PRIu64
+                        ", count=%" PRIu64 "\n",
+                start, count);
         return -1;
     }
 
     if (mem_init() != 0)
         return -1;
 
-    connfd = connect_tcp_server(argv[1], (unsigned short)atoi(argv[2]));
+    connfd = connect_tcp_server(argv[1], (unsigned short)port);
     printf("connfd = %d\n", connfd);
     if (connfd < 0) {
         mem_destroy();
         return -1;
     }
 
-    ret = insert_100k_testcase(connfd, &recv_buffer);
+    ret = insert_testcase(connfd, &recv_buffer, start, count);
 
     if (ret == 0) {
         /* 插入完成后执行一次全量保存。 */
@@ -225,6 +279,6 @@ int main(int argc, char *argv[])
     mem_destroy();
 
     if (ret == 0)
-        printf("finished sending %d records\n", INSERT_COUNT);
+        printf("finished sending %" PRIu64 " records\n", count);
     return ret;
 }

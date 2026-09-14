@@ -62,7 +62,7 @@ int init_kvengine(void){
     }
     file_path = mem_alloc(strlen(g_config.file_path)+1);
     strcpy(file_path, g_config.file_path);
-    printf("%s\n", file_path);
+    //printf("%s\n", file_path);
     if(file_path==NULL){
         printf("File_path error!\n");
         return -1;
@@ -120,18 +120,18 @@ void dest_kvengine(void){
 
     if(strcmp(g_config.ENGINE, "ARRAY")==0){
         kvs_array_destroy(&global_array);
-        free(file_path);
+        mem_free(file_path);
     }
 
     if(strcmp(g_config.ENGINE, "RBTREE")==0){
         kvs_rbtree_destroy(&global_rbtree);
-        free(file_path);
+        mem_free(file_path);
     }
 
 
     if(strcmp(g_config.ENGINE, "HASH")==0){
         kvs_hash_destroy(&global_hash);
-        free(file_path);
+        mem_free(file_path);
     }
 
     if(strcmp(g_config.ENGINE, "SKIPTABLE")==0){
@@ -669,6 +669,11 @@ int execute_request(resp_request_t *request, char **response){
 	if(request == NULL || response == NULL || request->argc <= 0 ||
 	   request->argv == NULL)
 		return -1;
+	/*
+	 * uprobe 已经在进入本函数前识别写命令并留下标记。此时 request
+	 * 仍由当前调用者持有，可以根据 argv_len 安全复制任意长度参数。
+	 */
+	repl_capture_request(request);
     char *tokens[request->argc];
 	for(size_t i=0;i<request->argc;i++){
 		tokens[i] = request->argv[i];
@@ -754,7 +759,6 @@ int kvs_psync(int fd, char* path, char* response, size_t response_size){
     (void)response_size;
     return (int)sent;
 }
-
 
 //port, kvs_protocol
 int main(){

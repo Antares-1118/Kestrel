@@ -115,7 +115,7 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
 
     if(strcmp(g_config.ENGINE, "ARRAY")==0){
         size_t offset = 0;
-        char *tmp_buf = malloc(buf_len);
+        char *tmp_buf = mem_alloc(buf_len);
         if (buf_len != 0 && tmp_buf == NULL) return -1;
         if (buf_len != 0) memcpy(tmp_buf, rdb_buf, buf_len);
         while(offset < buf_len){
@@ -132,7 +132,7 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             if(key_len > buf_len - offset)
                 return -1;
             
-            key = malloc(key_len + 1);
+            key = mem_alloc(key_len + 1);
             if(key == NULL) return -1;
             memcpy(key, tmp_buf + offset ,key_len);
             key[key_len] = '\0';
@@ -147,9 +147,9 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             if(value_len > buf_len - offset)
                 return -1;
             
-            value = malloc(value_len + 1);
+            value = mem_alloc(value_len + 1);
             if(value == NULL) {
-                free(key);
+                mem_free(key);
                 return -1;
             }
             memcpy(value, tmp_buf + offset, value_len);
@@ -165,8 +165,8 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
 
             uint32_t calc_crc = crc32(0, (const Bytef *)tmp_buf + record_start, record_payload_len);
             if (calc_crc != saved_crc){
-                free(key);
-                free(value);
+                mem_free(key);
+                mem_free(value);
                 return -1;
             }
 
@@ -177,20 +177,20 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             if (set_ret == 1)
                 set_ret = kvs_array_mod(inst, key, value);
             if (set_ret != 0){
-                free(key);
-                free(value);
+                mem_free(key);
+                mem_free(value);
                 return -1;
             }
-            free(key);
-            free(value);
+            mem_free(key);
+            mem_free(value);
         }
-        free(tmp_buf);
+        mem_free(tmp_buf);
         return 0;
     }
 
     if(strcmp(g_config.ENGINE, "HASH")==0){
         size_t offset = 0;
-        char *tmp_buf = malloc(buf_len);
+        char *tmp_buf = mem_alloc(buf_len);
         if (buf_len != 0 && tmp_buf == NULL) return -1;
         if (buf_len != 0) memcpy(tmp_buf, rdb_buf, buf_len);
         while(offset < buf_len){
@@ -200,13 +200,13 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             if(buf_len - offset < sizeof(key_len)) return -1;
             memcpy(&key_len, tmp_buf + offset, sizeof(key_len)); offset += sizeof(key_len);
             if(key_len > buf_len - offset) return -1;
-            key = malloc((size_t)key_len + 1);
+            key = mem_alloc((size_t)key_len + 1);
             if(key == NULL) return -1;
             memcpy(key, tmp_buf + offset, key_len); key[key_len] = '\0'; offset += key_len;
             if(buf_len - offset < sizeof(value_len)) return -1;
             memcpy(&value_len, tmp_buf + offset, sizeof(value_len)); offset += sizeof(value_len);
             if(value_len > buf_len - offset) return -1;
-            value = malloc((size_t)value_len + 1);
+            value = mem_alloc((size_t)value_len + 1);
             if(value == NULL) return -1;
             memcpy(value, tmp_buf + offset, value_len); value[value_len] = '\0'; offset += value_len;
             payload_len = offset - start;
@@ -218,16 +218,16 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             if (set_ret == 1)
                 set_ret = kvs_hash_mod(inst, key, value);
             if (set_ret != 0) return -1;
-            free(key); free(value);
+            mem_free(key); mem_free(value);
             continue;
         }
-        free(tmp_buf);
+        mem_free(tmp_buf);
         return 0;
     }
 
     if(strcmp(g_config.ENGINE, "RBTREE")==0){
         size_t offset = 0;
-        char *tmp_buf = malloc(buf_len);
+        char *tmp_buf = mem_alloc(buf_len);
         if (buf_len != 0 && tmp_buf == NULL) return -1;
         if (buf_len != 0) memcpy(tmp_buf, rdb_buf, buf_len);
         while(offset < buf_len){
@@ -237,13 +237,13 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             if(buf_len - offset < sizeof(key_len)) return -1;
             memcpy(&key_len, tmp_buf + offset, sizeof(key_len)); offset += sizeof(key_len);
             if(key_len > buf_len - offset) return -1;
-            key = malloc((size_t)key_len + 1);
+            key = mem_alloc((size_t)key_len + 1);
             if(key == NULL) return -1;
             memcpy(key, tmp_buf + offset, key_len); key[key_len] = '\0'; offset += key_len;
             if(buf_len - offset < sizeof(value_len)) return -1;
             memcpy(&value_len, tmp_buf + offset, sizeof(value_len)); offset += sizeof(value_len);
             if(value_len > buf_len - offset) return -1;
-            value = malloc((size_t)value_len + 1);
+            value = mem_alloc((size_t)value_len + 1);
             if(value == NULL) return -1;
             memcpy(value, tmp_buf + offset, value_len); value[value_len] = '\0'; offset += value_len;
             payload_len = offset - start;
@@ -255,16 +255,16 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             if (set_ret == 1)
                 set_ret = kvs_rbtree_mod(inst, key, value);
             if (set_ret != 0) return -1;
-            free(key); free(value);
+            mem_free(key); mem_free(value);
             continue;        
         }
-        free(tmp_buf);
+        mem_free(tmp_buf);
         return 0;
     }
 
     if(strcmp(g_config.ENGINE, "SKIPTABLE")==0){
         size_t offset = 0;
-        char *tmp_buf = malloc(buf_len);
+        char *tmp_buf = mem_alloc(buf_len);
         if (buf_len != 0 && tmp_buf == NULL) return -1;
         if (buf_len != 0) memcpy(tmp_buf, rdb_buf, buf_len);
         while(offset < buf_len){
@@ -281,7 +281,7 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             if(key_len > buf_len - offset)
                 return -1;
             
-            key = malloc(key_len + 1);
+            key = mem_alloc(key_len + 1);
             if(key == NULL) return -1;
             memcpy(key, tmp_buf + offset ,key_len);
             key[key_len] = '\0';
@@ -296,9 +296,9 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             if(value_len > buf_len - offset)
                 return -1;
             
-            value = malloc(value_len + 1);
+            value = mem_alloc(value_len + 1);
             if(value == NULL) {
-                free(key);
+                mem_free(key);
                 return -1;
             }
             memcpy(value, tmp_buf + offset, value_len);
@@ -314,8 +314,8 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
 
             uint32_t calc_crc = crc32(0, (const Bytef *)tmp_buf + record_start, record_payload_len);
             if (calc_crc != saved_crc){
-                free(key);
-                free(value);
+                mem_free(key);
+                mem_free(value);
                 return -1;
             }
 
@@ -325,14 +325,14 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             if (set_ret == 1)
                 set_ret = kvs_st_mod(inst, key, value);
             if (set_ret != 0){
-                free(key);
-                free(value);
+                mem_free(key);
+                mem_free(value);
                 return -1;
             }
-            free(key);
-            free(value);
+            mem_free(key);
+            mem_free(value);
         }
-        free(tmp_buf);
+        mem_free(tmp_buf);
         return 0;
     }
 

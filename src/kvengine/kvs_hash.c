@@ -65,21 +65,21 @@ static int _hash(char *key, int size) {
 
 hashnode_t *_create_node(char *key, char *value) {
 
-	hashnode_t *node = (hashnode_t*)malloc(sizeof(hashnode_t));
+	hashnode_t *node = (hashnode_t*)mem_alloc(sizeof(hashnode_t));
 	if (!node) return NULL;
 #if ENABLE_KEY_POINTER
-    char *kcopy = malloc(strlen(key) + 1);
+    char *kcopy = mem_alloc(strlen(key) + 1);
     if(kcopy == NULL) return NULL;
     memset(kcopy, 0, strlen(key)+1);
     strncpy(kcopy, key, strlen(key));
 
     node->key = kcopy;
 
-    char *kvalue = malloc(strlen(value) + 1);
+    char *kvalue = mem_alloc(strlen(value) + 1);
 
     memset(kvalue, 0, strlen(value)+1);
     if(kvalue == NULL) {
-        free(kvalue);
+        mem_free(kvalue);
         return NULL;
     }
     strncpy(kvalue, value, strlen(value));
@@ -131,9 +131,9 @@ void kvs_hash_destroy(kvs_hash_t *hash) {
 			node = node->next;
 			hash->nodes[i] = node;
 			
-				free(tmp->key);
-				free(tmp->value);
-				free(tmp);
+				mem_free(tmp->key);
+				mem_free(tmp->value);
+				mem_free(tmp);
 			
 		}
 	}
@@ -211,9 +211,9 @@ int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 		hashnode_t *tmp = head->next;
 		hash->nodes[idx] = tmp;
 		
-			free(head->key);
-			free(head->value);
-			free(head);
+			mem_free(head->key);
+			mem_free(head->value);
+			mem_free(head);
 		hash->count --;
 		
 		return 0;
@@ -233,9 +233,9 @@ int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 
 	hashnode_t *tmp = cur->next;
 	cur->next = tmp->next;
-    free(tmp->key);
-    free(tmp->value);
-	free(tmp);
+    mem_free(tmp->key);
+    mem_free(tmp->value);
+	mem_free(tmp);
 	hash->count --;
 	
 	return 0;
@@ -273,8 +273,8 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value){
 	}
     if(node == NULL) return 1;
 
-    free(node->value);
-    char *kvalue = malloc(strlen(value) + 1);
+    mem_free(node->value);
+    char *kvalue = mem_alloc(strlen(value) + 1);
     memset(kvalue, 0, strlen(value)+1);
     if(kvalue == NULL) return -2;
     strncpy(kvalue, value, strlen(value));
@@ -355,13 +355,13 @@ static int hash_rdb_load(kvs_hash_t *hash, const char *path)
 		if(file_len - offset < sizeof(key_len)) goto record_fail;
 		memcpy(&key_len, data + offset, sizeof(key_len)); offset += sizeof(key_len);
 		if(key_len > file_len - offset) goto record_fail;
-		key = malloc((size_t)key_len + 1);
+		key = mem_alloc((size_t)key_len + 1);
 		if(key == NULL) goto record_fail;
 		memcpy(key, data + offset, key_len); key[key_len] = '\0'; offset += key_len;
 		if(file_len - offset < sizeof(value_len)) goto record_fail;
 		memcpy(&value_len, data + offset, sizeof(value_len)); offset += sizeof(value_len);
 		if(value_len > file_len - offset) goto record_fail;
-		value = malloc((size_t)value_len + 1);
+		value = mem_alloc((size_t)value_len + 1);
 		if(value == NULL) goto record_fail;
 		memcpy(value, data + offset, value_len); value[value_len] = '\0'; offset += value_len;
 		payload_len = offset - start;
@@ -369,10 +369,10 @@ static int hash_rdb_load(kvs_hash_t *hash, const char *path)
 		memcpy(&saved_crc, data + offset, sizeof(saved_crc)); offset += sizeof(saved_crc);
 		calc_crc = (uint32_t)crc32(0, data + start, payload_len);
 		if(calc_crc != saved_crc || kvs_hash_set(hash, key, value) != 0) goto record_fail;
-		free(key); free(value);
+		mem_free(key); mem_free(value);
 		continue;
 record_fail:
-		free(key); free(value);
+		mem_free(key); mem_free(value);
 		goto cleanup;
 	}
 	result = 0;
@@ -395,7 +395,7 @@ static int hash_rdb_save(kvs_hash_t *hash, const char *path)
 		for(hashnode_t *node = hash->nodes[i]; node != NULL; node = node->next){
 			rdb_write_req_t *req = build_record(node->key, node->value, offset);
 			if(req == NULL || submit_write(fd, &ring, req) != 0){
-				if(req != NULL){ free(req->buf); free(req); }
+				if(req != NULL){ mem_free(req->buf); free(req); }
 				goto cleanup;
 			}
 			offset += (off_t)req->len;

@@ -29,7 +29,7 @@ char* substr_ptr(const char *start, const char *end)
     // 计算字节长度
     size_t len = (size_t)(end - start);
 
-    char *res = (char*)malloc(len + 1); // +1存'\0'
+    char *res = (char*)mem_alloc(len + 1); // +1存'\0'
     if (res == NULL) {
         return NULL;
     }

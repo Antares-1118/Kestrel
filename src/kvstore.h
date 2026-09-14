@@ -31,6 +31,8 @@ typedef int (*msg_alloc_handler)(resp_request_t *request, char **response);
 
 extern int reactor_start(unsigned short port, msg_handler handler);
 extern int ntyco_start(int port_1, int port_2, msg_alloc_handler handler);
+/* execute_request() 入口调用：若 eBPF 已标记当前请求，则深拷贝并入队。 */
+extern void repl_capture_request(resp_request_t *request);
 extern int proactor_start(int port, msg_handler handler);
 
 

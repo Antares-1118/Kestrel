@@ -9,7 +9,7 @@
 #include <jemalloc/jemalloc.h>
 #endif
 
-#define MEM_POOL_SIZE   4096*1024
+#define MEM_POOL_SIZE   4096*1024*10
 #define PAGE_SIZE       4096
 
 typedef struct list_node_s{//空闲链表节点,用于描述空闲空间
@@ -47,7 +47,7 @@ typedef struct large_alloc_s {//大块分配记录
 
 typedef struct mem_pool_s{//索引分级页链表和大块链表
 
-    mem_page_t *page[9];
+    mem_page_t *page[10];
     large_alloc_t *large_list;
 
 }mem_pool_t;
@@ -298,10 +298,10 @@ static void *mem_alloc_ctx(free_list_t *list, mem_pool_t *pool, size_t size){
 
     if(list==NULL || pool==NULL || size==0) return NULL;
 
-    size_t i=16;
+    size_t i=8;
     if(size<=4096){
 
-        for(i=16;i<=4096;i = i<<1){
+        for(i=8;i<=4096;i = i<<1){
 
             if(size<=i){//分级分配
                 uint32_t n = i;
@@ -346,7 +346,7 @@ static int mem_free_ctx(free_list_t *list, mem_pool_t *pool, void *ptr)
     if (list == NULL || pool == NULL || ptr == NULL)
         return -1;
 
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 10; ++i) {
         mem_page_t **link = &pool->page[i];
 
         while (*link != NULL) {
