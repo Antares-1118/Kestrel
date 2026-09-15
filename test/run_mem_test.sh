@@ -111,4 +111,5 @@ for ((i = 0; i < ${#backends[@]}; i++)); do
     say "[TEST] 测试完成: $result_log"
 done
 
+sed -i '/^[[:space:]]*MEMORY[[:space:]]*[?]=/s/=[[:space:]]*.*/?= custom/' ./Makefile
 say "[TEST] 三种内存池测试全部完成"
