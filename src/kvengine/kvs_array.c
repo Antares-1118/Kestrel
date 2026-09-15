@@ -543,12 +543,12 @@ static int kvs_array_aof_save(kvs_array_t *inst, const char* file_path){
 
 int kvs_array_save(kvs_array_t *inst, const char *path){
     if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0){
-        printf("rdb_save\n");
+        //printf("rdb_save\n");
         return kvs_array_rdb_save(inst, path);
     }
 
     if(strcmp(g_config.PERSISTENCE_MODE, "AOF") == 0){
-        printf("aof_save\n");
+        //printf("aof_save\n");
         return kvs_array_aof_save(inst, path);
     }
 

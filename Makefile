@@ -5,7 +5,7 @@ TARGET_CLIENT = kvs_client
 BPF_OBJ = src/ebpf/repl_bpf.o
 
 #内存池控制
-MEMORY ?= jemalloc
+MEMORY ?= custom
 ifeq ($(MEMORY), custom)
 MEM_CFLAGS := -DMEM_BACKEND=MEM_BACKEND_CUSTOM
 MEM_LIBS :=

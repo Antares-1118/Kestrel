@@ -609,12 +609,12 @@ static int kvs_st_aof_save(kvs_skiptable_t *inst, const char* file_path){
 
 int kvs_st_save(kvs_skiptable_t *inst, const char *path){
     if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0){
-        printf("rdb_save\n");
+        //printf("rdb_save\n");
         return kvs_st_rdb_save(inst, path);
     }
 
     if(strcmp(g_config.PERSISTENCE_MODE, "AOF") == 0){
-        printf("aof_save\n");
+        //printf("aof_save\n");
         return kvs_st_aof_save(inst, path);
     }
 

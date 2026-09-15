@@ -513,8 +513,7 @@ static void run_ebpf_forwarder(const char *slave_ip){
 		fprintf(stderr, "挂载 execute_request uprobe 失败\n");
 		goto cleanup;
 	}
-	//printf("主节点: eBPF 增量同步已启动，从节点=%s:%d\n",
-	       slave_ip, REPL_TCP_PORT);
+	//printf("主节点: eBPF 增量同步已启动，从节点=%s:%d\n", slave_ip, REPL_TCP_PORT);
 	while (1) {
 		repl_message_t *message = repl_queue_pop();
 		/* 请求已经在 execute_request() 中深拷贝，这里只负责完整发送。
@@ -826,8 +825,8 @@ void m_sync_server(void *arg)
 	if (rdma_send(&conn, &info, sizeof(info)) != 0)
 		goto snapshot_cleanup;
 	
-	if (rdma_wait_cq(conn.cq) == 0)//等待从节点完成 RDMA READ 后的 ACK,确保此时不能释放 MR.
-		//printf("主节点: 从节点已完成首次同步\n");
+	if (rdma_wait_cq(conn.cq) != 0)//等待从节点完成 RDMA READ 后的 ACK,确保此时不能释放 MR.
+		printf("主节点: 从节点同步失败\n");
 
 	//首次同步结束后,在同一后台线程启动 eBPF 增量转发. RDMA CM 已经提供了从节点地址,直接使用它连接 2003 端口.
 	struct sockaddr *peer = rdma_get_peer_addr(conn.id);
@@ -910,8 +909,7 @@ void s_sync_server(void *arg)
 		rdma_conn_cleanup(&conn);
 		return;
 	}
-	//printf("从节点: 已通过 RDMA 连接主节点 %s:%u\n",
-	       g_config.server_ip, port);
+	//printf("从节点: 已通过 RDMA 连接主节点 %s:%u\n",g_config.server_ip, port);
 
 	//从节点必须先投递 RECV，主节点随后才会 SEND 快照元数据。
 	snapshot_info_t info = {0};
