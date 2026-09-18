@@ -18,6 +18,7 @@ typedef struct {
     size_t capacity;
 } send_buffer_t;
 
+
 static int send_buffer_append(send_buffer_t *buffer,
                               const char *data, size_t len)//发送缓冲区动态扩容函数
 {

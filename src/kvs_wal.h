@@ -17,10 +17,10 @@ char* init_wal(char* wal_name);
 
 char *get_wal(char *log_name);
 
+int wal_init(const char *log_path);
+
+void wal_destroy(void);
+
 int wal_write(const char *log_path, const char *buf, size_t len);
-
-int wal_io_init(const char *log_path);
-
-void wal_io_destroy(void);
 
 #endif

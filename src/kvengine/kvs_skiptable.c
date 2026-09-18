@@ -585,10 +585,6 @@ static int kvs_st_aof_load(kvs_skiptable_t *inst, const char *file_path)
     if(inst == NULL || file_path == NULL)
         return -1;
 
-    /* kvs_st_create() has already initialized the sentinel node before it
-     * dispatches here. Calling it again would recurse through
-     * create -> load -> aof_load until the process exhausts its stack. */
-
     log_path = file2log(file_path);
     if(log_path == NULL){
         mem_free(log_path);
@@ -624,12 +620,12 @@ int kvs_st_save(kvs_skiptable_t *inst, const char *path){
 int kvs_st_load(kvs_skiptable_t *inst, const char *path){
 
     if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0){
-        printf("rdb_load\n");
+        //printf("rdb_load\n");
         return kvs_st_rdb_load(inst, path);
     }
 
     if(strcmp(g_config.PERSISTENCE_MODE, "AOF") == 0){
-        printf("aof_load\n");
+        //printf("aof_load\n");
         return kvs_st_aof_load(inst, path);
     }
 

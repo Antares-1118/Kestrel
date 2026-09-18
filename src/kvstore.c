@@ -106,8 +106,8 @@ int init_kvengine(void){
     }
 
     if(strcmp(g_config.PERSISTENCE_MODE, "AOF") == 0 &&
-       wal_io_init(log_path) != 0){
-        printf("WAL io_uring init failed\n");
+       wal_init(log_path) != 0){
+        printf("WAL file open failed\n");
         return -1;
     }
 
@@ -116,7 +116,7 @@ int init_kvengine(void){
 
 void dest_kvengine(void){
 
-    wal_io_destroy();
+    wal_destroy();
 
     if(strcmp(g_config.ENGINE, "ARRAY")==0){
         kvs_array_destroy(&global_array);
@@ -669,10 +669,7 @@ int execute_request(resp_request_t *request, char **response){
 	if(request == NULL || response == NULL || request->argc <= 0 ||
 	   request->argv == NULL)
 		return -1;
-	/*
-	 * uprobe 已经在进入本函数前识别写命令并留下标记。此时 request
-	 * 仍由当前调用者持有，可以根据 argv_len 安全复制任意长度参数。
-	 */
+	//uprobe 已经在进入本函数前识别写命令并留下标记。此时 request仍由当前调用者持有, 可以根据 argv_len 安全复制任意长度参数。
 	repl_capture_request(request);
     char *tokens[request->argc];
 	for(size_t i=0;i<request->argc;i++){

@@ -631,24 +631,44 @@ static int rbtree_rdb_load(kvs_rbtree_t *inst, const char *path)
 		size_t start = offset, payload_len;
 		uint32_t key_len, value_len, saved_crc, calc_crc;
 		char *key = NULL, *value = NULL;
-		if(file_len - offset < sizeof(key_len)) goto record_fail;
-		memcpy(&key_len, data + offset, sizeof(key_len)); offset += sizeof(key_len);
-		if(key_len > file_len - offset) goto record_fail;
+
+		if(file_len - offset < sizeof(key_len)) 
+			goto record_fail;
+
+		memcpy(&key_len, data + offset, sizeof(key_len)); 
+		offset += sizeof(key_len);
+		if(key_len > file_len - offset) 
+			goto record_fail;
+
 		key = mem_alloc((size_t)key_len + 1);
 		if(key == NULL) goto record_fail;
-		memcpy(key, data + offset, key_len); key[key_len] = '\0'; offset += key_len;
-		if(file_len - offset < sizeof(value_len)) goto record_fail;
+
+		memcpy(key, data + offset, key_len); key[key_len] = '\0'; 
+		offset += key_len;
+		if(file_len - offset < sizeof(value_len)) 
+			goto record_fail;
+	
 		memcpy(&value_len, data + offset, sizeof(value_len)); offset += sizeof(value_len);
-		if(value_len > file_len - offset) goto record_fail;
+		if(value_len > file_len - offset) 
+			goto record_fail;
+
 		value = mem_alloc((size_t)value_len + 1);
 		if(value == NULL) goto record_fail;
-		memcpy(value, data + offset, value_len); value[value_len] = '\0'; offset += value_len;
+		memcpy(value, data + offset, value_len); value[value_len] = '\0'; 
+			offset += value_len;
 		payload_len = offset - start;
-		if(file_len - offset < sizeof(saved_crc)) goto record_fail;
-		memcpy(&saved_crc, data + offset, sizeof(saved_crc)); offset += sizeof(saved_crc);
+
+		if(file_len - offset < sizeof(saved_crc)) 
+			goto record_fail;
+
+		memcpy(&saved_crc, data + offset, sizeof(saved_crc)); 
+			offset += sizeof(saved_crc);
 		calc_crc = (uint32_t)crc32(0, data + start, payload_len);
-		if(calc_crc != saved_crc || kvs_rbtree_set(inst, key, value) != 0) goto record_fail;
-		mem_free(key); mem_free(value);
+		if(calc_crc != saved_crc || kvs_rbtree_set(inst, key, value) != 0) 
+			goto record_fail;
+
+		mem_free(key); 
+		mem_free(value);
 		continue;
 record_fail:
 		mem_free(key); mem_free(value);
@@ -717,7 +737,9 @@ int kvs_rbtree_load(kvs_rbtree_t *inst, const char *path)
 	if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0) return rbtree_rdb_load(inst, path);
 	if(strcmp(g_config.PERSISTENCE_MODE, "AOF") != 0) return -1;
 	log_path = file2log(path);
-	if(log_path == NULL){ mem_free(log_path); return -1; }
+	if(log_path == NULL){
+		 mem_free(log_path); return -1; 
+	}
 	ret = rbtree_replay_log(inst, log_path);
 	mem_free(log_path);
 	return ret;

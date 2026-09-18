@@ -11,7 +11,7 @@ rm -f "$result_file"
 
 for engine in "${engines[@]}"; do
     rm -f ./kvs_file ./kvs_file.log
-    sed -i "/^[[:space:]]*ENGINE[[:space:]]*=/s/=.*/=$engine/" ./config/config.ini
+    sed -i "/^[[:space:]]*ENGINE[[:space:]]*=/s/=.*/= $engine/" ./config/config.ini
 
     echo "========== $engine ==========" | tee -a "$result_file"
     echo "[TEST] 请启动主节点"

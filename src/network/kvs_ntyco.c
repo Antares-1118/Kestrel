@@ -42,7 +42,7 @@ static msg_alloc_handler kvs_handler;
 int slave_fd = -1;
 
 //==========================================首次同步/RDMA接口↓================================================
-// 主节点通过 SEND 只发送元数据，真正的快照内容由从节点 RDMA READ
+// 主节点通过 RDMA CM private_data 交换快照元数据，真正的快照内容由从节点 RDMA READ
 typedef struct {
 	uint64_t remote_addr;
 	uint32_t remote_rkey;
@@ -265,7 +265,7 @@ static int send_all(int fd, const char *buf, size_t len){//send指定长度
 }
 //=========================================动态缓冲区接口↑=====================================================
 
-//=========================================增量同步/ebpf接口↑=====================================================
+//=========================================增量同步/ebpf接口↓=====================================================
 /*
  * 根据 ELF 符号表找到 execute_request() 在可执行文件中的文件偏移。
  * 当前系统的 libbpf 版本较旧，不能通过 func_name 自动查找 uprobe
@@ -334,72 +334,16 @@ typedef struct repl_message {//同步副本结构体
 	struct repl_message *next;
 } repl_message_t;
 
-/*
- * eBPF map fd 只在主节点完成首次同步并加载探针后有效。
- * execute_request() 运行在线程/协程侧，发送循环运行在后台线程，
- * 因此 fd 使用原子变量，消息链表使用互斥锁和条件变量保护。
- */
-static _Atomic int repl_write_marks_fd = -1;//原子变量,存放ebpf的write_marks 映射文件描述符
+//eBPF map fd 只在主节点完成首次同步并加载探针后有效。execute_request() 运行在线程/协程侧，发送循环运行在后台线程，因此 fd 使用原子变量，消息链表使用互斥锁和条件变量保护。
+
+static _Atomic int repl_write_marks_fd = -1;//原子变量,存放ebpf的write_marks映射文件描述符
 static pthread_mutex_t repl_queue_mutex = PTHREAD_MUTEX_INITIALIZER;//互斥锁,保护复制消息链表的并发读写
 static pthread_cond_t repl_queue_cond = PTHREAD_COND_INITIALIZER;//条件变量
 static repl_message_t *repl_queue_head;//副本消息头指针,用于快速取出
 static repl_message_t *repl_queue_tail;//副本消息尾指针,用于快速插入
 
-//把请求深拷贝成一块连续 RESP2 内存,所有长度来自 argv_len,既不依赖 strlen,也不设置 key/value 固定上限。
-/*static int encode_repl_request(const resp_request_t *request,
-			       char **out_data, size_t *out_len)
-{
-	char number[32];
-	size_t total = 0;
-	char *data;
-	char *cursor;
-	int n;
 
-	if (request == NULL || out_data == NULL || out_len == NULL ||
-	    request->argc <= 0 || request->argv == NULL || request->argv_len == NULL)
-		return -1;
-
-	n = snprintf(number, sizeof(number), "*%d\r\n", request->argc);
-	if (n <= 0 || (size_t)n >= sizeof(number))
-		return -1;
-	total = (size_t)n;
-	for (int i = 0; i < request->argc; i++) {
-		size_t arg_len = request->argv_len[i];
-		if (request->argv[i] == NULL)
-			return -1;
-		n = snprintf(number, sizeof(number), "$%zu\r\n", arg_len);
-		if (n <= 0 || (size_t)n >= sizeof(number) ||
-		    total > SIZE_MAX - (size_t)n ||
-		    total + (size_t)n > SIZE_MAX - arg_len ||
-		    total + (size_t)n + arg_len > SIZE_MAX - 2)
-			return -1;
-		total += (size_t)n + arg_len + 2;
-	}
-
-	//sprintf 会写入临时的字符串结尾，额外保留一个字节
-	data = malloc(total + 1);
-	if (data == NULL)
-		return -1;
-	cursor = data;
-	cursor += sprintf(cursor, "*%d\r\n", request->argc);
-	for (int i = 0; i < request->argc; i++) {
-		cursor += sprintf(cursor, "$%zu\r\n", request->argv_len[i]);
-		memcpy(cursor, request->argv[i], request->argv_len[i]);
-		cursor += request->argv_len[i];
-		memcpy(cursor, "\r\n", 2);
-		cursor += 2;
-	}
-	*out_data = data;
-	*out_len = total;
-	return 0;
-}
-*/
-
-/*
- * 在 execute_request() 函数体入口调用。
- * uprobe 先于函数体执行，所以 map 中应该已经存在本线程的写命令标记。
- * 地址必须与当前 request 完全一致，避免线程 ID 复用或旧标记造成误复制。
- */
+//在 execute_request() 函数体入口调用, uprobe 先于函数体执行，所以 map 中应该已经存在本线程的写命令标记。地址必须与当前 request 完全一致，避免线程 ID 复用或旧标记造成误复制。
 void repl_capture_request(resp_request_t *request)//根据pid寻找repl_bpf.c已注册请求地址,对比当前处理的请求地址是否一致,并拷贝到复制队列
 {
 	struct repl_write_mark mark = {0};
@@ -470,13 +414,14 @@ static void run_ebpf_forwarder(const char *slave_ip){
 	address.sin_port = htons(g_config.m2s_port);
 	if (inet_pton(AF_INET, slave_ip, &address.sin_addr) != 1)
 		goto cleanup;
-	//从节点的 RDMA 线程和 2003 监听协程并发启动，监听端口可能稍晚准备好，因此做少量重试，避免首次同步成功后偶发连接失败。
+	//从节点的 RDMA 线程和 2003 监听协程并发启动，监听端口可能稍晚准备好，因此做少量重试，避免首次同步成功后连接失败。
 	for (int retry = 0; retry < 30; retry++) {
 		forward_fd = socket(AF_INET, SOCK_STREAM, 0);
 		if (forward_fd >= 0 &&
 		    connect(forward_fd, (struct sockaddr *)&address, sizeof(address)) == 0)
 			break;
-		if (forward_fd >= 0) close(forward_fd);
+		if (forward_fd >= 0) 
+			close(forward_fd);
 		forward_fd = -1;
 		usleep(100000);
 	}
@@ -502,7 +447,7 @@ static void run_ebpf_forwarder(const char *slave_ip){
 		fprintf(stderr, "找不到 execute_request 符号或 write_marks map\n");
 		goto cleanup;
 	}
-	//先公开 map fd,再挂载探针. 探针尚未挂载时查询只会返回不存在;反过来会产生探针已经写入、用户态却尚不能消费标记的窗口
+	//先公开map fd,再挂载探针. 探针尚未挂载时查询只会返回不存在;反过来会产生探针已经写入、用户态却尚不能消费标记的窗口
 	atomic_store_explicit(&repl_write_marks_fd, marks_fd, memory_order_release);
 	options.sz = sizeof(options);
 	options.retprobe = false;
@@ -516,8 +461,7 @@ static void run_ebpf_forwarder(const char *slave_ip){
 	//printf("主节点: eBPF 增量同步已启动，从节点=%s:%d\n", slave_ip, REPL_TCP_PORT);
 	while (1) {
 		repl_message_t *message = repl_queue_pop();
-		/* 请求已经在 execute_request() 中深拷贝，这里只负责完整发送。
-		 * 不接收从节点响应，单条命令只调用一次 send_all()。 */
+		//请求已经在 execute_request() 中深拷贝,这里只负责完整发送,不接收从节点响应,单条命令只调用一次 send_all()
 		if (send_all(forward_fd, message->data, message->len) != 0) {
 			mem_free(message->data);
 			mem_free(message);
@@ -735,7 +679,16 @@ void m_sync_server(void *arg)
 	struct sockaddr_in addr = {0};
 	struct rdma_conn_param param = {0};
 
-	ec = rdma_create_event_channel();//创建 RDMA 事件通道
+	// 首次同步相关资源。现在 snapshot_info_t 不再通过 IBV_WR_SEND 发送，而是作为 rdma_accept() 的 private_data 随连接建立过程交给从节点
+	snapshot_ack_t ack = {0};
+	struct ibv_mr *ack_mr = NULL;
+	void *inst = NULL;
+	char *snapshot = NULL;
+	size_t snapshot_len = 0;
+	struct ibv_mr *snapshot_mr = NULL;
+	snapshot_info_t info = {0};
+
+	ec = rdma_create_event_channel();//创建 RDMA 连接管理事件通道
 	if (ec == NULL) { perror("rdma_create_event_channel"); return; }
 	if (rdma_create_id(ec, &listen_id, NULL, RDMA_PS_TCP) != 0) {//创建连接管理器,分配listen_id
 		perror("rdma_create_id");
@@ -755,96 +708,108 @@ void m_sync_server(void *arg)
 	}
 	//printf("主节点 RDMA 监听端口: %u\n", port);
 
-	//阻塞等待从节点发来的连接请求,尚未hook到协程库,event->id 是新连接专用 id，listen_id 仍然只是监听器，两者不能混用。
+	//阻塞等待从节点发来的连接请求,event->id 是新连接专用 id，listen_id 仍然只是监听器，两者不能混用。
 	if (rdma_get_cm_event(ec, &event) != 0) {
 		perror("rdma_get_cm_event");
 		goto cleanup;
 	}
-	if (event->event != RDMA_CM_EVENT_CONNECT_REQUEST) {//判断是否是连接请求
+	if (event->event != RDMA_CM_EVENT_CONNECT_REQUEST) {
 		fprintf(stderr, "RDMA 事件错误: %s\n", rdma_event_str(event->event));
-		rdma_ack_cm_event(event);//错误处理:确认事件,释放资源
-		event = NULL;
 		goto cleanup;
 	}
+
 	conn.ec = ec;
 	conn.id = event->id;
-	if (rdma_setup_qp(&conn) != 0) {//初始化连接(分配保护域,创建完成队列,绑定队列对(SQ,RQ))
-		rdma_ack_cm_event(event);//错误处理:确认事件,释放资源
-		event = NULL;
-		goto cleanup;
-	}
-
-	param.initiator_depth = 1;      //允许从节点发起一个 RDMA Read
-	param.responder_resources = 1;  //为对端 RDMA Read 保留一个资源
-	param.retry_count = 7;
-	param.rnr_retry_count = 7;      //对端尚未投递 RECV 时持续重试
-	if (rdma_accept(conn.id, &param) != 0) {//接收rdma连接请求,向对端发送链接接受报文,建立队列
-		perror("rdma_accept");
-		rdma_ack_cm_event(event);
-		event = NULL;
-		goto cleanup;
-	}
-	rdma_ack_cm_event(event);//链接已建立,释放事件资源
-	event = NULL;
-
-	if (rdma_next_event(&conn, RDMA_CM_EVENT_ESTABLISHED) != 0)
-		goto cleanup;
-	//printf("主节点: RDMA QP 已连接\n");
-
-	//首次同步:先准备 ACK 接收缓冲区,避免从节点发送 ACK 时没有已投递的 RECV;然后把快照元数据 SEND 给从节点
-	snapshot_ack_t ack = {0};
-	struct ibv_mr *ack_mr = NULL;
-	if (rdma_post_recv(&conn, &ack, sizeof(ack), &ack_mr) != 0)
+	if (rdma_setup_qp(&conn) != 0)//创建PD保护域,创建完成队列CQ,绑定队列对(SQ,RQ)
 		goto cleanup;
 
-	void *inst = NULL;
+	//private_data 必须在 rdma_accept() 时就准备好，所以主节点要先生成快照、注册 MR，得到 remote_addr/rkey/data_len。真正的快照数据仍不通过 SEND 发送。
 	if (strcmp(g_config.ENGINE, "ARRAY") == 0) inst = &global_array;
 	else if (strcmp(g_config.ENGINE, "RBTREE") == 0) inst = &global_rbtree;
 	else if (strcmp(g_config.ENGINE, "HASH") == 0) inst = &global_hash;
 	else if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) inst = &global_skiptable;
-	char *snapshot = NULL;
-	size_t snapshot_len = 0;
+
 	if (inst == NULL || kvs_rdma_rdb_create(inst, &snapshot, &snapshot_len) != 0 ||
 	    snapshot_len > UINT32_MAX)
 		goto sync_cleanup;
 
-	struct ibv_mr *snapshot_mr = NULL;
-	//空数据库没有内容可读，此时只发送 data_len=0 的元数据,不能调用 ibv_reg_mr 注册一个 0 字节缓冲区
+	//空数据库没有内容可读，data_len=0 时不注册 0 字节 MR。
 	if (snapshot_len != 0) {
 		snapshot_mr = ibv_reg_mr(conn.pd, snapshot, snapshot_len,
 				IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ);
 		if (snapshot_mr == NULL)
 			goto sync_cleanup;
 	}
-	snapshot_info_t info = {
-		.remote_addr = snapshot_mr == NULL ? 0 : (uint64_t)snapshot_mr->addr,
-		.remote_rkey = snapshot_mr == NULL ? 0 : snapshot_mr->rkey,
-		.data_len = (uint32_t)snapshot_len
-	};
-	//printf("主节点: 发送首次快照，大小=%zu 字节\n", snapshot_len);
-	if (rdma_send(&conn, &info, sizeof(info)) != 0)
-		goto snapshot_cleanup;
-	
-	if (rdma_wait_cq(conn.cq) != 0)//等待从节点完成 RDMA READ 后的 ACK,确保此时不能释放 MR.
-		printf("主节点: 从节点同步失败\n");
 
-	//首次同步结束后,在同一后台线程启动 eBPF 增量转发. RDMA CM 已经提供了从节点地址,直接使用它连接 2003 端口.
-	struct sockaddr *peer = rdma_get_peer_addr(conn.id);
-	if (peer != NULL && peer->sa_family == AF_INET) {
-		char slave_ip[INET_ADDRSTRLEN];
-		struct sockaddr_in *peer4 = (struct sockaddr_in *)peer;
-		if (inet_ntop(AF_INET, &peer4->sin_addr, slave_ip,
-		              sizeof(slave_ip)) != NULL)
-			run_ebpf_forwarder(slave_ip);
+	info.remote_addr = snapshot_mr == NULL ? 0 : (uint64_t)snapshot_mr->addr;
+	info.remote_rkey = snapshot_mr == NULL ? 0 : snapshot_mr->rkey;
+	info.data_len = (uint32_t)snapshot_len;
+
+	//从节点拿到 private_data 后可能立刻 RDMA READ 并 SEND ACK，因此在 accept 之前先把 ACK 的 RECV 挂到 RQ。
+	if (rdma_post_recv(&conn, &ack, sizeof(ack), &ack_mr) != 0)
+		goto snapshot_cleanup;
+
+	param.initiator_depth = 1;      //允许从节点发起一个 RDMA Read
+	param.responder_resources = 1;  //为对端 RDMA Read 保留一个资源
+	param.retry_count = 7;
+	param.rnr_retry_count = 7;
+	param.private_data = &info;
+	param.private_data_len = sizeof(info);
+
+	// 接受连接时把 addr/rkey/len 一并交给从节点，不再额外 rdma_send(info)
+	if (rdma_accept(conn.id, &param) != 0) {
+		perror("rdma_accept");
+		goto snapshot_cleanup;
+	}
+
+	// CONNECT_REQUEST 事件直到 rdma_accept() 返回后才能确认
+	rdma_ack_cm_event(event);
+	event = NULL;
+
+	if (rdma_next_event(&conn, RDMA_CM_EVENT_ESTABLISHED) != 0)
+		goto snapshot_cleanup;
+	//printf("主节点: RDMA QP 已连接, 快照元数据已通过 CM private_data 交给从节点\n");
+
+	 
+	if (rdma_wait_cq(conn.cq) != 0 || ack.ok != 1) {//轮询完成队列, 仅提交过接收从节点ack的请求
+	//此时主节点不再 SEND 快照元数据, 也不 SEND 快照本体, 从节点使用 private_data 中的 addr/rkey/len 直接执行 RDMA READ
+		fprintf(stderr, "主节点: 从节点首次同步失败\n");
+		goto snapshot_cleanup;
+	}
+
+	//首次同步结束后,在同一后台线程启动 eBPF 增量转发.
+	{
+		struct sockaddr *peer = rdma_get_peer_addr(conn.id);
+		if (peer != NULL && peer->sa_family == AF_INET) {
+			char slave_ip[INET_ADDRSTRLEN];
+			struct sockaddr_in *peer4 = (struct sockaddr_in *)peer;
+			if (inet_ntop(AF_INET, &peer4->sin_addr, slave_ip,
+			              sizeof(slave_ip)) != NULL)
+				run_ebpf_forwarder(slave_ip);
+		}
 	}
 
 snapshot_cleanup:
-	if (snapshot_mr != NULL) ibv_dereg_mr(snapshot_mr);
+	if (snapshot_mr != NULL) {
+		ibv_dereg_mr(snapshot_mr);
+		snapshot_mr = NULL;
+	}
 sync_cleanup:
-	if (snapshot != NULL) free(snapshot);
-	if (ack_mr != NULL) ibv_dereg_mr(ack_mr);
+	if (snapshot != NULL) {
+		free(snapshot);
+		snapshot = NULL;
+	}
+	if (ack_mr != NULL) {
+		ibv_dereg_mr(ack_mr);
+		ack_mr = NULL;
+	}
 
 cleanup:
+	/* event 中的 private_data/连接参数由 CM 管理，ack event 后才释放。 */
+	if (event != NULL) {
+		rdma_ack_cm_event(event);
+		event = NULL;
+	}
 	/* conn 和监听器共用 ec，所以这里手工释放，避免重复释放 ec。 */
 	if (conn.id != NULL) {
 		if (conn.id->qp != NULL) rdma_destroy_qp(conn.id);
@@ -863,6 +828,8 @@ void s_sync_server(void *arg)
 	rdma_conn_t conn = {0};
 	struct sockaddr_in dst = {0};
 	struct rdma_conn_param param = {0};
+	struct rdma_cm_event *event = NULL;
+	snapshot_info_t info = {0};
 
 	conn.ec = rdma_create_event_channel();
 	if (conn.ec == NULL) { perror("rdma_create_event_channel"); return; }
@@ -881,13 +848,13 @@ void s_sync_server(void *arg)
 		return;
 	}
 
-	if (rdma_resolve_addr(conn.id, NULL, (struct sockaddr *)&dst, 3000) != 0 ||//主节点地址解析
+	if (rdma_resolve_addr(conn.id, NULL, (struct sockaddr *)&dst, 3000) != 0 ||
 	    rdma_next_event(&conn, RDMA_CM_EVENT_ADDR_RESOLVED) != 0) {
 		perror("rdma_resolve_addr");
 		rdma_conn_cleanup(&conn);
 		return;
 	}
-	if (rdma_resolve_route(conn.id, 3000) != 0 ||//查询rdma路由
+	if (rdma_resolve_route(conn.id, 3000) != 0 ||
 	    rdma_next_event(&conn, RDMA_CM_EVENT_ROUTE_RESOLVED) != 0) {
 		perror("rdma_resolve_route");
 		rdma_conn_cleanup(&conn);
@@ -899,38 +866,58 @@ void s_sync_server(void *arg)
 		rdma_conn_cleanup(&conn);
 		return;
 	}
+
 	param.initiator_depth = 1;
 	param.responder_resources = 1;
 	param.retry_count = 7;
 	param.rnr_retry_count = 7;
-	if (rdma_connect(conn.id, &param) != 0 ||//建立连接
-	    rdma_next_event(&conn, RDMA_CM_EVENT_ESTABLISHED) != 0) {
+	if (rdma_connect(conn.id, &param) != 0) {
 		perror("rdma_connect");
-		rdma_conn_cleanup(&conn);
-		return;
-	}
-	//printf("从节点: 已通过 RDMA 连接主节点 %s:%u\n",g_config.server_ip, port);
-
-	//从节点必须先投递 RECV，主节点随后才会 SEND 快照元数据。
-	snapshot_info_t info = {0};
-	struct ibv_mr *info_mr = NULL;
-	if (rdma_post_recv(&conn, &info, sizeof(info), &info_mr) != 0)//投递接受队列,用info接收数据长度
 		goto cleanup;
-	if (rdma_wait_cq(conn.cq) != 0)
-		goto sync_cleanup;
-	//printf("从节点: 收到快照元数据，大小=%u 字节\n", info.data_len);
+	}
+
+	// 不能再用 rdma_next_event() 等 ESTABLISHED, 因为它会立即 ack event, 而 private_data 的生命周期只到 rdma_ack_cm_event() 为止
+	// 所以这里手工取事件, 先 memcpy 出 snapshot_info_t，再 ack
+	if (rdma_get_cm_event(conn.ec, &event) != 0) {
+		perror("rdma_get_cm_event");
+		goto cleanup;
+	}
+	if (event->event != RDMA_CM_EVENT_ESTABLISHED) {
+		fprintf(stderr, "RDMA 事件错误: got %s, expected ESTABLISHED\n",
+		        rdma_event_str(event->event));
+		goto cleanup;
+	}
+	if (event->param.conn.private_data == NULL ||
+	    event->param.conn.private_data_len < sizeof(info)) {
+		fprintf(stderr, "从节点: ESTABLISHED 事件没有有效的 snapshot_info private_data\n");
+		goto cleanup;
+	}
+	memcpy(&info, event->param.conn.private_data, sizeof(info));
+	rdma_ack_cm_event(event);
+	event = NULL;
+
+	//printf("从节点: 已连接主节点，快照大小=%u 字节\n", info.data_len);
+
 	if (info.data_len > 0) {
 		char *snapshot = mem_alloc(info.data_len);
 		struct ibv_mr *local_mr = NULL;
 		struct ibv_sge sge = {0};
 		struct ibv_send_wr wr = {0}, *bad = NULL;
+		void *inst = NULL;
+
+		if (info.remote_addr == 0 || info.remote_rkey == 0) {
+			fprintf(stderr, "从节点: 快照元数据无效\n");
+			goto cleanup;
+		}
 		if (snapshot == NULL)
-			goto sync_cleanup;
+			goto cleanup;
+
 		local_mr = ibv_reg_mr(conn.pd, snapshot, info.data_len, IBV_ACCESS_LOCAL_WRITE);
 		if (local_mr == NULL) {
 			mem_free(snapshot);
-			goto sync_cleanup;
+			goto cleanup;
 		}
+
 		sge.addr = (uintptr_t)snapshot;
 		sge.length = info.data_len;
 		sge.lkey = local_mr->lkey;
@@ -941,34 +928,44 @@ void s_sync_server(void *arg)
 		wr.num_sge = 1;
 		wr.wr.rdma.remote_addr = info.remote_addr;
 		wr.wr.rdma.rkey = info.remote_rkey;
-		if (ibv_post_send(conn.id->qp, &wr, &bad) != 0 || rdma_wait_cq(conn.cq) != 0) {//读请求提交到发送队列
+
+		if (ibv_post_send(conn.id->qp, &wr, &bad) != 0 ||
+		    rdma_wait_cq(conn.cq) != 0) {
 			ibv_dereg_mr(local_mr);
 			mem_free(snapshot);
-			goto sync_cleanup;
+			goto cleanup;
 		}
+
 		/* RDMA READ 完成后，快照内存才是完整的，才能交给解析器。 */
-		void *inst = NULL;
 		if (strcmp(g_config.ENGINE, "ARRAY") == 0) inst = &global_array;
 		else if (strcmp(g_config.ENGINE, "RBTREE") == 0) inst = &global_rbtree;
 		else if (strcmp(g_config.ENGINE, "HASH") == 0) inst = &global_hash;
 		else if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) inst = &global_skiptable;
+
 		if (inst == NULL || kvs_rdma_rdb_load(inst, snapshot, info.data_len) != 0) {
 			fprintf(stderr, "从节点: 快照解析失败\n");
 			ibv_dereg_mr(local_mr);
 			mem_free(snapshot);
-			goto sync_cleanup;
+			goto cleanup;
 		}
-		//printf("从节点: 首次快照加载完成\n");
+
 		ibv_dereg_mr(local_mr);
 		mem_free(snapshot);
 	}
-	/* 用 SEND 告诉主节点：本次 RDMA READ 和本地回放已经完成。 */
-	snapshot_ack_t ack = {.ok = 1};
-	(void)rdma_send(&conn, &ack, sizeof(ack));
 
-sync_cleanup:
-	if (info_mr != NULL) ibv_dereg_mr(info_mr);
+	/* 仍保留应用层 ACK：告诉主节点 RDMA READ + 本地快照加载已经完成。
+	 * 主节点没有发送快照数据；这个 SEND 方向是从节点 -> 主节点。 */
+	{
+		snapshot_ack_t ack = {.ok = 1};
+		if (rdma_send(&conn, &ack, sizeof(ack)) != 0)
+			fprintf(stderr, "从节点: 首次同步 ACK 发送失败\n");
+	}
+
 cleanup:
+	if (event != NULL) {
+		rdma_ack_cm_event(event);
+		event = NULL;
+	}
 	rdma_conn_cleanup(&conn);
 }
 
@@ -1044,8 +1041,6 @@ int ntyco_start(int port_1, int port_2, msg_alloc_handler handler) {
 		if (start_rdma_thread((unsigned short)port_2, 1) != 0)
 			fprintf(stderr, "主节点 RDMA 线程启动失败\n");
 	}
-
-
 
 	if(strcmp(g_config.ROLE, "SLAVE")==0){
 		//从节点客户端服务和 RDMA 主从连接也分别运行，互不阻塞。

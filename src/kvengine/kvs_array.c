@@ -345,7 +345,7 @@ static int kvs_array_rdb_load(kvs_array_t *inst, const char* file_path){
         result = 0;
         goto cleanup;
     }
-
+    //建立文件与进程虚拟内存的映射，访问内存等价读文件, 返回虚拟指针地址  参数: 内核选虚拟地址, 映射长度为文件大小, 只读, 写时复制私有映射, 文件fd, 文件偏移0
     mapping = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
 
     if(mapping == MAP_FAILED){
@@ -430,7 +430,6 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
     //-----------------------打开文件----------------------------
     int fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if(fd < 0){
-        close(fd);
         printf("list no exist\n");
         return -1;
     }
@@ -438,6 +437,7 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
     struct io_uring ring;
     int ret = io_uring_queue_init(64, &ring, 0);
     if(ret != 0) {
+        close(fd);
         return -1;
     }
     unsigned int pending = 0;
@@ -452,6 +452,7 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
         }
         //2.将堆中的结构体保存的二进制数据提交到写请求,并将结构体指针存入sqe的user_data
         if(submit_write(fd, &ring, req)!=0){
+            close(fd);
             mem_free(req->buf);
             free(req);
             return -1;
@@ -472,8 +473,10 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
                 if(result == 0){
                     pending--;
                 }else if(result < 0){
+                    io_uring_cqe_seen(&ring, cqe);
                     return -1;
                 }
+                io_uring_cqe_seen(&ring, cqe);
             }
         }
     }
@@ -490,8 +493,10 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
             if(result == 0){
                 pending--;
             }else if(result < 0){
+                io_uring_cqe_seen(&ring, cqe);
                 return -1;
             }
+            io_uring_cqe_seen(&ring, cqe);
         }        
     }
     fsync(fd);
@@ -509,19 +514,7 @@ static int kvs_array_aof_load(kvs_array_t *inst, const char *file_path)
 
     if(inst == NULL || file_path == NULL){
         return -1;
-        /*
-        FILE *fp = fopen(file_path, "rb");
-        if(fp==NULL){
-            fp = fopen(file_path, "wb+");
-            if(fp==NULL) return -1;
-            fclose(fp);
-        }
-        fclose(fp);
-        */
     }
-
-    //ret = load_snapshot(inst, file_path);
-    //if(ret != 0) return -1;
 
     log_path = file2log(file_path);
     if(log_path == NULL){

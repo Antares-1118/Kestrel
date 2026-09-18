@@ -39,7 +39,6 @@ char* substr_ptr(const char *start, const char *end)
     return res;
 }
 
-
 int resp_encode_request(const char *cmd, resp_request_t *request)
 {
     const char *starts[RESP_MAX_ARGS];
@@ -184,7 +183,6 @@ int resp_encode_request(const char *cmd, resp_request_t *request)
 }
 
 
-
 int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request, size_t *consumed){//接收缓冲区, buf中有效字节, 数解析后的resp_request_t, resp_request_t占用字节数
     
     size_t p = 0;
@@ -257,11 +255,15 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
             char *endptr;
             unsigned long ul_val = strtoul(tmp_buf, &endptr, 10);
             request->argv_len[i] = (size_t)ul_val;//参数长度数组赋值
+            if (request->argv_len[i] > RESP_MAX_BULK_SIZE)
+                return RESP_INVALID;
             if((p+2)<buf_len){
                 p+=2;
             }else{
-                return -1;
+                return RESP_INCOMPLETE;
             }
+            if (buf_len - p < request->argv_len[i] + 2)
+                return RESP_INCOMPLETE;
             request->argv[i] = mem_alloc(request->argv_len[i] + 1);//为参数分配空间,并为参数数组赋值
             if (request->argv[i] == NULL) return -2;
             memcpy(request->argv[i], buf + p, request->argv_len[i]);
