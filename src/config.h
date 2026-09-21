@@ -11,6 +11,7 @@ typedef struct{
     char ROLE[16];
     char PERSISTENCE_MODE[8];
     char ENGINE[16];
+    char CHECK_MODE[8];
     
 }AppConfig;
 

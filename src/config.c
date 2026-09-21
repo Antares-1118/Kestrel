@@ -90,6 +90,9 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
         if(strcmp(key, "ENGINE") == 0){
             snprintf(config->ENGINE, sizeof(config->ENGINE), "%s", value);
         }
+        if(strcmp(key, "CHECK_MODE") == 0){
+            snprintf(config->CHECK_MODE, sizeof(config->CHECK_MODE), "%s", value);
+        }        
     }
 
     fclose(fp);
@@ -108,5 +111,5 @@ void config_init(AppConfig *config){
     strcpy(config->ROLE, "ROLE_MASTER");
     strcpy(config->PERSISTENCE_MODE, "RDB");
     strcpy(config->ENGINE, "skiptable");
-    
+    strcpy(config->CHECK_MODE, "single");
 }
