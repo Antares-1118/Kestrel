@@ -622,12 +622,19 @@ static int rbtree_rdb_load(kvs_rbtree_t *inst, const char *path)
 	fd = open(path, O_RDONLY | O_CREAT, 0644);
 	if(fd < 0 || fstat(fd, &st) < 0) goto cleanup;
 	file_len = (size_t)st.st_size;
+	size_t data_len = file_len;
+	if (strcmp(g_config.CHECK_MODE, "all") == 0) {
+		if (file_len < sizeof(uint32_t)) goto cleanup;
+		data_len -= sizeof(uint32_t);
+	}
 	if(file_len == 0){ result = 0; goto cleanup; }
 	mapping = mmap(NULL, file_len, PROT_READ, MAP_PRIVATE, fd, 0);
 	if(mapping == MAP_FAILED) goto cleanup;
 	data = mapping;
 
-	while(offset < file_len){
+	uint32_t total_crc = (uint32_t)crc32(0, Z_NULL, 0);
+	uint32_t final_saved_crc = 0;
+	while(offset < data_len){
 		size_t start = offset, payload_len;
 		uint32_t key_len, value_len, saved_crc, calc_crc;
 		char *key = NULL, *value = NULL;
@@ -637,7 +644,7 @@ static int rbtree_rdb_load(kvs_rbtree_t *inst, const char *path)
 
 		memcpy(&key_len, data + offset, sizeof(key_len)); 
 		offset += sizeof(key_len);
-		if(key_len > file_len - offset) 
+		if(key_len > data_len - offset)
 			goto record_fail;
 
 		key = mem_alloc((size_t)key_len + 1);
@@ -649,7 +656,7 @@ static int rbtree_rdb_load(kvs_rbtree_t *inst, const char *path)
 			goto record_fail;
 	
 		memcpy(&value_len, data + offset, sizeof(value_len)); offset += sizeof(value_len);
-		if(value_len > file_len - offset) 
+		if(value_len > data_len - offset)
 			goto record_fail;
 
 		value = mem_alloc((size_t)value_len + 1);
@@ -658,14 +665,16 @@ static int rbtree_rdb_load(kvs_rbtree_t *inst, const char *path)
 			offset += value_len;
 		payload_len = offset - start;
 
-		if(file_len - offset < sizeof(saved_crc)) 
-			goto record_fail;
-
-		memcpy(&saved_crc, data + offset, sizeof(saved_crc)); 
+		if (strcmp(g_config.CHECK_MODE, "single") == 0) {
+			if(data_len - offset < sizeof(saved_crc)) goto record_fail;
+			memcpy(&saved_crc, data + offset, sizeof(saved_crc));
 			offset += sizeof(saved_crc);
-		calc_crc = (uint32_t)crc32(0, data + start, payload_len);
-		if(calc_crc != saved_crc || kvs_rbtree_set(inst, key, value) != 0) 
-			goto record_fail;
+			calc_crc = (uint32_t)crc32(0, data + start, payload_len);
+			if(calc_crc != saved_crc) goto record_fail;
+		} else {
+			total_crc = (uint32_t)crc32(total_crc, data + start, payload_len);
+		}
+		if(kvs_rbtree_set(inst, key, value) != 0) goto record_fail;
 
 		mem_free(key); 
 		mem_free(value);
@@ -673,6 +682,10 @@ static int rbtree_rdb_load(kvs_rbtree_t *inst, const char *path)
 record_fail:
 		mem_free(key); mem_free(value);
 		goto cleanup;
+	}
+	if (strcmp(g_config.CHECK_MODE, "all") == 0) {
+		memcpy(&final_saved_crc, data + data_len, sizeof(final_saved_crc));
+		if (final_saved_crc != total_crc) goto cleanup;
 	}
 	result = 0;
 cleanup:
@@ -688,7 +701,7 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 	unsigned int pending = 0;
 	off_t offset = 0;
 
-	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
 	if(fd < 0) return -1;
 	if(io_uring_queue_init(64, &ring, 0) != 0){ close(fd); return -1; }
 
@@ -721,6 +734,20 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 			if(done < 0) goto cleanup;
 			if(done == 0) pending--;
 		}
+	}
+	if (strcmp(g_config.CHECK_MODE, "all") == 0) {
+		off_t file_len = lseek(fd, 0, SEEK_END);
+		uint8_t *buf = NULL;
+		if (file_len < 0) goto cleanup;
+		if (file_len > 0) {
+			buf = malloc((size_t)file_len);
+			if (buf == NULL) goto cleanup;
+		}
+		ssize_t n = file_len == 0 ? 0 : pread(fd, buf, (size_t)file_len, 0);
+		if (n != file_len) { free(buf); goto cleanup; }
+		uint32_t crc = (uint32_t)crc32(0L, buf, (uInt)file_len);
+		free(buf);
+		if (pwrite(fd, &crc, sizeof(crc), file_len) != sizeof(crc)) goto cleanup;
 	}
 	if(fsync(fd) == 0) ret = 0;
 cleanup:

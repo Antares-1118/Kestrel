@@ -345,6 +345,12 @@ static int kvs_array_rdb_load(kvs_array_t *inst, const char* file_path){
         result = 0;
         goto cleanup;
     }
+    size_t data_len = file_len;
+    if (strcmp(g_config.CHECK_MODE, "all") == 0) {
+        if (file_len < sizeof(uint32_t))
+            goto cleanup;
+        data_len -= sizeof(uint32_t);
+    }
     //建立文件与进程虚拟内存的映射，访问内存等价读文件, 返回虚拟指针地址  参数: 内核选虚拟地址, 映射长度为文件大小, 只读, 写时复制私有映射, 文件fd, 文件偏移0
     mapping = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
 
@@ -353,20 +359,20 @@ static int kvs_array_rdb_load(kvs_array_t *inst, const char* file_path){
     }
 
     size_t offset = 0;
-    
+    uint32_t calc_crc = (uint32_t)crc32(0, Z_NULL, 0);
 
-    while(offset < file_len){
+    while(offset < data_len){
         size_t record_start = offset;
         uint32_t key_len, value_len, saved_crc;
         char *key = NULL;
         char *value = NULL;       
 
-        if(file_len - offset < sizeof(uint32_t))
+        if(data_len - offset < sizeof(uint32_t))
             goto cleanup;
         memcpy(&key_len, mapping + offset, sizeof(key_len));
         offset += sizeof(key_len);
 
-        if(key_len > file_len - offset)
+        if(key_len > data_len - offset)
             goto cleanup;
         
         key = mem_alloc(key_len + 1);
@@ -375,13 +381,13 @@ static int kvs_array_rdb_load(kvs_array_t *inst, const char* file_path){
         key[key_len] = '\0';
         offset += key_len;
 
-        if(file_len - offset < sizeof(uint32_t))
+        if(data_len - offset < sizeof(uint32_t))
             goto cleanup;
         
         memcpy(&value_len, mapping + offset, sizeof(value_len));
         offset += sizeof(value_len);
 
-        if(value_len > file_len - offset)
+        if(value_len > data_len - offset)
             goto cleanup;
         
         value = mem_alloc(value_len + 1);
@@ -394,17 +400,22 @@ static int kvs_array_rdb_load(kvs_array_t *inst, const char* file_path){
         offset += value_len;
 
         size_t record_payload_len = offset - record_start;
-        if (file_len - offset < sizeof(uint32_t))
-            goto cleanup;
-
-        memcpy(&saved_crc, mapping + offset, sizeof(saved_crc));
-        offset += sizeof(saved_crc);
-
-        uint32_t calc_crc = crc32(0, mapping + record_start, record_payload_len);
-        if (calc_crc != saved_crc){
-            mem_free(key);
-            mem_free(value);
-            goto cleanup;
+        if (strcmp(g_config.CHECK_MODE, "single") == 0) {
+            if (data_len - offset < sizeof(saved_crc))
+                goto cleanup;
+            memcpy(&saved_crc, mapping + offset, sizeof(saved_crc));
+            offset += sizeof(saved_crc);
+            calc_crc = (uint32_t)crc32(0, mapping + record_start,
+                                       record_payload_len);
+            if (calc_crc != saved_crc) {
+                mem_free(key);
+                mem_free(value);
+                goto cleanup;
+            }
+        } else {
+            calc_crc = (uint32_t)crc32(calc_crc,
+                                       mapping + record_start,
+                                       record_payload_len);
         }
 
         if (kvs_array_set(inst, key, value) != 0){
@@ -414,6 +425,13 @@ static int kvs_array_rdb_load(kvs_array_t *inst, const char* file_path){
         }
         mem_free(key);
         mem_free(value);
+    }
+
+    if (strcmp(g_config.CHECK_MODE, "all") == 0) {
+        uint32_t saved_crc;
+        memcpy(&saved_crc, (const char *)mapping + data_len, sizeof(saved_crc));
+        if (saved_crc != calc_crc)
+            goto cleanup;
     }
     result = 0;
 cleanup:
@@ -428,7 +446,7 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
 
     if(inst==NULL||file_path==NULL) return -1;
     //-----------------------打开文件----------------------------
-    int fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(file_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if(fd < 0){
         printf("list no exist\n");
         return -1;
@@ -499,11 +517,33 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
             io_uring_cqe_seen(&ring, cqe);
         }        
     }
+    if (strcmp(g_config.CHECK_MODE, "all") == 0) {
+        off_t file_len = lseek(fd, 0, SEEK_END);
+        if (file_len == (off_t)-1)
+            goto save_cleanup;
+        uint8_t *buf = malloc((size_t)file_len);
+        if (buf == NULL)
+            goto save_cleanup;
+        ssize_t n = pread(fd, buf, (size_t)file_len, 0);
+        if (n != file_len) {
+            free(buf);
+            goto save_cleanup;
+        }
+        uint32_t crc = (uint32_t)crc32(0L, buf, (uInt)file_len);
+        free(buf);
+        if (pwrite(fd, &crc, sizeof(crc), file_len) != sizeof(crc))
+            goto save_cleanup;
+    }
     fsync(fd);
     close(fd);
     io_uring_queue_exit(&ring);
 
     return 0;
+
+save_cleanup:
+    close(fd);
+    io_uring_queue_exit(&ring);
+    return -1;
 }
 
 //================================增量持久化================================
@@ -562,4 +602,3 @@ int kvs_array_load(kvs_array_t *inst, const char *path){
 
     return -1;
 }
-
