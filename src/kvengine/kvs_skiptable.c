@@ -542,7 +542,7 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
     }
     //--------创建oi_uring的ring----------------
     struct io_uring ring;
-    int ret = io_uring_queue_init(64, &ring, 0);
+    int ret = io_uring_queue_init(KVS_PERSIST_QUEUE_DEPTH, &ring, 0);
     if(ret != 0) {
         return -1;
     }
@@ -557,7 +557,7 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
             close(fd);
             return -1;
         }
-        //2.将堆中的结构体保存的二进制数据提交到写请求,并将结构体指针存入sqe的user_data
+        //2.将堆中的结构体保存的二进制数据准备到写请求,并将结构体指针存入sqe的user_data
         if(submit_write(fd, &ring, req)!=0){
             mem_free(req->buf);
             free(req);
@@ -566,7 +566,7 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
         offset += (off_t)req->len;
         pending++;
         //3.判断是否满足队列深度,如果满足,一次性提交队列深度数量的请求
-        if(pending == 64){
+        if(pending == KVS_PERSIST_QUEUE_DEPTH){
             if(io_uring_submit(&ring)<0){
                 return -1;
             }

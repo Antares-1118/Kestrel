@@ -6,6 +6,10 @@
 #include <zlib.h>
 #include <liburing.h>
 
+#ifndef KVS_PERSIST_QUEUE_DEPTH
+#define KVS_PERSIST_QUEUE_DEPTH 128
+#endif
+
 typedef struct{
     uint32_t key_len;
     uint32_t value_len;

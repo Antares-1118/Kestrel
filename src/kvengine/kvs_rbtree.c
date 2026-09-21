@@ -703,7 +703,7 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 
 	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
 	if(fd < 0) return -1;
-	if(io_uring_queue_init(64, &ring, 0) != 0){ close(fd); return -1; }
+	if(io_uring_queue_init(KVS_PERSIST_QUEUE_DEPTH, &ring, 0) != 0){ close(fd); return -1; }
 
 	for(rbtree_node *node = inst->root == inst->nil ? inst->nil : rbtree_mini(inst, inst->root);
 		node != inst->nil; node = rbtree_successor(inst, node)){
@@ -714,7 +714,7 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 		}
 		offset += (off_t)req->len;
 		pending++;
-		if(pending == 64){
+		if(pending == KVS_PERSIST_QUEUE_DEPTH){
 			if(io_uring_submit(&ring) < 0) goto cleanup;
 			while(pending > 0){
 				struct io_uring_cqe *cqe;

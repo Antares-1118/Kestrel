@@ -453,7 +453,7 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
     }
     //--------创建oi_uring的ring----------------
     struct io_uring ring;
-    int ret = io_uring_queue_init(64, &ring, 0);
+    int ret = io_uring_queue_init(KVS_PERSIST_QUEUE_DEPTH, &ring, 0);
     if(ret != 0) {
         close(fd);
         return -1;
@@ -478,7 +478,7 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
         offset += (off_t)req->len;
         pending++;
         //3.判断是否满足队列深度,如果满足,一次性提交队列深度数量的请求
-        if(pending == 64){
+        if(pending == KVS_PERSIST_QUEUE_DEPTH){
             if(io_uring_submit(&ring)<0){
                 return -1;
             }

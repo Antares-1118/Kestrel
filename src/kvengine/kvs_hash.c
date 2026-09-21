@@ -406,7 +406,7 @@ static int hash_rdb_save(kvs_hash_t *hash, const char *path)
 	off_t offset = 0;
 	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
 	if(fd < 0) return -1;
-	if(io_uring_queue_init(64, &ring, 0) != 0){ close(fd); return -1; }
+	if(io_uring_queue_init(KVS_PERSIST_QUEUE_DEPTH, &ring, 0) != 0){ close(fd); return -1; }
 	for(int i = 0; i < hash->max_slots; i++){
 		for(hashnode_t *node = hash->nodes[i]; node != NULL; node = node->next){
 			rdb_write_req_t *req = build_record(node->key, node->value, offset);
@@ -416,7 +416,7 @@ static int hash_rdb_save(kvs_hash_t *hash, const char *path)
 			}
 			offset += (off_t)req->len;
 			pending++;
-			if(pending == 64){
+			if(pending == KVS_PERSIST_QUEUE_DEPTH){
 				if(io_uring_submit(&ring) < 0) goto cleanup;
 				while(pending > 0){
 					struct io_uring_cqe *cqe;

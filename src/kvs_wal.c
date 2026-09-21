@@ -8,17 +8,71 @@
 #include "kvstore.h"
 #include "kvs_wal.h"
 #include "kvs_sync.h"
+#include "persist/kvs_pers.h"
+#include <liburing.h>
 
 static int g_wal_fd = -1;
+static struct io_uring g_wal_ring;
+static unsigned int g_wal_pending = 0;
+static off_t g_wal_offset = 0;
+static int g_wal_ring_ready = 0;
+
+static int wal_flush(void){
+    int result = 0;
+
+    if(!g_wal_ring_ready || g_wal_pending == 0) return 0;
+
+    if(io_uring_submit(&g_wal_ring) < 0) return -1;
+
+    while(g_wal_pending > 0){
+        struct io_uring_cqe *cqe;
+        if(io_uring_wait_cqe(&g_wal_ring, &cqe) < 0) return -1;
+
+        int ret = handle_write_cqe(g_wal_fd, &g_wal_ring, cqe);
+        if(ret == 0){
+            g_wal_pending--;
+        }else if(ret < 0){
+            g_wal_pending--;
+            result = -1;
+        }
+    }
+
+    return result;
+}
 
 int wal_init(const char *log_path){
-    g_wal_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    return g_wal_fd < 0 ? -1 : 0;
+    g_wal_fd = open(log_path, O_WRONLY | O_CREAT, 0644);
+    if(g_wal_fd < 0) return -1;
+
+    g_wal_offset = lseek(g_wal_fd, 0, SEEK_END);
+    if(g_wal_offset == (off_t)-1){
+        close(g_wal_fd);
+        g_wal_fd = -1;
+        return -1;
+    }
+
+    if(io_uring_queue_init(KVS_PERSIST_QUEUE_DEPTH, &g_wal_ring, 0) != 0){
+        close(g_wal_fd);
+        g_wal_fd = -1;
+        return -1;
+    }
+
+    g_wal_pending = 0;
+    g_wal_ring_ready = 1;
+    return 0;
 }
 
 void wal_destroy(void){
+    if(g_wal_ring_ready){
+        wal_flush();
+        if(g_wal_fd >= 0) fsync(g_wal_fd);
+        io_uring_queue_exit(&g_wal_ring);
+        g_wal_ring_ready = 0;
+    }
     if(g_wal_fd >= 0) close(g_wal_fd);
     g_wal_fd = -1;
+    g_wal_pending = 0;
+    g_wal_offset = 0;
 }
 
 char *file2log(const char *path){
@@ -85,6 +139,34 @@ char *get_wal(char *log_name){
 
 int wal_write(const char *log_path, const char *buf, size_t len){
     (void)log_path;
-    if (g_wal_fd < 0 || buf == NULL || len == 0) return -1;
-    return write(g_wal_fd, buf, len) == (ssize_t)len ? 0 : -1;
+    if(g_wal_fd < 0 || !g_wal_ring_ready || buf == NULL || len == 0)
+        return -1;
+
+    rdb_write_req_t *req = calloc(1, sizeof(*req));
+    if(req == NULL) return -1;
+
+    req->buf = mem_alloc(len);
+    if(req->buf == NULL){
+        free(req);
+        return -1;
+    }
+
+    memcpy(req->buf, buf, len);
+    req->len = len;
+    req->written = 0;
+    req->file_offset = g_wal_offset;
+
+    if(submit_write(g_wal_fd, &g_wal_ring, req) != 0){
+        mem_free(req->buf);
+        free(req);
+        return -1;
+    }
+
+    g_wal_offset += (off_t)len;
+    g_wal_pending++;
+
+    if(g_wal_pending == KVS_PERSIST_QUEUE_DEPTH)
+        return wal_flush();
+
+    return 0;
 }
