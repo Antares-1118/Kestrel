@@ -11,8 +11,7 @@
 #include <liburing.h>
 
 
-
-rdb_write_req_t *build_record(const char*key, const char*value, off_t offset){
+rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset){
 //将kv记录二进制化到堆中的结构体中
     uint32_t key_len = (uint32_t)strlen(key);
     uint32_t value_len = (uint32_t)strlen(value);
@@ -53,6 +52,48 @@ rdb_write_req_t *build_record(const char*key, const char*value, off_t offset){
     return req;
 }
 
+rdb_write_req_t *build_record_av(const char*key, const char*value, off_t offset){
+//将kv记录二进制化到堆中的结构体中
+    uint32_t key_len = (uint32_t)strlen(key);
+    uint32_t value_len = (uint32_t)strlen(value);
+
+    size_t payload_len = sizeof(key_len) + key_len +sizeof(value_len) + value_len;
+    size_t record_len = payload_len;
+
+    rdb_write_req_t *req = calloc(1, sizeof(*req));//在堆上分配结构体
+    if(req==NULL) return NULL;
+
+    req->buf = mem_alloc(record_len);
+    if(req->buf==NULL){
+        free(req);
+        return NULL;
+    }
+    char *cursor = req->buf;
+    memcpy(cursor, &key_len, sizeof(key_len));
+    cursor += sizeof(key_len);
+
+    memcpy(cursor, key, key_len);
+    cursor += key_len;
+
+    memcpy(cursor, &value_len, sizeof(value_len));
+    cursor += sizeof(value_len);
+
+    memcpy(cursor, value, value_len);
+
+    req->len = record_len;
+    req->written = 0;
+    req->file_offset = offset;
+
+    return req;
+}
+
+rdb_write_req_t *build_record(const char*key, const char*value, off_t offset){
+    if(strcmp(g_config.CHECK_MODE, "single")==0){
+        return build_record_sv(key, value, offset);
+    }else if(strcmp(g_config.CHECK_MODE, "all")==0){
+        return build_record_av(key, value, offset);
+    }
+}
 
 int submit_write(int fd, struct io_uring *ring, rdb_write_req_t *req){
 //将堆中的结构体保存的二进制数据提交到写请求,并将结构体指针存入sqe的user_data

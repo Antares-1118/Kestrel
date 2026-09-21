@@ -412,8 +412,15 @@ static int kvs_st_rdb_load(kvs_skiptable_t *inst, const char* file_path){
     struct stat st;
     if(fstat(fd, &st)<0)
         goto cleanup;
-
+    size_t data_len;
     size_t file_len = (size_t)st.st_size;
+
+    
+    if(strcmp(g_config.CHECK_MODE, "all")==0){
+        data_len = file_len - sizeof(uint32_t);
+    }else{
+        data_len = file_len;
+    }
 
     if(file_len == 0){
         result = 0;
@@ -425,21 +432,19 @@ static int kvs_st_rdb_load(kvs_skiptable_t *inst, const char* file_path){
     if(mapping == MAP_FAILED){
         goto cleanup;
     }
-
-    size_t offset = 0;
     
-
-    while(offset < file_len){
+    size_t offset = 0;
+    uint32_t calc_crc = (uint32_t)crc32(0, Z_NULL, 0);
+    while(offset < data_len){
         size_t record_start = offset;
         uint32_t key_len, value_len, saved_crc;
         char *key = NULL;
         char *value = NULL;       
-
+        
         if(file_len - offset < sizeof(uint32_t))
             goto cleanup;
         memcpy(&key_len, mapping + offset, sizeof(key_len));
         offset += sizeof(key_len);
-
         if(key_len > file_len - offset)
             goto cleanup;
         
@@ -448,13 +453,13 @@ static int kvs_st_rdb_load(kvs_skiptable_t *inst, const char* file_path){
         memcpy(key, mapping + offset ,key_len);
         key[key_len] = '\0';
         offset += key_len;
-
+        
         if(file_len - offset < sizeof(uint32_t))
             goto cleanup;
         
         memcpy(&value_len, mapping + offset, sizeof(value_len));
         offset += sizeof(value_len);
-
+        
         if(value_len > file_len - offset)
             goto cleanup;
         
@@ -466,21 +471,25 @@ static int kvs_st_rdb_load(kvs_skiptable_t *inst, const char* file_path){
         memcpy(value, mapping + offset, value_len);
         value[value_len] = '\0';
         offset += value_len;
-
+        
         size_t record_payload_len = offset - record_start;
+        
         if (file_len - offset < sizeof(uint32_t))
             goto cleanup;
-
-        memcpy(&saved_crc, mapping + offset, sizeof(saved_crc));
-        offset += sizeof(saved_crc);
-
-        uint32_t calc_crc = crc32(0, mapping + record_start, record_payload_len);
-        if (calc_crc != saved_crc){
-            mem_free(key);
-            mem_free(value);
-            goto cleanup;
+        if (strcmp(g_config.CHECK_MODE, "single")==0){
+            memcpy(&saved_crc, mapping + offset, sizeof(saved_crc));
+            offset += sizeof(saved_crc);
+            
+            calc_crc = crc32(0, mapping + record_start, record_payload_len);
+            if (calc_crc != saved_crc){
+                mem_free(key);
+                mem_free(value);
+                goto cleanup;
+            }
         }
-
+        if (strcmp(g_config.CHECK_MODE, "all")==0){
+            calc_crc = (uint32_t)crc32((uLong)calc_crc, mapping + record_start, record_payload_len);
+        }
         if (kvs_st_set(inst, key, value) != 0){
             mem_free(key);
             mem_free(value);
@@ -488,6 +497,28 @@ static int kvs_st_rdb_load(kvs_skiptable_t *inst, const char* file_path){
         }
         mem_free(key);
         mem_free(value);
+    }
+    
+    if (strcmp(g_config.CHECK_MODE, "all")==0){
+        //全量校验模式下: 1.读取文件最后四字节
+        off_t ret = lseek(fd, -4, SEEK_END);
+        if(ret == (off_t)-1){
+            perror("lseek");
+            close(fd);
+            return -1;
+        }
+        uint32_t saved_crc;
+        ssize_t n = read(fd, &saved_crc, sizeof(uint32_t));
+        if(n!=4) {
+            perror("read");
+            close(fd);
+            return -1;
+        }
+        if(saved_crc!=calc_crc){
+            perror("crc error");
+            close(fd);
+            return -1;
+        }
     }
     result = 0;
 cleanup:
@@ -501,8 +532,9 @@ cleanup:
 static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
 
     if(inst==NULL||file_path==NULL) return -1;
+    struct stat st;
     //-----------------------打开文件----------------------------
-    int fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(file_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if(fd < 0){
         close(fd);
         printf("list no exist\n");
@@ -568,6 +600,26 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
                 return -1;
             }
         }        
+    }
+    if (strcmp(g_config.CHECK_MODE, "all")==0){
+        off_t file_len = lseek(fd, 0, SEEK_END);
+        if (file_len == (off_t)-1) {
+            perror("lseek");
+            return -1;
+        }       
+        lseek(fd, 0, SEEK_SET);
+        uint8_t *buf = malloc(file_len);
+        if (!buf) {
+            perror("malloc");
+            close(fd);
+            return -1;
+        }
+        ssize_t n;
+        uLong crc = crc32(0L, Z_NULL, 0);
+        n = pread(fd, buf, file_len, 0);
+        crc = crc32(crc, buf, n);
+        uint32_t _crc = (uint32_t)crc;
+        ssize_t ret = pwrite(fd, &_crc, sizeof(_crc), file_len);
     }
     fsync(fd);
     close(fd);
