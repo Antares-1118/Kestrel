@@ -24,6 +24,10 @@ git submodule update --init
 git config --global http.proxy http://127.0.0.1:<port>
 git config --global https.proxy http://127.0.0.1:<port>
 ```
+### 创建并把软件RDMA实例(rxe0)绑定到底层物理网卡
+```
+rdma link add rxe0 type rxe netdev <device>
+```
 ### 编译
 ```
 cd kvstore      #进入项目目录
