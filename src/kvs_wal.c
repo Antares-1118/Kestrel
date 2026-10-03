@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include "kvstore.h"
 #include "kvs_wal.h"
 #include "kvs_sync.h"
@@ -16,6 +17,14 @@ static struct io_uring g_wal_ring;
 static unsigned int g_wal_pending = 0;
 static off_t g_wal_offset = 0;
 static int g_wal_ring_ready = 0;
+static pthread_t g_wal_flush_thread;
+static pthread_mutex_t g_wal_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wal_cond = PTHREAD_COND_INITIALIZER;
+static int g_wal_thread_started = 0;
+static int g_wal_stop = 0;
+static int g_wal_error = 0;
+
+#define WAL_FLUSH_INTERVAL_NS (10L * 1000L * 1000L)
 
 static int wal_flush(void){
     int result = 0;
@@ -40,6 +49,25 @@ static int wal_flush(void){
     return result;
 }
 
+static void *wal_flush_main(void *arg){
+    (void)arg;
+    pthread_mutex_lock(&g_wal_lock);
+    while(!g_wal_stop){
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_nsec += WAL_FLUSH_INTERVAL_NS;
+        if(deadline.tv_nsec >= 1000000000L){
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&g_wal_cond, &g_wal_lock, &deadline);
+        if(!g_wal_stop && wal_flush() != 0)
+            g_wal_error = 1;
+    }
+    pthread_mutex_unlock(&g_wal_lock);
+    return NULL;
+}
+
 int wal_init(const char *log_path){
     g_wal_fd = open(log_path, O_WRONLY | O_CREAT, 0644);
     if(g_wal_fd < 0) return -1;
@@ -59,10 +87,30 @@ int wal_init(const char *log_path){
 
     g_wal_pending = 0;
     g_wal_ring_ready = 1;
+    g_wal_stop = 0;
+    g_wal_error = 0;
+    if(pthread_create(&g_wal_flush_thread, NULL, wal_flush_main, NULL) != 0){
+        io_uring_queue_exit(&g_wal_ring);
+        close(g_wal_fd);
+        g_wal_fd = -1;
+        g_wal_ring_ready = 0;
+        return -1;
+    }
+    g_wal_thread_started = 1;
     return 0;
 }
 
 void wal_destroy(void){
+    if(g_wal_thread_started){
+        pthread_mutex_lock(&g_wal_lock);
+        g_wal_stop = 1;
+        pthread_cond_signal(&g_wal_cond);
+        pthread_mutex_unlock(&g_wal_lock);
+        pthread_join(g_wal_flush_thread, NULL);
+        g_wal_thread_started = 0;
+    }
+
+    pthread_mutex_lock(&g_wal_lock);
     if(g_wal_ring_ready){
         wal_flush();
         if(g_wal_fd >= 0) fsync(g_wal_fd);
@@ -73,6 +121,7 @@ void wal_destroy(void){
     g_wal_fd = -1;
     g_wal_pending = 0;
     g_wal_offset = 0;
+    pthread_mutex_unlock(&g_wal_lock);
 }
 
 char *file2log(const char *path){
@@ -139,34 +188,49 @@ char *get_wal(char *log_name){
 
 int wal_write(const char *log_path, const char *buf, size_t len){
     (void)log_path;
-    if(g_wal_fd < 0 || !g_wal_ring_ready || buf == NULL || len == 0)
+    if(buf == NULL || len == 0)
         return -1;
 
     rdb_write_req_t *req = calloc(1, sizeof(*req));
     if(req == NULL) return -1;
 
-    req->buf = mem_alloc(len);
+    size_t record_len = len + sizeof(uint32_t);
+    req->buf = malloc(record_len);
     if(req->buf == NULL){
         free(req);
         return -1;
     }
 
     memcpy(req->buf, buf, len);
-    req->len = len;
+    uint32_t crc = (uint32_t)crc32(0, (const Bytef *)buf, (uInt)len);
+    memcpy(req->buf + len, &crc, sizeof(crc));
+    req->len = record_len;
     req->written = 0;
+    req->system_buf = 1;
+
+    pthread_mutex_lock(&g_wal_lock);
+    if(g_wal_fd < 0 || !g_wal_ring_ready || g_wal_error){
+        pthread_mutex_unlock(&g_wal_lock);
+        free(req->buf);
+        free(req);
+        return -1;
+    }
     req->file_offset = g_wal_offset;
 
     if(submit_write(g_wal_fd, &g_wal_ring, req) != 0){
-        mem_free(req->buf);
+        pthread_mutex_unlock(&g_wal_lock);
+        free(req->buf);
         free(req);
         return -1;
     }
 
-    g_wal_offset += (off_t)len;
+    g_wal_offset += (off_t)record_len;
     g_wal_pending++;
 
+    int ret = 0;
     if(g_wal_pending == KVS_PERSIST_QUEUE_DEPTH)
-        return wal_flush();
+        ret = wal_flush();
 
-    return 0;
+    pthread_mutex_unlock(&g_wal_lock);
+    return ret;
 }

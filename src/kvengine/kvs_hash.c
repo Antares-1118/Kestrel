@@ -322,10 +322,19 @@ static int hash_replay_log(kvs_hash_t *hash, const char *path)
 		int ret = resp_decode_request((const char *)mapping + offset,
 			(size_t)st.st_size - offset, &request, &consumed);
 		if(ret != RESP_COMPLETE || consumed == 0){ resp_request_free(&request); goto cleanup; }
+		if((size_t)st.st_size - offset - consumed < sizeof(uint32_t)){
+			resp_request_free(&request);
+			goto cleanup;
+		}
+		uint32_t saved_crc;
+		memcpy(&saved_crc, (const char *)mapping + offset + consumed, sizeof(saved_crc));
+		uint32_t calc_crc = (uint32_t)crc32(0,
+			(const Bytef *)mapping + offset, (uInt)consumed);
+		if(saved_crc != calc_crc){ resp_request_free(&request); goto cleanup; }
 		ret = hash_replay_request(hash, &request);
 		resp_request_free(&request);
 		if(ret != 0) goto cleanup;
-		offset += consumed;
+		offset += consumed + sizeof(saved_crc);
 	}
 	result = 0;
 cleanup:

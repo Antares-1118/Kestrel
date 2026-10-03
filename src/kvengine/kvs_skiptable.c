@@ -379,12 +379,25 @@ static int replay_resp_log(kvs_skiptable_t *inst, const char *log_path)
             goto cleanup;
         }
 
+        if(file_len - offset - consumed < sizeof(uint32_t)){
+            resp_request_free(&request);
+            goto cleanup;
+        }
+        uint32_t saved_crc;
+        memcpy(&saved_crc, data + offset + consumed, sizeof(saved_crc));
+        uint32_t calc_crc = (uint32_t)crc32(0,
+            (const Bytef *)data + offset, (uInt)consumed);
+        if(saved_crc != calc_crc){
+            resp_request_free(&request);
+            goto cleanup;
+        }
+
         ret = replay_request(inst, &request);
         resp_request_free(&request);
 
         if(ret!=0) goto cleanup;
 
-        offset += consumed;
+        offset += consumed + sizeof(saved_crc);
     }
 
     result = 0;

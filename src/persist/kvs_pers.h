@@ -21,6 +21,7 @@ typedef struct rdb_write_req{
     size_t len;
     size_t written;
     size_t file_offset;
+    int system_buf;
 }rdb_write_req_t;
 
 

@@ -117,7 +117,8 @@ int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe){
         return -1;
     }
     if(cqe->res < 0){
-        mem_free(req->buf);
+        if(req->system_buf) free(req->buf);
+        else mem_free(req->buf);
         free(req);
         io_uring_cqe_seen(ring, cqe);
         return -1;
@@ -134,7 +135,8 @@ int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe){
         }
         return 1;
     }
-    mem_free(req->buf);
+    if(req->system_buf) free(req->buf);
+    else mem_free(req->buf);
     free(req);
     return 0;
 }
