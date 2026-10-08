@@ -1,12 +1,17 @@
 #include <stdio.h>
-#include <unistd.h>
-#include <string.h>
-
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <stdbool.h>
+#include <signal.h>
+
+static volatile sig_atomic_t sample_end = 0;
+
+static void request_end_sample(int signal_number)
+{
+    (void)signal_number;
+    sample_end = 1;
+}
 
 typedef struct {
     unsigned long start_vmsize;
@@ -44,14 +49,16 @@ bool get_proc_mem(int pid, unsigned long *vmsize, unsigned long *vmrss)
 }
 
 // 监控主函数
-void monitor_pid(int pid, MemStat *stat, int interval_ms)
+bool monitor_pid(int pid, MemStat *stat, int interval_ms)
 {
     unsigned long vs = 0, rs = 0;
     bool first = true;
     stat->peak_vmsize = 0;
     stat->peak_vmrss = 0;
 
-    while (get_proc_mem(pid, &vs, &rs)) {
+    while (!sample_end) {
+        if (!get_proc_mem(pid, &vs, &rs))
+            return false;
         if (first) {
             stat->start_vmsize = vs;
             stat->start_vmrss = rs;
@@ -62,9 +69,10 @@ void monitor_pid(int pid, MemStat *stat, int interval_ms)
 
         usleep(interval_ms * 1000);
     }
-    // 进程退出，最后一次采集的值作为终止值
-    stat->end_vmsize = vs;
-    stat->end_vmrss = rs;
+
+    if (!get_proc_mem(pid, &stat->end_vmsize, &stat->end_vmrss))
+        return false;
+    return !first;
 }
 
 int main(int argc, char** argv)
@@ -75,7 +83,18 @@ int main(int argc, char** argv)
     }
     int pid = atoi(argv[1]);
     MemStat ms = {0};
-    monitor_pid(pid, &ms, 100); // 100ms采样一次
+    struct sigaction action = {0};
+    action.sa_handler = request_end_sample;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, NULL) != 0) {
+        perror("sigaction");
+        return 1;
+    }
+
+    if (!monitor_pid(pid, &ms, 100)) {
+        fprintf(stderr, "target exited before end sampling\n");
+        return 1;
+    }
 
     printf("==== Memory Stat (KB) ====\n");
     printf("Start VmSize: %lu\n", ms.start_vmsize);
