@@ -144,6 +144,7 @@ int main(int argc, char **argv){
     char *line = NULL;
     size_t line_capacity = 0;
     int fd;
+    int read_fd;
     FILE *server;
 
     if (argc != 3) {
@@ -170,8 +171,16 @@ int main(int argc, char **argv){
         return 1;
     }
 
-    server = fdopen(dup(fd), "r");//复制与服务端连接的fd
+    read_fd = dup(fd);
+    if (read_fd < 0) {
+        perror("dup");
+        close(fd);
+        mem_destroy();
+        return 1;
+    }
+    server = fdopen(read_fd, "r");//复制与服务端连接的fd
     if (server == NULL) {
+        close(read_fd);
         close(fd);
         mem_destroy();
         return 1;

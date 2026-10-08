@@ -458,6 +458,7 @@ cleanup:
 static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
 
     if(inst==NULL||file_path==NULL) return -1;
+    int result = -1;
     //-----------------------打开文件----------------------------
     int fd = open(file_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if(fd < 0){
@@ -478,56 +479,50 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
         //1.对于每个kv数据,首先建立req结构体
         rdb_write_req_t *req = build_record(inst->table[i].key, inst->table[i].value, offset);
         if(req == NULL){
-            close(fd);
-            return -1;
+            goto save_cleanup;
         }
         //2.将堆中的结构体保存的二进制数据提交到写请求,并将结构体指针存入sqe的user_data
         if(submit_write(fd, &ring, req)!=0){
-            close(fd);
             mem_free(req->buf);
             free(req);
-            return -1;
+            goto save_cleanup;
         }
         offset += (off_t)req->len;
         pending++;
         //3.判断是否满足队列深度,如果满足,一次性提交队列深度数量的请求
         if(pending == KVS_PERSIST_QUEUE_DEPTH){
             if(io_uring_submit(&ring)<0){
-                return -1;
+                goto save_cleanup;
             }
             while(pending>0){//循环取完成项
                 struct io_uring_cqe *cqe;
                 if(io_uring_wait_cqe(&ring,&cqe)<0){//取一个完成项
-                    return -1;
+                    goto save_cleanup;
                 }
-                int result = handle_write_cqe(fd, &ring, cqe);//判断是否真正完成,如果未完成,继续提交
-                if(result == 0){
+                int write_result = handle_write_cqe(fd, &ring, cqe);//判断是否真正完成,如果未完成,继续提交
+                if(write_result == 0){
                     pending--;
-                }else if(result < 0){
-                    io_uring_cqe_seen(&ring, cqe);
-                    return -1;
+                }else if(write_result < 0){
+                    goto save_cleanup;
                 }
-                io_uring_cqe_seen(&ring, cqe);
             }
         }
     }
     if(pending > 0){
         if(io_uring_submit(&ring)<0){
-            return -1;
+            goto save_cleanup;
         }
         while(pending>0){
             struct io_uring_cqe *cqe;
             if(io_uring_wait_cqe(&ring,&cqe)<0){
-                return -1;
+                goto save_cleanup;
             }
-            int result = handle_write_cqe(fd, &ring, cqe);
-            if(result == 0){
+            int write_result = handle_write_cqe(fd, &ring, cqe);
+            if(write_result == 0){
                 pending--;
-            }else if(result < 0){
-                io_uring_cqe_seen(&ring, cqe);
-                return -1;
+            }else if(write_result < 0){
+                goto save_cleanup;
             }
-            io_uring_cqe_seen(&ring, cqe);
         }        
     }
     if (strcmp(g_config.CHECK_MODE, "all") == 0) {
@@ -547,16 +542,13 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
         if (pwrite(fd, &crc, sizeof(crc), file_len) != sizeof(crc))
             goto save_cleanup;
     }
-    fsync(fd);
-    close(fd);
-    io_uring_queue_exit(&ring);
-
-    return 0;
+    if (fsync(fd) == 0)
+        result = 0;
 
 save_cleanup:
-    close(fd);
     io_uring_queue_exit(&ring);
-    return -1;
+    close(fd);
+    return result;
 }
 
 //================================增量持久化================================

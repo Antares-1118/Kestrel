@@ -590,9 +590,12 @@ void server(void *arg) {
 	local.sin_family = AF_INET;
 	local.sin_port = htons(port);
 	local.sin_addr.s_addr = INADDR_ANY;
-	bind(fd, (struct sockaddr*)&local, sizeof(struct sockaddr_in));
-
-	listen(fd, 20);
+	if (bind(fd, (struct sockaddr*)&local, sizeof(struct sockaddr_in)) != 0 ||
+	    listen(fd, 20) != 0) {
+		perror("client server bind/listen");
+		close(fd);
+		return;
+	}
 	//printf("listen port : %d\n", port);
 
 
