@@ -84,24 +84,57 @@ for ((i = 0; i < ${#backends[@]}; i++)); do
     fi
 
     say "[TEST] 主节点已启动: pid = $pid"
-    ./tracker "$pid" >> "$result_log" 2>&1 &
-    tracker_pid=$!
-    say "[TEST] 内存追踪已启动"
+    workload_status=0
+    tracker_status=0
 
-    ./test/insert_100k "$ip" "$port" 000001 100000 \
-        >> "$result_log" 2>&1
-    insert_status=$?
+    for cycle in 1 2; do
+        echo "==== Cycle $cycle: Insert ====" >> "$result_log"
+        ./tracker "$pid" >> "$result_log" 2>&1 &
+        tracker_pid=$!
+        say "[TEST] 第${cycle}轮插入监控已启动"
+
+        ./test/insert_100k "$ip" "$port" 000001 100000 \
+            >> "$result_log" 2>&1
+        workload_status=$?
+
+        # 保持满载状态，单独固化本轮插入阶段的峰值。
+        sleep 1
+        kill -USR1 "$tracker_pid" 2>/dev/null || true
+        wait "$tracker_pid"
+        tracker_status=$?
+
+        if [[ $workload_status -ne 0 || $tracker_status -ne 0 ]]; then
+            break
+        fi
+
+        echo "==== Cycle $cycle: Delete ====" >> "$result_log"
+        ./tracker "$pid" >> "$result_log" 2>&1 &
+        tracker_pid=$!
+        say "[TEST] 第${cycle}轮删除监控已启动"
+
+        ./test/insert_100k "$ip" "$port" 000001 100000 --delete-only \
+            >> "$result_log" 2>&1
+        workload_status=$?
+
+        # 等待临时缓冲释放，单独采集本轮删除干净后的 RSS。
+        sleep 1
+        kill -USR1 "$tracker_pid" 2>/dev/null || true
+        wait "$tracker_pid"
+        tracker_status=$?
+
+        if [[ $workload_status -ne 0 || $tracker_status -ne 0 ]]; then
+            break
+        fi
+    done
 
     sudo kill "$pid" 2>/dev/null || true
     wait "$server_job_pid" 2>/dev/null || true
-    wait "$tracker_pid"
-    tracker_status=$?
 
     rm -f ./kvs_file ./kvs_file.log
 
-    if [[ $insert_status -ne 0 ]]; then
-        say "[TEST] 插入失败，请检查 $result_log 和 $server_log"
-        exit "$insert_status"
+    if [[ $workload_status -ne 0 ]]; then
+        say "[TEST] 插入/删除失败，请检查 $result_log 和 $server_log"
+        exit "$workload_status"
     fi
     if [[ $tracker_status -ne 0 ]]; then
         say "[TEST] 内存追踪失败，请检查 $result_log"
@@ -111,5 +144,5 @@ for ((i = 0; i < ${#backends[@]}; i++)); do
     say "[TEST] 测试完成: $result_log"
 done
 
-sed -i '/^[[:space:]]*MEMORY[[:space:]]*[?]=/s/=[[:space:]]*.*/?= custom/' ./Makefile
+sed -i 's/^[[:space:]]*MEMORY[[:space:]].*$/MEMORY ?= custom/' ./Makefile
 say "[TEST] 三种内存池测试全部完成"

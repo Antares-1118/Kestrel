@@ -633,6 +633,7 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
         crc = crc32(crc, buf, n);
         uint32_t _crc = (uint32_t)crc;
         ssize_t ret = pwrite(fd, &_crc, sizeof(_crc), file_len);
+        free(buf);
     }
     fsync(fd);
     close(fd);
