@@ -215,6 +215,29 @@ static int insert_testcase(int connfd, recv_buffer_t *buffer,
     return 0;
 }
 
+static int delete_testcase(int connfd, recv_buffer_t *buffer,
+                           uint64_t start, uint64_t count)
+{
+    char command[32];
+
+    for (uint64_t offset = 0; offset < count; offset++) {
+        uint64_t value = start + offset;
+
+        snprintf(command, sizeof(command), "DEL %06" PRIu64, value);
+        if (resp_insert(connfd, buffer, command) != 0) {
+            fprintf(stderr, "delete stopped at value %" PRIu64 "\n", value);
+            return -1;
+        }
+
+        if ((offset + 1) % 10000 == 0 || offset + 1 == count) {
+            printf("deleted %" PRIu64 "/%" PRIu64 "\n", offset + 1, count);
+            fflush(stdout);
+        }
+    }
+
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     int connfd;
@@ -222,12 +245,20 @@ int main(int argc, char *argv[])
     uint64_t start;
     uint64_t count;
     uint64_t port;
+    int delete_only;
     recv_buffer_t recv_buffer = {0};
 
-    if (argc != 5) {
+    if (argc != 5 && argc != 6) {
         fprintf(stderr,
-                "usage: %s <master-ip> <master-port> <start> <count>\n",
+                "usage: %s <master-ip> <master-port> <start> <count>"
+                " [--delete-only]\n",
                 argv[0]);
+        return -1;
+    }
+
+    delete_only = argc == 6 && strcmp(argv[5], "--delete-only") == 0;
+    if (argc == 6 && !delete_only) {
+        fprintf(stderr, "unknown option: %s\n", argv[5]);
         return -1;
     }
 
@@ -263,9 +294,12 @@ int main(int argc, char *argv[])
         return -1;
     }
 
-    ret = insert_testcase(connfd, &recv_buffer, start, count);
+    if (delete_only)
+        ret = delete_testcase(connfd, &recv_buffer, start, count);
+    else
+        ret = insert_testcase(connfd, &recv_buffer, start, count);
 
-    if (ret == 0) {
+    if (ret == 0 && !delete_only) {
         /* 插入完成后执行一次全量保存。 */
         if (resp_insert(connfd, &recv_buffer, "SAVE") != 0) {
             fprintf(stderr, "SAVE request failed\n");
@@ -279,6 +313,7 @@ int main(int argc, char *argv[])
     mem_destroy();
 
     if (ret == 0)
-        printf("finished sending %" PRIu64 " records\n", count);
+        printf("finished %s %" PRIu64 " records\n",
+               delete_only ? "deleting" : "sending", count);
     return ret;
 }
