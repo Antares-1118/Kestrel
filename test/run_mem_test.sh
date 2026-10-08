@@ -6,6 +6,7 @@ script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(cd -- "$script_dir/.." && pwd)
 log_dir="$script_dir/log"
 backends=(custom system jemalloc)
+cycles=${MEM_TEST_CYCLES:-10}
 
 say() {
     printf '\r%s\r\n' "$*"
@@ -87,7 +88,7 @@ for ((i = 0; i < ${#backends[@]}; i++)); do
     workload_status=0
     tracker_status=0
 
-    for cycle in 1 2; do
+    for ((cycle = 1; cycle <= cycles; cycle++)); do
         echo "==== Cycle $cycle: Insert ====" >> "$result_log"
         ./tracker "$pid" >> "$result_log" 2>&1 &
         tracker_pid=$!
