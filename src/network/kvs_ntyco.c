@@ -11,6 +11,7 @@
 #include "../RESP2/kvs_resp.h"
 #include "../config.h"
 #include <infiniband/verbs.h>
+#include <netinet/tcp.h>
 #include <rdma/rdma_cma.h>
 #include <pthread.h>
 #include "kvs_sync.h"
@@ -25,6 +26,7 @@
 #define QP_DEPTH 16
 #define CQ_DEPTH 16
 #define REPL_TCP_PORT 2003
+#define CLIENT_READ_BUFFER_SIZE 8192
 
 typedef struct{
 	char *buf;
@@ -496,11 +498,13 @@ void server_reader(void *arg) {
 	int is_replication = reader_arg->is_replication;
 	mem_free(reader_arg);
 	recv_buf_t recv_buf;
+	recv_buf_t response_buf;
 	recv_buf_init(&recv_buf);
+	recv_buf_init(&response_buf);
 	int connection_error = 0;
 
 	while (!connection_error) {//接收请求字节流并扩容缓冲区
-		char tmp_buf[1024];
+		char tmp_buf[CLIENT_READ_BUFFER_SIZE];
 		int ret = recv(fd, tmp_buf, sizeof(tmp_buf), 0);
 		if (ret <= 0)
 			break;
@@ -525,7 +529,9 @@ void server_reader(void *arg) {
 			if (status == RESP_INVALID) {
 				//协议错误后关闭连接,避免在失去帧边界的字节流上继续解析。
 				static const char error[] = "-ERR protocol error\r\n";
-				send_all(fd, error, sizeof(error) - 1);
+				if (recv_buf_append(&response_buf, error,
+				                    sizeof(error) - 1) <= 0)
+					connection_error = 1;
 				resp_request_free(&request);
 				connection_error = 1;
 				break;
@@ -538,10 +544,11 @@ void server_reader(void *arg) {
 
 			if(strcmp(g_config.ROLE, "SLAVE")==0){
 			//从节点拒绝客户端写请求,但允许主节点复制流写入。
-				if (!is_replication && !is_read_command(&request)) {
-					static const char readonly[] = "-READONLY replica\r\n";
-					if (send_all(fd, readonly, sizeof(readonly) - 1) != 0)
-						connection_error = 1;
+					if (!is_replication && !is_read_command(&request)) {
+						static const char readonly[] = "-READONLY replica\r\n";
+						if (recv_buf_append(&response_buf, readonly,
+						                    sizeof(readonly) - 1) <= 0)
+							connection_error = 1;
 					recv_buf_consume(&recv_buf, consumed);
 					resp_request_free(&request);
 					if (connection_error)
@@ -558,10 +565,11 @@ void server_reader(void *arg) {
 			if (response_len < 0 || response == NULL) {
 				connection_error = 1;
 			} else if (!is_replication &&
-			           send_all(fd, response, (size_t)response_len) != 0) {
+			           recv_buf_append(&response_buf, response,
+			                           response_len) <= 0) {
 				/* 2000 端口上的普通客户端仍然需要命令响应。
 				 * 2003 端口是主节点到从节点的单向复制流，不发送 +OK，
-				 * 避免主节点不接收响应时塞满从节点的 TCP 发送缓冲区。 */
+				 * 普通客户端响应先拼接，当前接收批次处理完后统一发送。 */
 				connection_error = 1;
 			}
 
@@ -573,10 +581,18 @@ void server_reader(void *arg) {
 			if (connection_error)
 				break;
 		}
+
+		if (response_buf.len > 0) {
+			if (send_all(fd, response_buf.buf,
+			             (size_t)response_buf.len) != 0)
+				connection_error = 1;
+			response_buf.len = 0;
+		}
 	}
 
 	close(fd);
 	recv_buf_free(&recv_buf);
+	recv_buf_free(&response_buf);
 }
 
 void server(void *arg) {
@@ -604,6 +620,13 @@ void server(void *arg) {
 		int cli_fd = accept(fd, (struct sockaddr*)&remote, &len);
 		if (cli_fd < 0)
 			continue;
+		int enabled = 1;
+		if (setsockopt(cli_fd, IPPROTO_TCP, TCP_NODELAY,
+		               &enabled, sizeof(enabled)) != 0) {
+			perror("client TCP_NODELAY");
+			close(cli_fd);
+			continue;
+		}
 
 		//每个客户端连接由独立协程持续处理请求流。
 		reader_arg_t *reader_arg = mem_alloc(sizeof(*reader_arg));
