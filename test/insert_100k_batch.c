@@ -1,20 +1,17 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <inttypes.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #include "../src/kvstore.h"
 #include "../src/RESP2/kvs_resp.h"
-
-/* 修改此宏即可调整每次拼接并一次性发送的命令数。 */
-#define BATCH_COMMAND_COUNT 100
 
 #define RESPONSE_BUFFER_SIZE 8192
 #define RESPONSE_LINE_SIZE   1024
@@ -37,13 +34,6 @@ typedef struct {
     size_t length;
 } recv_buffer_t;
 
-typedef struct {
-    int fd;
-    uint64_t start;
-    uint64_t count;
-    int status;
-} receiver_context_t;
-
 static int parse_uint64(const char *text, uint64_t *value)
 {
     char *end = NULL;
@@ -61,9 +51,20 @@ static int parse_uint64(const char *text, uint64_t *value)
     return 0;
 }
 
+static int valid_batch_size(uint64_t batch_size)
+{
+    return batch_size == UINT64_C(1) ||
+           batch_size == UINT64_C(10) ||
+           batch_size == UINT64_C(20) ||
+           batch_size == UINT64_C(40) ||
+           batch_size == UINT64_C(80) ||
+           batch_size == UINT64_C(160);
+}
+
 static int connect_tcp_server(const char *ip, unsigned short port)
 {
     struct sockaddr_in address = {0};
+    int enabled = 1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
 
     if (fd < 0)
@@ -78,6 +79,12 @@ static int connect_tcp_server(const char *ip, unsigned short port)
     }
     if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
         perror("connect failed");
+        close(fd);
+        return -1;
+    }
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
+                   &enabled, sizeof(enabled)) != 0) {
+        perror("setsockopt TCP_NODELAY failed");
         close(fd);
         return -1;
     }
@@ -213,25 +220,6 @@ static int check_simple_response(int fd, recv_buffer_t *buffer,
     return 0;
 }
 
-static void *response_receiver(void *argument)
-{
-    receiver_context_t *context = argument;
-    recv_buffer_t recv_buffer = {0};
-
-    context->status = -1;
-    for (uint64_t offset = 0; offset < context->count; offset++) {
-        if (check_simple_response(context->fd, &recv_buffer,
-                                  context->start + offset) != 0) {
-            /* 唤醒可能阻塞在 send() 中的主线程。 */
-            shutdown(context->fd, SHUT_RDWR);
-            return NULL;
-        }
-    }
-
-    context->status = 0;
-    return NULL;
-}
-
 static int append_set_request(send_buffer_t *buffer, uint64_t value)
 {
     resp_request_t request = {0};
@@ -258,52 +246,43 @@ cleanup:
     return ret;
 }
 
-static int insert_batch_testcase(int fd, uint64_t start, uint64_t count)
+static int insert_batch_testcase(int fd, uint64_t start, uint64_t count,
+                                 uint64_t commands_per_send)
 {
     send_buffer_t send_buffer = {0};
-    receiver_context_t receiver_context = {
-        .fd = fd,
-        .start = start,
-        .count = count,
-        .status = -1,
-    };
-    pthread_t receiver_thread;
+    recv_buffer_t recv_buffer = {0};
     struct timeval begin;
     struct timeval end;
     uint64_t completed = 0;
-    int receiver_started = 0;
     int ret = -1;
-    int thread_ret;
 
     gettimeofday(&begin, NULL);
-
-    thread_ret = pthread_create(&receiver_thread, NULL, response_receiver,
-                                &receiver_context);
-    if (thread_ret != 0) {
-        fprintf(stderr, "failed to create response receiver: %s\n",
-                strerror(thread_ret));
-        goto cleanup;
-    }
-    receiver_started = 1;
 
     while (completed < count) {
         uint64_t batch_count = count - completed;
 
-        if (batch_count > BATCH_COMMAND_COUNT)
-            batch_count = BATCH_COMMAND_COUNT;
+        if (batch_count > commands_per_send)
+            batch_count = commands_per_send;
         send_buffer.length = 0;
 
         for (uint64_t i = 0; i < batch_count; i++) {
             if (append_set_request(&send_buffer, start + completed + i) != 0) {
                 fprintf(stderr, "failed to encode value %" PRIu64 "\n",
                         start + completed + i);
-                goto stop_receiver;
+                goto cleanup;
             }
         }
 
         /* 本批所有 RESP 命令只通过这一次 send_all 发送。 */
         if (send_all(fd, send_buffer.data, send_buffer.length) != 0)
-            goto stop_receiver;
+            goto cleanup;
+
+        /* 收齐并校验本批响应后，才发送下一批命令。 */
+        for (uint64_t i = 0; i < batch_count; i++) {
+            if (check_simple_response(fd, &recv_buffer,
+                                      start + completed + i) != 0)
+                goto cleanup;
+        }
 
         completed += batch_count;
         if (completed % 10000 == 0 || completed == count) {
@@ -312,16 +291,6 @@ static int insert_batch_testcase(int fd, uint64_t start, uint64_t count)
         }
     }
 
-    thread_ret = pthread_join(receiver_thread, NULL);
-    receiver_started = 0;
-    if (thread_ret != 0) {
-        fprintf(stderr, "failed to join response receiver: %s\n",
-                strerror(thread_ret));
-        goto cleanup;
-    }
-    if (receiver_context.status != 0)
-        goto cleanup;
-
     gettimeofday(&end, NULL);
     {
         long time_used = TIME_SUB_MS(end, begin);
@@ -329,23 +298,14 @@ static int insert_batch_testcase(int fd, uint64_t start, uint64_t count)
         if (time_used <= 0)
             time_used = 1;
         printf("batch insert start=%" PRIu64 ", count=%" PRIu64
-               ", commands/send=%d, time used=%ld ms, qps=%" PRIu64 "\n",
-               start, count, BATCH_COMMAND_COUNT, time_used,
+               ", commands/send=%" PRIu64
+               ", time used=%ld ms, qps=%" PRIu64 "\n",
+               start, count, commands_per_send, time_used,
                count * 1000 / (uint64_t)time_used);
     }
     ret = 0;
-    goto cleanup;
-
-stop_receiver:
-    shutdown(fd, SHUT_RDWR);
 
 cleanup:
-    if (receiver_started) {
-        thread_ret = pthread_join(receiver_thread, NULL);
-        if (thread_ret != 0)
-            fprintf(stderr, "failed to join response receiver: %s\n",
-                    strerror(thread_ret));
-    }
     free(send_buffer.data);
     return ret;
 }
@@ -355,17 +315,16 @@ int main(int argc, char **argv)
     uint64_t start;
     uint64_t count;
     uint64_t port;
+    uint64_t batch_size;
     int fd;
     int ret;
 
-    if (argc != 5) {
+    if (argc != 6) {
         fprintf(stderr,
-                "usage: %s <master-ip> <master-port> <start> <count>\n",
+                "usage: %s <master-ip> <master-port> <start> <count> "
+                "<batch-size>\n",
                 argv[0]);
-        return 1;
-    }
-    if (BATCH_COMMAND_COUNT <= 0) {
-        fprintf(stderr, "BATCH_COMMAND_COUNT must be greater than zero\n");
+        fprintf(stderr, "batch-size: 1, 10, 20, 40, 80 or 160\n");
         return 1;
     }
     if (parse_uint64(argv[2], &port) != 0 || port == 0 || port > 65535) {
@@ -378,6 +337,12 @@ int main(int argc, char **argv)
     }
     if (parse_uint64(argv[4], &count) != 0 || count == 0) {
         fprintf(stderr, "invalid insert count: %s\n", argv[4]);
+        return 1;
+    }
+    if (parse_uint64(argv[5], &batch_size) != 0 ||
+        !valid_batch_size(batch_size)) {
+        fprintf(stderr, "invalid batch size: %s\n", argv[5]);
+        fprintf(stderr, "batch-size: 1, 10, 20, 40, 80 or 160\n");
         return 1;
     }
     if (start > UINT64_MAX - (count - 1)) {
@@ -396,7 +361,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    ret = insert_batch_testcase(fd, start, count);
+    ret = insert_batch_testcase(fd, start, count, batch_size);
 
     close(fd);
     mem_destroy();
