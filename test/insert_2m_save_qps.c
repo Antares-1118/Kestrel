@@ -1,14 +1,16 @@
 #define INSERT_100K_NO_MAIN
 #include "insert_100k.c"
 
-#define TOTAL_INSERT_COUNT UINT64_C(1000000)
+#define TIME_SUB_US(tv1, tv2) \
+    (((tv1).tv_sec - (tv2).tv_sec) * 1000000L + \
+     ((tv1).tv_usec - (tv2).tv_usec))
 
-static int valid_save_interval(uint64_t interval)
+static int valid_record_count(uint64_t count)
 {
-    return interval == UINT64_C(1000000) ||
-           interval == UINT64_C(100000) ||
-           interval == UINT64_C(10000) ||
-           interval == UINT64_C(1000);
+    return count == UINT64_C(1000000) ||
+           count == UINT64_C(100000) ||
+           count == UINT64_C(10000) ||
+           count == UINT64_C(1000);
 }
 
 int main(int argc, char *argv[])
@@ -17,16 +19,16 @@ int main(int argc, char *argv[])
     struct timeval tv_begin;
     struct timeval tv_end;
     uint64_t port;
-    uint64_t save_interval;
-    uint64_t save_count = 0;
-    long time_used;
+    uint64_t record_count;
+    uint64_t save_qps;
+    long save_time_us;
     int connfd;
     int ret = -1;
 
     if (argc != 4) {
         fprintf(stderr, "usage: %s <master-ip> <master-port> "
-                        "<save-interval>\n", argv[0]);
-        fprintf(stderr, "save-interval: 1000000, 100000, 10000 or 1000\n");
+                        "<record-count>\n", argv[0]);
+        fprintf(stderr, "record-count: 1000000, 100000, 10000 or 1000\n");
         return -1;
     }
 
@@ -34,9 +36,9 @@ int main(int argc, char *argv[])
         fprintf(stderr, "invalid master port: %s\n", argv[2]);
         return -1;
     }
-    if (parse_uint64(argv[3], &save_interval) != 0 ||
-        !valid_save_interval(save_interval)) {
-        fprintf(stderr, "invalid save interval: %s\n", argv[3]);
+    if (parse_uint64(argv[3], &record_count) != 0 ||
+        !valid_record_count(record_count)) {
+        fprintf(stderr, "invalid record count: %s\n", argv[3]);
         return -1;
     }
 
@@ -47,8 +49,7 @@ int main(int argc, char *argv[])
     if (connfd < 0)
         goto out_mem;
 
-    gettimeofday(&tv_begin, NULL);
-    for (uint64_t value = 1; value <= TOTAL_INSERT_COUNT; value++) {
+    for (uint64_t value = 1; value <= record_count; value++) {
         char command[64];
 
         snprintf(command, sizeof(command), "SET %06" PRIu64
@@ -57,30 +58,24 @@ int main(int argc, char *argv[])
             fprintf(stderr, "insert stopped at value %" PRIu64 "\n", value);
             goto out_socket;
         }
+    }
 
-        if (value % save_interval == 0) {
-            if (resp_insert(connfd, &recv_buffer, "SAVE") != 0) {
-                fprintf(stderr, "SAVE failed after %" PRIu64 " inserts\n",
-                        value);
-                goto out_socket;
-            }
-            save_count++;
-            printf("inserted %" PRIu64 "/%" PRIu64
-                   ", SAVE %" PRIu64 " finished\n",
-                   value, TOTAL_INSERT_COUNT, save_count);
-            fflush(stdout);
-        }
+    gettimeofday(&tv_begin, NULL);
+    if (resp_insert(connfd, &recv_buffer, "SAVE") != 0) {
+        fprintf(stderr, "SAVE failed after %" PRIu64 " inserts\n",
+                record_count);
+        goto out_socket;
     }
     gettimeofday(&tv_end, NULL);
 
-    time_used = TIME_SUB_MS(tv_end, tv_begin);
-    if (time_used <= 0)
-        time_used = 1;
+    save_time_us = TIME_SUB_US(tv_end, tv_begin);
+    if (save_time_us <= 0)
+        save_time_us = 1;
+    save_qps = record_count * UINT64_C(1000000) /
+               (uint64_t)save_time_us;
 
-    printf("total=%" PRIu64 ", save interval=%" PRIu64
-           ", save count=%" PRIu64 ", time used=%ld ms, qps=%" PRIu64 "\n",
-           TOTAL_INSERT_COUNT, save_interval, save_count, time_used,
-           TOTAL_INSERT_COUNT * UINT64_C(1000) / (uint64_t)time_used);
+    printf("records=%" PRIu64 ", save time=%ld us, save_qps=%" PRIu64 "\n",
+           record_count, save_time_us, save_qps);
     ret = 0;
 
 out_socket:
