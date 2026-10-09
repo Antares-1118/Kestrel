@@ -12,6 +12,18 @@ say() {
     printf '\r%s\r\n' "$*"
 }
 
+read_proc_mem() {
+    awk '
+        /^VmSize:/ { vmsize = $2 }
+        /^VmRSS:/  { vmrss = $2 }
+        END {
+            if (vmsize == "" || vmrss == "")
+                exit 1
+            print vmsize, vmrss
+        }
+    ' "/proc/$1/status"
+}
+
 cd "$project_dir" || exit 1
 mkdir -p "$log_dir"
 stty opost onlcr < /dev/tty 2>/dev/null || true
@@ -84,15 +96,23 @@ for ((i = 0; i < ${#backends[@]}; i++)); do
         exit 1
     fi
 
-    say "[TEST] 主节点已启动: pid = $pid"
+    say "[TEST] 主节点已启动: pid = $pid，等待 1 秒后开始测试"
+    sleep 1
     workload_status=0
     tracker_status=0
 
     for ((cycle = 1; cycle <= cycles; cycle++)); do
         echo "==== Cycle $cycle: Insert ====" >> "$result_log"
-        ./tracker "$pid" >> "$result_log" 2>&1 &
+        if ! read -r baseline_vmsize baseline_vmrss \
+            < <(read_proc_mem "$pid"); then
+            say "[TEST] 无法读取主节点插入前的内存基线"
+            tracker_status=1
+            break
+        fi
+        ./tracker "$pid" "$baseline_vmsize" "$baseline_vmrss" \
+            >> "$result_log" 2>&1 &
         tracker_pid=$!
-        say "[TEST] 第${cycle}轮插入监控已启动"
+        say "[TEST] 第${cycle}轮插入基线: VmSize=${baseline_vmsize} KB, VmRSS=${baseline_vmrss} KB"
 
         ./test/insert_100k "$ip" "$port" 000001 100000 \
             >> "$result_log" 2>&1
@@ -109,9 +129,16 @@ for ((i = 0; i < ${#backends[@]}; i++)); do
         fi
 
         echo "==== Cycle $cycle: Delete ====" >> "$result_log"
-        ./tracker "$pid" >> "$result_log" 2>&1 &
+        if ! read -r baseline_vmsize baseline_vmrss \
+            < <(read_proc_mem "$pid"); then
+            say "[TEST] 无法读取主节点删除前的内存基线"
+            tracker_status=1
+            break
+        fi
+        ./tracker "$pid" "$baseline_vmsize" "$baseline_vmrss" \
+            >> "$result_log" 2>&1 &
         tracker_pid=$!
-        say "[TEST] 第${cycle}轮删除监控已启动"
+        say "[TEST] 第${cycle}轮删除基线: VmSize=${baseline_vmsize} KB, VmRSS=${baseline_vmrss} KB"
 
         ./test/insert_100k "$ip" "$port" 000001 100000 --delete-only \
             >> "$result_log" 2>&1
