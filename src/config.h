@@ -12,6 +12,7 @@ typedef struct{
     char PERSISTENCE_MODE[8];
     char ENGINE[16];
     char CHECK_MODE[8];
+    char REPLICATION_MODE[16];
     
 }AppConfig;
 
@@ -21,4 +22,3 @@ int config_load(const char *filename, AppConfig *config);
 void config_init(AppConfig *config);
 
 #endif
-

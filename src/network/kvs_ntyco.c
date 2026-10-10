@@ -336,33 +336,32 @@ typedef struct repl_message {//同步副本结构体
 	struct repl_message *next;
 } repl_message_t;
 
-//eBPF map fd 在首次同步生成快照前发布。execute_request() 运行在线程/协程侧，发送循环运行在后台线程，因此 fd 使用原子变量，消息链表使用互斥锁和条件变量保护。
+//捕获开关在首次同步生成快照前发布。execute_request() 运行在线程/协程侧，发送循环运行在后台线程，因此状态使用原子变量，消息链表使用互斥锁和条件变量保护。
 
 static _Atomic int repl_write_marks_fd = -1;//原子变量,存放ebpf的write_marks映射文件描述符
+static _Atomic int repl_network_capture_enabled;//NETWORK模式下控制应用层直接捕获
 static pthread_mutex_t repl_queue_mutex = PTHREAD_MUTEX_INITIALIZER;//互斥锁,保护复制消息链表的并发读写
 static pthread_cond_t repl_queue_cond = PTHREAD_COND_INITIALIZER;//条件变量
 static repl_message_t *repl_queue_head;//副本消息头指针,用于快速取出
 static repl_message_t *repl_queue_tail;//副本消息尾指针,用于快速插入
 
-
-//在 execute_request() 函数体入口调用, uprobe 先于函数体执行，所以 map 中应该已经存在本线程的写命令标记。地址必须与当前 request 完全一致，避免线程 ID 复用或旧标记造成误复制。
-void repl_capture_request(resp_request_t *request)//根据pid寻找repl_bpf.c已注册请求地址,对比当前处理的请求地址是否一致,并拷贝到复制队列
+static int is_replication_write_request(resp_request_t *request)
 {
-	struct repl_write_mark mark = {0};
-	repl_message_t *message;
-	uint64_t pid_tgid;
-	int map_fd = atomic_load_explicit(&repl_write_marks_fd, memory_order_acquire);//保证并发下原子读取
+	if (request == NULL || request->argv == NULL || request->argc < 2 ||
+	    request->argv[0] == NULL)
+		return 0;
 
-	if (map_fd < 0 || request == NULL)
-		return;
-	pid_tgid = ((uint64_t)(uint32_t)getpid() << 32) |
-	            (uint32_t)syscall(SYS_gettid);
-	if (bpf_map_lookup_elem(map_fd, &pid_tgid, &mark) != 0)//eBPF 辅助函数,按pid_tgid查找 bpf_map,找到返回repl_write_mark指针
-		return;
-	//标记只允许消费一次,无论地址检查和后续内存分配是否成功
-	(void)bpf_map_delete_elem(map_fd, &pid_tgid);
-	if (mark.request_addr != (uint64_t)(uintptr_t)request)
-		return;
+	if (strcmp(request->argv[0], "DEL") == 0)
+		return request->argc == 2;
+	if (strcmp(request->argv[0], "SET") == 0 ||
+	    strcmp(request->argv[0], "MOD") == 0)
+		return request->argc == 3;
+	return 0;
+}
+
+static void repl_queue_push(resp_request_t *request)
+{
+	repl_message_t *message;
 
 	message = mem_alloc(sizeof(*message));
 	if (message == NULL)
@@ -383,6 +382,34 @@ void repl_capture_request(resp_request_t *request)//根据pid寻找repl_bpf.c已
 	repl_queue_tail = message;
 	pthread_cond_signal(&repl_queue_cond);
 	pthread_mutex_unlock(&repl_queue_mutex);
+}
+
+//在 execute_request() 函数体入口调用。NETWORK 模式直接识别写命令，EBPF 模式消费 uprobe 留下的标记。
+void repl_capture_request(resp_request_t *request)
+{
+	struct repl_write_mark mark = {0};
+	uint64_t pid_tgid;
+	int map_fd = atomic_load_explicit(&repl_write_marks_fd, memory_order_acquire);//保证并发下原子读取
+
+	if (request == NULL)
+		return;
+	if (atomic_load_explicit(&repl_network_capture_enabled,
+	                         memory_order_acquire)) {
+		if (is_replication_write_request(request))
+			repl_queue_push(request);
+		return;
+	}
+	if (map_fd < 0)
+		return;
+	pid_tgid = ((uint64_t)(uint32_t)getpid() << 32) |
+	            (uint32_t)syscall(SYS_gettid);
+	if (bpf_map_lookup_elem(map_fd, &pid_tgid, &mark) != 0)//eBPF 辅助函数,按pid_tgid查找 bpf_map,找到返回repl_write_mark指针
+		return;
+	//标记只允许消费一次,无论地址检查和后续内存分配是否成功
+	(void)bpf_map_delete_elem(map_fd, &pid_tgid);
+	if (mark.request_addr != (uint64_t)(uintptr_t)request)
+		return;
+	repl_queue_push(request);
 }
 
 static repl_message_t *repl_queue_pop(void)//出队函数
@@ -423,10 +450,12 @@ static void repl_queue_clear(void)
 	}
 }
 
-static void stop_ebpf_forwarder(repl_forwarder_t *forwarder)
+static void stop_repl_forwarder(repl_forwarder_t *forwarder)
 {
 	if (forwarder == NULL)
 		return;
+	atomic_store_explicit(&repl_network_capture_enabled, 0,
+	                      memory_order_release);
 	atomic_store_explicit(&repl_write_marks_fd, -1, memory_order_release);
 	if (forwarder->link != NULL)
 		bpf_link__destroy(forwarder->link);
@@ -439,9 +468,9 @@ static void stop_ebpf_forwarder(repl_forwarder_t *forwarder)
 	forwarder->forward_fd = -1;
 }
 
-/* 在生成快照前建立增量连接并挂载 eBPF。此阶段只捕获并入队，
- * 不消费队列，保证首次同步期间的写命令留在内存中。 */
-static int start_ebpf_forwarder(const char *slave_ip,
+/* 在生成快照前建立增量连接。NETWORK 模式直接开启应用层捕获，
+ * EBPF 模式继续加载 uprobe；两种模式在首次同步结束前都只入队。 */
+static int start_repl_forwarder(const char *slave_ip,
 				repl_forwarder_t *forwarder)
 {
 	const char *exe_path = "/proc/self/exe";
@@ -474,6 +503,17 @@ static int start_ebpf_forwarder(const char *slave_ip,
 	}
 	if (forwarder->forward_fd < 0) {
 		perror("连接从节点增量端口");
+		goto error;
+	}
+
+	if (strcmp(g_config.REPLICATION_MODE, "NETWORK") == 0) {
+		atomic_store_explicit(&repl_network_capture_enabled, 1,
+		                      memory_order_release);
+		return 0;
+	}
+	if (strcmp(g_config.REPLICATION_MODE, "EBPF") != 0) {
+		fprintf(stderr, "无效的 REPLICATION_MODE: %s\n",
+		        g_config.REPLICATION_MODE);
 		goto error;
 	}
 	
@@ -512,12 +552,12 @@ static int start_ebpf_forwarder(const char *slave_ip,
 	return 0;
 
 error:
-	stop_ebpf_forwarder(forwarder);
+	stop_repl_forwarder(forwarder);
 	return -1;
 }
 
 //首次同步 ACK 后消费同步期间的缓存，并继续转发后续实时增量。
-static void run_ebpf_forwarder(repl_forwarder_t *forwarder)
+static void run_repl_forwarder(repl_forwarder_t *forwarder)
 {
 	while (1) {
 		repl_message_t *message = repl_queue_pop();
@@ -812,8 +852,8 @@ void m_sync_server(void *arg)
 		if (peer == NULL || peer->sa_family != AF_INET ||
 		    inet_ntop(AF_INET, &((struct sockaddr_in *)peer)->sin_addr,
 		              slave_ip, sizeof(slave_ip)) == NULL ||
-		    start_ebpf_forwarder(slave_ip, &forwarder) != 0) {
-			fprintf(stderr, "主节点: eBPF 增量捕获启动失败\n");
+		    start_repl_forwarder(slave_ip, &forwarder) != 0) {
+			fprintf(stderr, "主节点: 增量捕获启动失败\n");
 			goto sync_cleanup;
 		}
 		forwarder_started = 1;
@@ -874,8 +914,8 @@ void m_sync_server(void *arg)
 	}
 
 	//首次同步完成，现在开始发送同步期间缓存的命令，随后持续实时转发。
-	run_ebpf_forwarder(&forwarder);
-	stop_ebpf_forwarder(&forwarder);
+	run_repl_forwarder(&forwarder);
+	stop_repl_forwarder(&forwarder);
 	forwarder_started = 0;
 
 snapshot_cleanup:
@@ -885,7 +925,7 @@ snapshot_cleanup:
 	}
 sync_cleanup:
 	if (forwarder_started) {
-		stop_ebpf_forwarder(&forwarder);
+		stop_repl_forwarder(&forwarder);
 		repl_queue_clear();
 		forwarder_started = 0;
 	}
