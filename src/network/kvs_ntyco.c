@@ -336,7 +336,7 @@ typedef struct repl_message {//同步副本结构体
 	struct repl_message *next;
 } repl_message_t;
 
-//eBPF map fd 只在主节点完成首次同步并加载探针后有效。execute_request() 运行在线程/协程侧，发送循环运行在后台线程，因此 fd 使用原子变量，消息链表使用互斥锁和条件变量保护。
+//eBPF map fd 在首次同步生成快照前发布。execute_request() 运行在线程/协程侧，发送循环运行在后台线程，因此 fd 使用原子变量，消息链表使用互斥锁和条件变量保护。
 
 static _Atomic int repl_write_marks_fd = -1;//原子变量,存放ebpf的write_marks映射文件描述符
 static pthread_mutex_t repl_queue_mutex = PTHREAD_MUTEX_INITIALIZER;//互斥锁,保护复制消息链表的并发读写
@@ -399,72 +399,130 @@ static repl_message_t *repl_queue_pop(void)//出队函数
 	return message;
 }
 
-//加载 BPF、挂载当前进程的 execute_request(),然后持续消费事件. 本函数运行在主节点后台线程中,因此 kvstore 仍只有一个 main
-static void run_ebpf_forwarder(const char *slave_ip){
+typedef struct {
+	struct bpf_object *object;
+	struct bpf_link *link;
+	int forward_fd;
+} repl_forwarder_t;
 
+static void repl_queue_clear(void)
+{
+	repl_message_t *message;
+
+	pthread_mutex_lock(&repl_queue_mutex);
+	message = repl_queue_head;
+	repl_queue_head = NULL;
+	repl_queue_tail = NULL;
+	pthread_mutex_unlock(&repl_queue_mutex);
+
+	while (message != NULL) {
+		repl_message_t *next = message->next;
+		mem_free(message->data);
+		mem_free(message);
+		message = next;
+	}
+}
+
+static void stop_ebpf_forwarder(repl_forwarder_t *forwarder)
+{
+	if (forwarder == NULL)
+		return;
+	atomic_store_explicit(&repl_write_marks_fd, -1, memory_order_release);
+	if (forwarder->link != NULL)
+		bpf_link__destroy(forwarder->link);
+	if (forwarder->object != NULL)
+		bpf_object__close(forwarder->object);
+	if (forwarder->forward_fd >= 0)
+		close(forwarder->forward_fd);
+	forwarder->link = NULL;
+	forwarder->object = NULL;
+	forwarder->forward_fd = -1;
+}
+
+/* 在生成快照前建立增量连接并挂载 eBPF。此阶段只捕获并入队，
+ * 不消费队列，保证首次同步期间的写命令留在内存中。 */
+static int start_ebpf_forwarder(const char *slave_ip,
+				repl_forwarder_t *forwarder)
+{
 	const char *exe_path = "/proc/self/exe";
-	struct bpf_object *object = NULL;
 	struct bpf_program *program;
-	struct bpf_link *link = NULL;
 	struct bpf_uprobe_opts options = {0};
 	struct sockaddr_in address = {0};
-	int forward_fd = -1;
 	long offset;
 	int marks_fd = -1;
+
+	if (forwarder == NULL)
+		return -1;
+	memset(forwarder, 0, sizeof(*forwarder));
+	forwarder->forward_fd = -1;
 
 	address.sin_family = AF_INET;
 	address.sin_port = htons(g_config.m2s_port);
 	if (inet_pton(AF_INET, slave_ip, &address.sin_addr) != 1)
-		goto cleanup;
+		goto error;
 	//从节点的 RDMA 线程和 2003 监听协程并发启动，监听端口可能稍晚准备好，因此做少量重试，避免首次同步成功后连接失败。
 	for (int retry = 0; retry < 30; retry++) {
-		forward_fd = socket(AF_INET, SOCK_STREAM, 0);
-		if (forward_fd >= 0 &&
-		    connect(forward_fd, (struct sockaddr *)&address, sizeof(address)) == 0)
+		forwarder->forward_fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (forwarder->forward_fd >= 0 &&
+		    connect(forwarder->forward_fd, (struct sockaddr *)&address,
+		            sizeof(address)) == 0)
 			break;
-		if (forward_fd >= 0) 
-			close(forward_fd);
-		forward_fd = -1;
+		if (forwarder->forward_fd >= 0)
+			close(forwarder->forward_fd);
+		forwarder->forward_fd = -1;
 		usleep(100000);
 	}
-	if (forward_fd < 0) {
+	if (forwarder->forward_fd < 0) {
 		perror("连接从节点增量端口");
-		goto cleanup;
+		goto error;
 	}
 	
-	object = bpf_object__open_file("src/ebpf/repl_bpf.o", NULL);
-	if (libbpf_get_error(object)) {
-		object = NULL;
+	forwarder->object = bpf_object__open_file("src/ebpf/repl_bpf.o", NULL);
+	if (libbpf_get_error(forwarder->object)) {
+		forwarder->object = NULL;
 		fprintf(stderr, "打开 src/ebpf/repl_bpf.o 失败\n");
-		goto cleanup;
+		goto error;
 	}
-	if (bpf_object__load(object) != 0) {
+	if (bpf_object__load(forwarder->object) != 0) {
 		fprintf(stderr, "加载 eBPF 失败，请使用 root 或授予 BPF 权限\n");
-		goto cleanup;
+		goto error;
 	}
-	program = bpf_object__find_program_by_name(object, "capture_write_command");
-	marks_fd = bpf_object__find_map_fd_by_name(object, "write_marks");
+	program = bpf_object__find_program_by_name(forwarder->object,
+	                                           "capture_write_command");
+	marks_fd = bpf_object__find_map_fd_by_name(forwarder->object,
+	                                            "write_marks");
 	offset = find_function_offset(exe_path, "execute_request");
 	if (program == NULL || marks_fd < 0 || offset < 0) {
 		fprintf(stderr, "找不到 execute_request 符号或 write_marks map\n");
-		goto cleanup;
+		goto error;
 	}
-	//先公开map fd,再挂载探针. 探针尚未挂载时查询只会返回不存在;反过来会产生探针已经写入、用户态却尚不能消费标记的窗口
-	atomic_store_explicit(&repl_write_marks_fd, marks_fd, memory_order_release);
 	options.sz = sizeof(options);
 	options.retprobe = false;
-	link = bpf_program__attach_uprobe_opts(program, getpid(), exe_path,
-	                                        (size_t)offset, &options);
-	if (libbpf_get_error(link)) {
-		link = NULL;
+	forwarder->link = bpf_program__attach_uprobe_opts(program, getpid(),
+	                                                  exe_path,
+	                                                  (size_t)offset,
+	                                                  &options);
+	if (libbpf_get_error(forwarder->link)) {
+		forwarder->link = NULL;
 		fprintf(stderr, "挂载 execute_request uprobe 失败\n");
-		goto cleanup;
+		goto error;
 	}
-	//printf("主节点: eBPF 增量同步已启动，从节点=%s:%d\n", slave_ip, REPL_TCP_PORT);
+
+	atomic_store_explicit(&repl_write_marks_fd, marks_fd, memory_order_release);
+	return 0;
+
+error:
+	stop_ebpf_forwarder(forwarder);
+	return -1;
+}
+
+//首次同步 ACK 后消费同步期间的缓存，并继续转发后续实时增量。
+static void run_ebpf_forwarder(repl_forwarder_t *forwarder)
+{
 	while (1) {
 		repl_message_t *message = repl_queue_pop();
 		//请求已经在 execute_request() 中深拷贝,这里只负责完整发送,不接收从节点响应,单条命令只调用一次 send_all()
-		if (send_all(forward_fd, message->data, message->len) != 0) {
+		if (send_all(forwarder->forward_fd, message->data, message->len) != 0) {
 			mem_free(message->data);
 			mem_free(message);
 			fprintf(stderr, "增量同步 TCP 发送失败\n");
@@ -473,12 +531,6 @@ static void run_ebpf_forwarder(const char *slave_ip){
 		mem_free(message->data);
 		mem_free(message);
 	}
-
-cleanup:
-	atomic_store_explicit(&repl_write_marks_fd, -1, memory_order_release);
-	bpf_link__destroy(link);
-	bpf_object__close(object);
-	if (forward_fd >= 0) close(forward_fd);
 }
 
 static int is_read_command(resp_request_t *request)
@@ -713,6 +765,8 @@ void m_sync_server(void *arg)
 	size_t snapshot_len = 0;
 	struct ibv_mr *snapshot_mr = NULL;
 	snapshot_info_t info = {0};
+	repl_forwarder_t forwarder = {.forward_fd = -1};
+	int forwarder_started = 0;
 
 	ec = rdma_create_event_channel();//创建 RDMA 连接管理事件通道
 	if (ec == NULL) { perror("rdma_create_event_channel"); return; }
@@ -748,6 +802,22 @@ void m_sync_server(void *arg)
 	conn.id = event->id;
 	if (rdma_setup_qp(&conn) != 0)//创建PD保护域,创建完成队列CQ,绑定队列对(SQ,RQ)
 		goto cleanup;
+
+	/* 在生成快照之前开始捕获。RDMA 同步完成前不发送，写命令只会
+	 * 积压在 repl_queue 中，收到从节点 ACK 后再按原顺序转发。 */
+	{
+		struct sockaddr *peer = rdma_get_peer_addr(conn.id);
+		char slave_ip[INET_ADDRSTRLEN];
+
+		if (peer == NULL || peer->sa_family != AF_INET ||
+		    inet_ntop(AF_INET, &((struct sockaddr_in *)peer)->sin_addr,
+		              slave_ip, sizeof(slave_ip)) == NULL ||
+		    start_ebpf_forwarder(slave_ip, &forwarder) != 0) {
+			fprintf(stderr, "主节点: eBPF 增量捕获启动失败\n");
+			goto sync_cleanup;
+		}
+		forwarder_started = 1;
+	}
 
 	//private_data 必须在 rdma_accept() 时就准备好，所以主节点要先生成快照、注册 MR，得到 remote_addr/rkey/data_len。真正的快照数据仍不通过 SEND 发送。
 	if (strcmp(g_config.ENGINE, "ARRAY") == 0) inst = &global_array;
@@ -803,17 +873,10 @@ void m_sync_server(void *arg)
 		goto snapshot_cleanup;
 	}
 
-	//首次同步结束后,在同一后台线程启动 eBPF 增量转发.
-	{
-		struct sockaddr *peer = rdma_get_peer_addr(conn.id);
-		if (peer != NULL && peer->sa_family == AF_INET) {
-			char slave_ip[INET_ADDRSTRLEN];
-			struct sockaddr_in *peer4 = (struct sockaddr_in *)peer;
-			if (inet_ntop(AF_INET, &peer4->sin_addr, slave_ip,
-			              sizeof(slave_ip)) != NULL)
-				run_ebpf_forwarder(slave_ip);
-		}
-	}
+	//首次同步完成，现在开始发送同步期间缓存的命令，随后持续实时转发。
+	run_ebpf_forwarder(&forwarder);
+	stop_ebpf_forwarder(&forwarder);
+	forwarder_started = 0;
 
 snapshot_cleanup:
 	if (snapshot_mr != NULL) {
@@ -821,6 +884,11 @@ snapshot_cleanup:
 		snapshot_mr = NULL;
 	}
 sync_cleanup:
+	if (forwarder_started) {
+		stop_ebpf_forwarder(&forwarder);
+		repl_queue_clear();
+		forwarder_started = 0;
+	}
 	if (snapshot != NULL) {
 		free(snapshot);
 		snapshot = NULL;
