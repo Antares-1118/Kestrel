@@ -160,6 +160,48 @@ static int resp_insert(int connfd, recv_buffer_t *buffer, const char *command)
     return 0;
 }
 
+#ifndef INSERT_100K_NO_MAIN
+static int resp_echo(int connfd, recv_buffer_t *buffer, const char *payload)
+{
+    resp_request_t request = {0};
+    char command[64];
+    char header[MAX_MSG_LENGTH] = {0};
+    char response[MAX_MSG_LENGTH] = {0};
+    char *encoded = NULL;
+    size_t encoded_len = 0;
+    size_t payload_len = strlen(payload);
+    int ret = -1;
+
+    snprintf(command, sizeof(command), "ECHO %s", payload);
+    if (resp_encode_request(command, &request) != 0 ||
+        resp_encode_stream(&request, &encoded, &encoded_len) != 0)
+        goto cleanup;
+    if (send_msg(connfd, encoded, (int)encoded_len) != (int)encoded_len)
+        goto cleanup;
+
+    if (recv_line(connfd, buffer, header, sizeof(header)) < 0 ||
+        header[0] != '$' || strtoull(header + 1, NULL, 10) != payload_len) {
+        fprintf(stderr, "invalid ECHO header for '%s': %s", payload, header);
+        goto cleanup;
+    }
+    if (recv_line(connfd, buffer, response, sizeof(response)) < 0 ||
+        strlen(response) != payload_len + 2 ||
+        memcmp(response, payload, payload_len) != 0 ||
+        response[payload_len] != '\r' || response[payload_len + 1] != '\n') {
+        fprintf(stderr, "invalid ECHO response for '%s'\n", payload);
+        goto cleanup;
+    }
+
+    ret = 0;
+
+cleanup:
+    if (encoded != NULL)
+        mem_free(encoded);
+    resp_request_free(&request);
+    return ret;
+}
+#endif
+
 static int parse_uint64(const char *text, uint64_t *value)
 {
     char *end = NULL;
@@ -216,6 +258,39 @@ static int insert_testcase(int connfd, recv_buffer_t *buffer,
     return 0;
 }
 
+static int echo_testcase(int connfd, recv_buffer_t *buffer,
+                         uint64_t start, uint64_t count)
+{
+    char payload[32];
+    struct timeval tv_begin;
+    struct timeval tv_end;
+
+    gettimeofday(&tv_begin, NULL);
+    for (uint64_t offset = 0; offset < count; offset++) {
+        uint64_t value = start + offset;
+
+        snprintf(payload, sizeof(payload), "user%06" PRIu64, value);
+        if (resp_echo(connfd, buffer, payload) != 0) {
+            fprintf(stderr, "ECHO stopped at value %" PRIu64 "\n", value);
+            return -1;
+        }
+
+        if ((offset + 1) % 10000 == 0 || offset + 1 == count) {
+            printf("echoed %" PRIu64 "/%" PRIu64 "\n", offset + 1, count);
+            fflush(stdout);
+        }
+    }
+    gettimeofday(&tv_end, NULL);
+
+    long time_used = TIME_SUB_MS(tv_end, tv_begin);
+    if (time_used <= 0)
+        time_used = 1;
+    printf("echo start=%" PRIu64 ", count=%" PRIu64
+           ", time used=%ld ms, qps=%" PRIu64 "\n",
+           start, count, time_used, count * 1000 / (uint64_t)time_used);
+    return 0;
+}
+
 static int delete_testcase(int connfd, recv_buffer_t *buffer,
                            uint64_t start, uint64_t count)
 {
@@ -247,18 +322,20 @@ int main(int argc, char *argv[])
     uint64_t count;
     uint64_t port;
     int delete_only;
+    int echo_only;
     recv_buffer_t recv_buffer = {0};
 
     if (argc != 5 && argc != 6) {
         fprintf(stderr,
                 "usage: %s <master-ip> <master-port> <start> <count>"
-                " [--delete-only]\n",
+                " [--delete-only|--echo]\n",
                 argv[0]);
         return -1;
     }
 
     delete_only = argc == 6 && strcmp(argv[5], "--delete-only") == 0;
-    if (argc == 6 && !delete_only) {
+    echo_only = argc == 6 && strcmp(argv[5], "--echo") == 0;
+    if (argc == 6 && !delete_only && !echo_only) {
         fprintf(stderr, "unknown option: %s\n", argv[5]);
         return -1;
     }
@@ -297,10 +374,12 @@ int main(int argc, char *argv[])
 
     if (delete_only)
         ret = delete_testcase(connfd, &recv_buffer, start, count);
+    else if (echo_only)
+        ret = echo_testcase(connfd, &recv_buffer, start, count);
     else
         ret = insert_testcase(connfd, &recv_buffer, start, count);
 
-    if (ret == 0 && !delete_only) {
+    if (ret == 0 && !delete_only && !echo_only) {
         /* 插入完成后执行一次全量保存。 */
         if (resp_insert(connfd, &recv_buffer, "SAVE") != 0) {
             fprintf(stderr, "SAVE request failed\n");
@@ -315,7 +394,8 @@ int main(int argc, char *argv[])
 
     if (ret == 0)
         printf("finished %s %" PRIu64 " records\n",
-               delete_only ? "deleting" : "sending", count);
+               delete_only ? "deleting" : echo_only ? "echoing" : "sending",
+               count);
     return ret;
 }
 #endif
