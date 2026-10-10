@@ -32,7 +32,7 @@ extern kvs_skiptable_t global_skiptable;
 extern int mem_track();
 
 const char *command[] = {
-    "SET", "GET", "DEL", "MOD", "EXIST", "SAVE",
+    "SET", "GET", "DEL", "MOD", "EXIST", "SAVE", "ECHO",
 };
 
 enum {
@@ -44,6 +44,7 @@ enum {
     KVS_CMD_MOD,
     KVS_CMD_EXIST,
     KVS_CMD_SAVE,
+    KVS_CMD_ECHO,
 
     KVS_CMD_COUNT,
 };
@@ -223,6 +224,14 @@ int kvs_filter_protocol(char **tokens, int count, char **response, resp_request_
         
         opnd_2 = request->argv[2];
         //printf("%s",request->argv[2]);
+    }
+
+    /* ECHO 与存储引擎无关，并且不写入 AOF。 */
+    if (cmd == KVS_CMD_ECHO) {
+        if (request->argc != 2 || opnd_1 == NULL)
+            return set_response(response, "-ERR wrong number of arguments for 'echo' command\r\n");
+        return set_response(response, "$%zu\r\n%s\r\n",
+                            request->argv_len[1], opnd_1);
     }
 
     
