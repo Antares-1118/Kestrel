@@ -15,14 +15,9 @@
 #include <rdma/rdma_cma.h>
 #include <pthread.h>
 #include "kvs_sync.h"
-#include <bpf/bpf.h>
-#include <bpf/libbpf.h>
-#include <fcntl.h>
-#include <gelf.h>
-#include <libelf.h>
 #include <stdatomic.h>
-#include <sys/syscall.h>
-#include "../ebpf/repl_common.h"
+#include <sys/un.h>
+#include "../ebpf/repl_ipc.h"
 #define QP_DEPTH 16
 #define CQ_DEPTH 16
 #define REPL_TCP_PORT 2003
@@ -267,68 +262,7 @@ static int send_all(int fd, const char *buf, size_t len){//send指定长度
 }
 //=========================================动态缓冲区接口↑=====================================================
 
-//=========================================增量同步/ebpf接口↓=====================================================
-/*
- * 根据 ELF 符号表找到 execute_request() 在可执行文件中的文件偏移。
- * 当前系统的 libbpf 版本较旧，不能通过 func_name 自动查找 uprobe
- * 函数，因此这里使用 libelf 做一次简单的符号解析。
- */
-static long find_function_offset(const char *path, const char *function_name)
-{
-	int fd = -1;
-	Elf *elf = NULL;
-	Elf_Scn *section = NULL;
-	GElf_Ehdr ehdr;
-	long result = -1;
-
-	if (elf_version(EV_CURRENT) == EV_NONE)
-		return -1;
-	fd = open(path, O_RDONLY);
-	if (fd < 0)
-		return -1;
-	elf = elf_begin(fd, ELF_C_READ, NULL);
-	if (elf == NULL || gelf_getehdr(elf, &ehdr) == NULL)
-		goto cleanup;
-
-	while ((section = elf_nextscn(elf, section)) != NULL) {
-		GElf_Shdr shdr;
-		Elf_Data *data;
-		if (gelf_getshdr(section, &shdr) == NULL ||
-		    (shdr.sh_type != SHT_SYMTAB && shdr.sh_type != SHT_DYNSYM))
-			continue;
-		data = elf_getdata(section, NULL);
-		if (data == NULL || shdr.sh_entsize == 0)
-			continue;
-		for (size_t i = 0; i < shdr.sh_size / shdr.sh_entsize; i++) {
-			GElf_Sym symbol;
-			const char *name;
-			if (gelf_getsym(data, (int)i, &symbol) == NULL)
-				continue;
-			name = elf_strptr(elf, shdr.sh_link, symbol.st_name);
-			if (name == NULL || strcmp(name, function_name) != 0)
-				continue;
-
-			/* st_value 是虚拟地址，uprobe 需要文件偏移，因此找到包含
-			 * 该符号的 PT_LOAD 段后进行地址换算。 */
-			for (size_t j = 0; j < ehdr.e_phnum; j++) {
-				GElf_Phdr phdr;
-				if (gelf_getphdr(elf, (int)j, &phdr) == NULL ||
-				    phdr.p_type != PT_LOAD)
-					continue;
-				if (symbol.st_value >= phdr.p_vaddr &&
-				    symbol.st_value < phdr.p_vaddr + phdr.p_memsz) {
-					result = (long)(phdr.p_offset + symbol.st_value - phdr.p_vaddr);
-					goto cleanup;
-				}
-			}
-		}
-	}
-
-cleanup:
-	if (elf != NULL) elf_end(elf);
-	if (fd >= 0) close(fd);
-	return result;
-}
+//=========================================增量同步接口↓=====================================================
 
 typedef struct repl_message {//同步副本结构体
 	char *data;
@@ -336,21 +270,22 @@ typedef struct repl_message {//同步副本结构体
 	struct repl_message *next;
 } repl_message_t;
 
-//捕获开关在首次同步生成快照前发布。execute_request() 运行在线程/协程侧，发送循环运行在后台线程，因此状态使用原子变量，消息链表使用互斥锁和条件变量保护。
+static _Atomic int repl_network_capture_enabled;
+static pthread_mutex_t repl_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t repl_queue_cond = PTHREAD_COND_INITIALIZER;
+static repl_message_t *repl_queue_head;
+static repl_message_t *repl_queue_tail;
 
-static _Atomic int repl_write_marks_fd = -1;//原子变量,存放ebpf的write_marks映射文件描述符
-static _Atomic int repl_network_capture_enabled;//NETWORK模式下控制应用层直接捕获
-static pthread_mutex_t repl_queue_mutex = PTHREAD_MUTEX_INITIALIZER;//互斥锁,保护复制消息链表的并发读写
-static pthread_cond_t repl_queue_cond = PTHREAD_COND_INITIALIZER;//条件变量
-static repl_message_t *repl_queue_head;//副本消息头指针,用于快速取出
-static repl_message_t *repl_queue_tail;//副本消息尾指针,用于快速插入
+typedef struct {
+	int forward_fd;
+	int daemon_mode;
+} repl_forwarder_t;
 
 static int is_replication_write_request(resp_request_t *request)
 {
 	if (request == NULL || request->argv == NULL || request->argc < 2 ||
 	    request->argv[0] == NULL)
 		return 0;
-
 	if (strcmp(request->argv[0], "DEL") == 0)
 		return request->argc == 2;
 	if (strcmp(request->argv[0], "SET") == 0 ||
@@ -359,11 +294,57 @@ static int is_replication_write_request(resp_request_t *request)
 	return 0;
 }
 
+static int ipc_send_all(int fd, const void *buffer, size_t len)
+{
+	const char *p = buffer;
+	size_t sent = 0;
+
+	while (sent < len) {
+		ssize_t ret = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret <= 0)
+			return -1;
+		sent += (size_t)ret;
+	}
+	return 0;
+}
+
+static int ipc_read_all(int fd, void *buffer, size_t len)
+{
+	char *p = buffer;
+	size_t received = 0;
+
+	while (received < len) {
+		ssize_t ret = recv(fd, p + received, len - received, 0);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret <= 0)
+			return -1;
+		received += (size_t)ret;
+	}
+	return 0;
+}
+
+static int ipc_send_message(int fd, uint32_t type,
+			    const void *payload, size_t len)
+{
+	struct repl_ipc_header header = {
+		.type = type,
+		.length = len,
+	};
+
+	if (ipc_send_all(fd, &header, sizeof(header)) != 0)
+		return -1;
+	if (len != 0 && ipc_send_all(fd, payload, len) != 0)
+		return -1;
+	return 0;
+}
+
 static void repl_queue_push(resp_request_t *request)
 {
-	repl_message_t *message;
+	repl_message_t *message = mem_alloc(sizeof(*message));
 
-	message = mem_alloc(sizeof(*message));
 	if (message == NULL)
 		return;
 	message->data = NULL;
@@ -373,7 +354,6 @@ static void repl_queue_push(resp_request_t *request)
 		mem_free(message);
 		return;
 	}
-
 	pthread_mutex_lock(&repl_queue_mutex);
 	if (repl_queue_tail == NULL)
 		repl_queue_head = message;
@@ -384,37 +364,21 @@ static void repl_queue_push(resp_request_t *request)
 	pthread_mutex_unlock(&repl_queue_mutex);
 }
 
-//在 execute_request() 函数体入口调用。NETWORK 模式直接识别写命令，EBPF 模式消费 uprobe 留下的标记。
 void repl_capture_request(resp_request_t *request)
 {
-	struct repl_write_mark mark = {0};
-	uint64_t pid_tgid;
-	int map_fd = atomic_load_explicit(&repl_write_marks_fd, memory_order_acquire);//保证并发下原子读取
-
 	if (request == NULL)
 		return;
 	if (atomic_load_explicit(&repl_network_capture_enabled,
 	                         memory_order_acquire)) {
 		if (is_replication_write_request(request))
 			repl_queue_push(request);
-		return;
 	}
-	if (map_fd < 0)
-		return;
-	pid_tgid = ((uint64_t)(uint32_t)getpid() << 32) |
-	            (uint32_t)syscall(SYS_gettid);
-	if (bpf_map_lookup_elem(map_fd, &pid_tgid, &mark) != 0)//eBPF 辅助函数,按pid_tgid查找 bpf_map,找到返回repl_write_mark指针
-		return;
-	//标记只允许消费一次,无论地址检查和后续内存分配是否成功
-	(void)bpf_map_delete_elem(map_fd, &pid_tgid);
-	if (mark.request_addr != (uint64_t)(uintptr_t)request)
-		return;
-	repl_queue_push(request);
 }
 
-static repl_message_t *repl_queue_pop(void)//出队函数
+static repl_message_t *repl_queue_pop(void)
 {
 	repl_message_t *message;
+
 	pthread_mutex_lock(&repl_queue_mutex);
 	while (repl_queue_head == NULL)
 		pthread_cond_wait(&repl_queue_cond, &repl_queue_mutex);
@@ -426,12 +390,6 @@ static repl_message_t *repl_queue_pop(void)//出队函数
 	return message;
 }
 
-typedef struct {
-	struct bpf_object *object;
-	struct bpf_link *link;
-	int forward_fd;
-} repl_forwarder_t;
-
 static void repl_queue_clear(void)
 {
 	repl_message_t *message;
@@ -441,7 +399,6 @@ static void repl_queue_clear(void)
 	repl_queue_head = NULL;
 	repl_queue_tail = NULL;
 	pthread_mutex_unlock(&repl_queue_mutex);
-
 	while (message != NULL) {
 		repl_message_t *next = message->next;
 		mem_free(message->data);
@@ -456,40 +413,56 @@ static void stop_repl_forwarder(repl_forwarder_t *forwarder)
 		return;
 	atomic_store_explicit(&repl_network_capture_enabled, 0,
 	                      memory_order_release);
-	atomic_store_explicit(&repl_write_marks_fd, -1, memory_order_release);
-	if (forwarder->link != NULL)
-		bpf_link__destroy(forwarder->link);
-	if (forwarder->object != NULL)
-		bpf_object__close(forwarder->object);
 	if (forwarder->forward_fd >= 0)
 		close(forwarder->forward_fd);
-	forwarder->link = NULL;
-	forwarder->object = NULL;
 	forwarder->forward_fd = -1;
 }
 
-/* 在生成快照前建立增量连接。NETWORK 模式直接开启应用层捕获，
- * EBPF 模式继续加载 uprobe；两种模式在首次同步结束前都只入队。 */
-static int start_repl_forwarder(const char *slave_ip,
-				repl_forwarder_t *forwarder)
+static int start_daemon_forwarder(const char *slave_ip,
+				  repl_forwarder_t *forwarder)
 {
-	const char *exe_path = "/proc/self/exe";
-	struct bpf_program *program;
-	struct bpf_uprobe_opts options = {0};
-	struct sockaddr_in address = {0};
-	long offset;
-	int marks_fd = -1;
+	struct sockaddr_un address = {0};
+	struct repl_ipc_target target = {.port = g_config.m2s_port};
+	struct repl_ipc_status status;
 
-	if (forwarder == NULL)
+	address.sun_family = AF_UNIX;
+	snprintf(address.sun_path, sizeof(address.sun_path), "%s%d.sock",
+	         REPL_IPC_SOCKET_PREFIX, getpid());
+	snprintf(target.ip, sizeof(target.ip), "%s", slave_ip);
+	for (int retry = 0; retry < 30; retry++) {
+		forwarder->forward_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (forwarder->forward_fd >= 0 &&
+		    connect(forwarder->forward_fd, (struct sockaddr *)&address,
+		            sizeof(address)) == 0)
+			break;
+		if (forwarder->forward_fd >= 0)
+			close(forwarder->forward_fd);
+		forwarder->forward_fd = -1;
+		usleep(100000);
+	}
+	if (forwarder->forward_fd < 0) {
+		fprintf(stderr, "连接 repl_forwarder 失败: %s\n", address.sun_path);
 		return -1;
-	memset(forwarder, 0, sizeof(*forwarder));
-	forwarder->forward_fd = -1;
+	}
+	if (ipc_send_message(forwarder->forward_fd, REPL_IPC_TARGET,
+	                     &target, sizeof(target)) != 0 ||
+	    ipc_read_all(forwarder->forward_fd, &status, sizeof(status)) != 0 ||
+	    status.status != 0) {
+		return -1;
+	}
+	forwarder->daemon_mode = 1;
+	return 0;
+}
+
+static int start_network_forwarder(const char *slave_ip,
+				   repl_forwarder_t *forwarder)
+{
+	struct sockaddr_in address = {0};
 
 	address.sin_family = AF_INET;
 	address.sin_port = htons(g_config.m2s_port);
 	if (inet_pton(AF_INET, slave_ip, &address.sin_addr) != 1)
-		goto error;
-	//从节点的 RDMA 线程和 2003 监听协程并发启动，监听端口可能稍晚准备好，因此做少量重试，避免首次同步成功后连接失败。
+		return -1;
 	for (int retry = 0; retry < 30; retry++) {
 		forwarder->forward_fd = socket(AF_INET, SOCK_STREAM, 0);
 		if (forwarder->forward_fd >= 0 &&
@@ -501,68 +474,54 @@ static int start_repl_forwarder(const char *slave_ip,
 		forwarder->forward_fd = -1;
 		usleep(100000);
 	}
-	if (forwarder->forward_fd < 0) {
-		perror("连接从节点增量端口");
-		goto error;
-	}
-
-	if (strcmp(g_config.REPLICATION_MODE, "NETWORK") == 0) {
-		atomic_store_explicit(&repl_network_capture_enabled, 1,
-		                      memory_order_release);
-		return 0;
-	}
-	if (strcmp(g_config.REPLICATION_MODE, "EBPF") != 0) {
-		fprintf(stderr, "无效的 REPLICATION_MODE: %s\n",
-		        g_config.REPLICATION_MODE);
-		goto error;
-	}
-	
-	forwarder->object = bpf_object__open_file("src/ebpf/repl_bpf.o", NULL);
-	if (libbpf_get_error(forwarder->object)) {
-		forwarder->object = NULL;
-		fprintf(stderr, "打开 src/ebpf/repl_bpf.o 失败\n");
-		goto error;
-	}
-	if (bpf_object__load(forwarder->object) != 0) {
-		fprintf(stderr, "加载 eBPF 失败，请使用 root 或授予 BPF 权限\n");
-		goto error;
-	}
-	program = bpf_object__find_program_by_name(forwarder->object,
-	                                           "capture_write_command");
-	marks_fd = bpf_object__find_map_fd_by_name(forwarder->object,
-	                                            "write_marks");
-	offset = find_function_offset(exe_path, "execute_request");
-	if (program == NULL || marks_fd < 0 || offset < 0) {
-		fprintf(stderr, "找不到 execute_request 符号或 write_marks map\n");
-		goto error;
-	}
-	options.sz = sizeof(options);
-	options.retprobe = false;
-	forwarder->link = bpf_program__attach_uprobe_opts(program, getpid(),
-	                                                  exe_path,
-	                                                  (size_t)offset,
-	                                                  &options);
-	if (libbpf_get_error(forwarder->link)) {
-		forwarder->link = NULL;
-		fprintf(stderr, "挂载 execute_request uprobe 失败\n");
-		goto error;
-	}
-
-	atomic_store_explicit(&repl_write_marks_fd, marks_fd, memory_order_release);
+	if (forwarder->forward_fd < 0)
+		return -1;
+	atomic_store_explicit(&repl_network_capture_enabled, 1,
+	                      memory_order_release);
 	return 0;
-
-error:
-	stop_repl_forwarder(forwarder);
-	return -1;
 }
 
-//首次同步 ACK 后消费同步期间的缓存，并继续转发后续实时增量。
+static int start_repl_forwarder(const char *slave_ip,
+				repl_forwarder_t *forwarder)
+{
+	int result;
+
+	if (forwarder == NULL)
+		return -1;
+	memset(forwarder, 0, sizeof(*forwarder));
+	forwarder->forward_fd = -1;
+	if (strcmp(g_config.REPLICATION_MODE, "EBPF") == 0)
+		result = start_daemon_forwarder(slave_ip, forwarder);
+	else if (strcmp(g_config.REPLICATION_MODE, "NETWORK") == 0)
+		result = start_network_forwarder(slave_ip, forwarder);
+	else {
+		fprintf(stderr, "无效的 REPLICATION_MODE: %s\n",
+		        g_config.REPLICATION_MODE);
+		result = -1;
+	}
+	if (result != 0)
+		stop_repl_forwarder(forwarder);
+	return result;
+}
+
 static void run_repl_forwarder(repl_forwarder_t *forwarder)
 {
+	if (forwarder->daemon_mode) {
+		char byte;
+
+		if (ipc_send_message(forwarder->forward_fd, REPL_IPC_LIVE,
+		                     NULL, 0) != 0)
+			return;
+		while (recv(forwarder->forward_fd, &byte, sizeof(byte), 0) < 0 &&
+		       errno == EINTR)
+			;
+		return;
+	}
+
 	while (1) {
 		repl_message_t *message = repl_queue_pop();
-		//请求已经在 execute_request() 中深拷贝,这里只负责完整发送,不接收从节点响应,单条命令只调用一次 send_all()
-		if (send_all(forwarder->forward_fd, message->data, message->len) != 0) {
+		if (send_all(forwarder->forward_fd,
+		             message->data, message->len) != 0) {
 			mem_free(message->data);
 			mem_free(message);
 			fprintf(stderr, "增量同步 TCP 发送失败\n");
@@ -581,6 +540,13 @@ static int is_read_command(resp_request_t *request)
 	//从节点仅允许执行不会修改数据的命令。
 	return strcmp(request->argv[0], "GET") == 0 ||
 	       strcmp(request->argv[0], "EXIST") == 0;
+}
+
+/* 稳定的语义 uprobe 挂载点，守护进程会在函数返回前复制 RESP。 */
+__attribute__((noinline, used))
+void kvs_repl_commit_raw(const void *resp, size_t len)
+{
+	__asm__ __volatile__("" : : "r"(resp), "r"(len) : "memory");
 }
 
 //=======================================客户端服务↓===============================================
@@ -656,13 +622,19 @@ void server_reader(void *arg) {
 			int response_len = execute_request(&request, &response);
 			if (response_len < 0 || response == NULL) {
 				connection_error = 1;
-			} else if (!is_replication &&
-			           recv_buf_append(&response_buf, response,
-			                           response_len) <= 0) {
+			} else {
+				/* 只有 SET/MOD/DEL 修改存储成功，并且启用持久化时持久化也成功，
+				 * 才会返回 +OK。 */
+				if (!is_replication && response_len == 5 &&
+				    memcmp(response, "+OK\r\n", 5) == 0)
+					kvs_repl_commit_raw(recv_buf.buf, consumed);
+				if (!is_replication &&
+				    recv_buf_append(&response_buf, response,
+				                    response_len) <= 0)
+					connection_error = 1;
 				/* 2000 端口上的普通客户端仍然需要命令响应。
 				 * 2003 端口是主节点到从节点的单向复制流，不发送 +OK，
 				 * 普通客户端响应先拼接，当前接收批次处理完后统一发送。 */
-				connection_error = 1;
 			}
 
 			if (response != NULL)

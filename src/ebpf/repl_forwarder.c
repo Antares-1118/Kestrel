@@ -1,81 +1,544 @@
+#include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 
 #include <arpa/inet.h>
+#include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <gelf.h>
+#include <libelf.h>
+#include <poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "repl_common.h"
-#include "../src/RESP2/kvs_resp.h"
+#include "repl_ipc.h"
+
+typedef struct repl_message {
+    char *data;
+    size_t len;
+    struct repl_message *next;
+} repl_message_t;
+
+typedef struct {
+    repl_message_t *head;
+    repl_message_t *tail;
+    char *assembly;
+    uint64_t sequence;
+    uint32_t total_len;
+    uint32_t received;
+    int live;
+    int live_pending;
+    int failed;
+} forward_state_t;
 
 static volatile sig_atomic_t running = 1;
-
-static const char *replica_ip;
-static unsigned short replica_port;
+static int listen_fd = -1;
+static int client_fd = -1;
 static int replica_fd = -1;
+static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 
-typedef struct {
-    char *data;
-    size_t len;
-    size_t capacity;
-} send_buffer_t;
-
-typedef struct {
-    char *data;
-    size_t len;
-    size_t capacity;
-} cb_arg_t;
-
-
-static int send_buffer_append(send_buffer_t *buffer,
-                              const char *data, size_t len)//发送缓冲区动态扩容函数
+static void handle_signal(int signo)
 {
-    if (buffer->len + len > buffer->capacity) {
-        size_t new_capacity = buffer->capacity == 0 ? 1024 : buffer->capacity;//设置新的缓冲区: 如果数据长度为0,发送缓冲区容量初始设置为1024,否则仍然设置为buffer->capacity
-        char *new_data;
+    (void)signo;
+    running = 0;
+    if (listen_fd >= 0)
+        shutdown(listen_fd, SHUT_RDWR);
+    if (client_fd >= 0)
+        shutdown(client_fd, SHUT_RDWR);
+}
 
-        while (new_capacity < buffer->len + len)//如果新的缓冲区长度小于 缓冲区内已有有效数据+数据长度,扩容2倍
-            new_capacity *= 2;
+static int read_all(int fd, void *buffer, size_t len)
+{
+    char *p = buffer;
+    size_t received = 0;
 
-        new_data = realloc(buffer->data, new_capacity);//重新分配缓冲区给新数据
-        if (new_data == NULL)
+    while (received < len) {
+        ssize_t ret = recv(fd, p + received, len - received, 0);
+        if (ret < 0 && errno == EINTR)
+            continue;
+        if (ret <= 0)
             return -1;
-
-        buffer->data = new_data;//修改结构体参数
-        buffer->capacity = new_capacity;//修改结构体参数
+        received += (size_t)ret;
     }
-
-    memcpy(buffer->data + buffer->len, data, len);//分配完成后,将新数据拷贝至缓冲区
-    buffer->len += len;
     return 0;
 }
 
-int handle_event(void *arg, void *data, size_t data_size){
-    reader_arg_t *reader_arg = arg;
-    replica_fd = reader_arg->fd;
-    char *encoded = NULL;
-    size_t encoded_len = 0;
-    const struct repl_event *event = data;
-    send_buffer_t send_buffer = {0};
+static int send_all(int fd, const void *buffer, size_t len)
+{
+    const char *p = buffer;
+    size_t sent = 0;
 
-    void(ctx);
-
-    if(data_size != sizeof(*event)){
-        return 0;
+    while (sent < len) {
+        ssize_t ret = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (ret < 0 && errno == EINTR)
+            continue;
+        if (ret <= 0)
+            return -1;
+        sent += (size_t)ret;
     }
-    printf("捕获命令: pid = %u, command = %s, key = %s, value = %s\n",
-        event->pid,
-        event->command,
-        event->key,
-        event->value);
-    resp_request_t request;
-    resp_encode_request(event->command, &request);
-    resp_encode_stream(&request, &encoded, &encoded_len);
-    send_buffer_append(&send_buffer, encoded, encoded_len);
-    send_all(replica_fd, send_buffer->data, send_buffer->len);
+    return 0;
 }
 
+static long find_function_offset(const char *path, const char *function_name)
+{
+    int fd = -1;
+    Elf *elf = NULL;
+    Elf_Scn *section = NULL;
+    GElf_Ehdr ehdr;
+    long result = -1;
+
+    if (elf_version(EV_CURRENT) == EV_NONE)
+        return -1;
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    elf = elf_begin(fd, ELF_C_READ, NULL);
+    if (elf == NULL || gelf_getehdr(elf, &ehdr) == NULL)
+        goto cleanup;
+    while ((section = elf_nextscn(elf, section)) != NULL) {
+        GElf_Shdr shdr;
+        Elf_Data *data;
+
+        if (gelf_getshdr(section, &shdr) == NULL ||
+            (shdr.sh_type != SHT_SYMTAB && shdr.sh_type != SHT_DYNSYM))
+            continue;
+        data = elf_getdata(section, NULL);
+        if (data == NULL || shdr.sh_entsize == 0)
+            continue;
+        for (size_t i = 0; i < shdr.sh_size / shdr.sh_entsize; i++) {
+            GElf_Sym symbol;
+            const char *name;
+
+            if (gelf_getsym(data, (int)i, &symbol) == NULL)
+                continue;
+            name = elf_strptr(elf, shdr.sh_link, symbol.st_name);
+            if (name == NULL || strcmp(name, function_name) != 0)
+                continue;
+            for (size_t j = 0; j < ehdr.e_phnum; j++) {
+                GElf_Phdr phdr;
+
+                if (gelf_getphdr(elf, (int)j, &phdr) == NULL ||
+                    phdr.p_type != PT_LOAD)
+                    continue;
+                if (symbol.st_value >= phdr.p_vaddr &&
+                    symbol.st_value < phdr.p_vaddr + phdr.p_memsz) {
+                    result = (long)(phdr.p_offset + symbol.st_value -
+                                    phdr.p_vaddr);
+                    goto cleanup;
+                }
+            }
+        }
+    }
+
+cleanup:
+    if (elf != NULL)
+        elf_end(elf);
+    if (fd >= 0)
+        close(fd);
+    return result;
+}
+
+static int connect_replica(const struct repl_ipc_target *target)
+{
+    struct sockaddr_in address = {0};
+    int fd = -1;
+
+    address.sin_family = AF_INET;
+    address.sin_port = htons(target->port);
+    if (inet_pton(AF_INET, target->ip, &address.sin_addr) != 1)
+        return -1;
+    for (int retry = 0; retry < 30; retry++) {
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0 &&
+            connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0)
+            return fd;
+        if (fd >= 0)
+            close(fd);
+        fd = -1;
+        usleep(100000);
+    }
+    return -1;
+}
+
+static void queue_clear(forward_state_t *state)
+{
+    repl_message_t *message = state->head;
+
+    while (message != NULL) {
+        repl_message_t *next = message->next;
+        free(message->data);
+        free(message);
+        message = next;
+    }
+    state->head = NULL;
+    state->tail = NULL;
+    free(state->assembly);
+    state->assembly = NULL;
+}
+
+static int queue_push(forward_state_t *state, char *data, size_t len)
+{
+    repl_message_t *message = calloc(1, sizeof(*message));
+
+    if (message == NULL)
+        return -1;
+    message->data = data;
+    message->len = len;
+    if (state->tail == NULL)
+        state->head = message;
+    else
+        state->tail->next = message;
+    state->tail = message;
+    return 0;
+}
+
+static int queue_flush(forward_state_t *state)
+{
+    while (state->head != NULL) {
+        repl_message_t *message = state->head;
+
+        if (send_all(replica_fd, message->data, message->len) != 0)
+            return -1;
+        state->head = message->next;
+        if (state->head == NULL)
+            state->tail = NULL;
+        free(message->data);
+        free(message);
+    }
+    return 0;
+}
+
+static int deliver_complete(forward_state_t *state, char *data, size_t len)
+{
+    if (state->live)
+        return replica_fd >= 0 ? send_all(replica_fd, data, len) : -1;
+    return queue_push(state, data, len);
+}
+
+static int handle_chunk(void *context, void *data, size_t data_size)
+{
+    forward_state_t *state = context;
+    const struct repl_chunk_header *event = data;
+    const char *payload = (const char *)data + sizeof(*event);
+    size_t payload_capacity;
+    char *complete;
+
+    if (data_size != sizeof(struct repl_tiny_chunk_event) &&
+        data_size != sizeof(struct repl_medium_chunk_event) &&
+        data_size != sizeof(struct repl_chunk_event) &&
+        data_size != sizeof(struct repl_large_chunk_event)) {
+        state->failed = 1;
+        return -1;
+    }
+    payload_capacity = data_size - sizeof(*event);
+    if (event->total_len == 0 ||
+        event->total_len > REPL_MAX_MESSAGE_SIZE ||
+        event->chunk_len == 0 || event->chunk_len > payload_capacity ||
+        event->offset > event->total_len ||
+        event->chunk_len > event->total_len - event->offset) {
+        state->failed = 1;
+        return -1;
+    }
+    if (state->assembly == NULL) {
+        if (event->offset != 0) {
+            state->failed = 1;
+            return -1;
+        }
+        state->assembly = malloc(event->total_len);
+        if (state->assembly == NULL) {
+            state->failed = 1;
+            return -1;
+        }
+        state->sequence = event->sequence;
+        state->total_len = event->total_len;
+        state->received = 0;
+    }
+    if (event->sequence != state->sequence ||
+        event->total_len != state->total_len ||
+        event->offset != state->received) {
+        state->failed = 1;
+        return -1;
+    }
+    memcpy(state->assembly + event->offset, payload, event->chunk_len);
+    state->received += event->chunk_len;
+    if (state->received != state->total_len)
+        return 0;
+
+    complete = state->assembly;
+    state->assembly = NULL;
+    state->received = 0;
+    state->total_len = 0;
+    if (deliver_complete(state, complete, event->total_len) != 0) {
+        free(complete);
+        state->failed = 1;
+        return -1;
+    }
+    if (state->live)
+        free(complete);
+    if (state->live_pending) {
+        if (queue_flush(state) != 0) {
+            state->failed = 1;
+            return -1;
+        }
+        state->live_pending = 0;
+        state->live = 1;
+    }
+    return 0;
+}
+
+static int set_capture_enabled(int enabled_fd, uint32_t value)
+{
+    uint32_t key = 0;
+    return bpf_map_update_elem(enabled_fd, &key, &value, BPF_ANY);
+}
+
+static int stats_are_clean(int stats_fd)
+{
+    uint32_t key = 0;
+    struct repl_bpf_stats stats = {0};
+
+    if (bpf_map_lookup_elem(stats_fd, &key, &stats) != 0)
+        return 0;
+    if (stats.dropped_commands == 0 && stats.read_errors == 0 &&
+        stats.ring_full == 0 && stats.tail_call_failures == 0)
+        return 1;
+    fprintf(stderr,
+            "repl_forwarder: eBPF 捕获失败，参数错误=%llu，读取失败=%llu，"
+            "ring满=%llu，tail-call失败=%llu\n",
+            (unsigned long long)stats.dropped_commands,
+            (unsigned long long)stats.read_errors,
+            (unsigned long long)stats.ring_full,
+            (unsigned long long)stats.tail_call_failures);
+    return 0;
+}
+
+static int handle_control(forward_state_t *state, int enabled_fd)
+{
+    struct repl_ipc_header header;
+
+    if (read_all(client_fd, &header, sizeof(header)) != 0)
+        return -1;
+    if (header.type == REPL_IPC_TARGET &&
+        header.length == sizeof(struct repl_ipc_target)) {
+        struct repl_ipc_target target;
+        struct repl_ipc_status status = {.status = -1};
+
+        if (read_all(client_fd, &target, sizeof(target)) != 0)
+            return -1;
+        if (replica_fd >= 0)
+            close(replica_fd);
+        replica_fd = connect_replica(&target);
+        if (replica_fd >= 0 && set_capture_enabled(enabled_fd, 1) == 0)
+            status.status = 0;
+        if (send_all(client_fd, &status, sizeof(status)) != 0 ||
+            status.status != 0)
+            return -1;
+        return 0;
+    }
+    if (header.type == REPL_IPC_LIVE && header.length == 0) {
+        if (replica_fd < 0)
+            return -1;
+        if (state->assembly != NULL) {
+            state->live_pending = 1;
+        } else {
+            if (queue_flush(state) != 0)
+                return -1;
+            state->live = 1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+static int serve_client(struct ring_buffer *ring, forward_state_t *state,
+                        int enabled_fd, int stats_fd)
+{
+    struct pollfd fds[2] = {
+        {.fd = ring_buffer__epoll_fd(ring), .events = POLLIN},
+        {.fd = client_fd, .events = POLLIN},
+    };
+    int result = -1;
+
+    while (running) {
+        int ready = poll(fds, 2, 1000);
+
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        /* 先消费已提交的写操作，再处理 LIVE，保证 FIFO 顺序。 */
+        if ((fds[0].revents & POLLIN) && ring_buffer__consume(ring) < 0)
+            break;
+        if (state->failed || !stats_are_clean(stats_fd))
+            break;
+        if (fds[1].revents & POLLIN) {
+            if (handle_control(state, enabled_fd) != 0)
+                break;
+        }
+        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))
+            break;
+    }
+    if (!running)
+        result = 0;
+    (void)set_capture_enabled(enabled_fd, 0);
+    return result;
+}
+
+int main(int argc, char **argv)
+{
+    const char *bpf_path = "src/ebpf/repl_bpf.o";
+    struct bpf_object *object = NULL;
+    struct bpf_program *program;
+    struct bpf_program *chunk_program;
+    struct bpf_link *link = NULL;
+    struct ring_buffer *ring = NULL;
+    struct bpf_uprobe_opts options = {0};
+    struct sockaddr_un address = {0};
+    forward_state_t state = {0};
+    char exe_link[64];
+    char exe_path[4096];
+    ssize_t exe_len;
+    long offset;
+    int events_fd;
+    int enabled_fd;
+    int stats_fd;
+    int programs_fd;
+    int chunk_program_fd;
+    pid_t target_pid;
+    int result = 1;
+
+    if (argc < 2 || argc > 3) {
+        fprintf(stderr, "用法: %s <kvstore-pid> [repl_bpf.o]\n", argv[0]);
+        return 1;
+    }
+    target_pid = (pid_t)strtol(argv[1], NULL, 10);
+    if (target_pid <= 0)
+        return 1;
+    if (argc == 3)
+        bpf_path = argv[2];
+
+    snprintf(exe_link, sizeof(exe_link), "/proc/%d/exe", target_pid);
+    exe_len = readlink(exe_link, exe_path, sizeof(exe_path) - 1);
+    if (exe_len <= 0) {
+        perror("读取主进程可执行文件");
+        goto cleanup;
+    }
+    exe_path[exe_len] = '\0';
+    offset = find_function_offset(exe_path, "kvs_repl_commit_raw");
+    if (offset < 0) {
+        fprintf(stderr, "找不到 kvs_repl_commit_raw 符号\n");
+        goto cleanup;
+    }
+
+    object = bpf_object__open_file(bpf_path, NULL);
+    if (libbpf_get_error(object)) {
+        object = NULL;
+        fprintf(stderr, "打开 %s 失败\n", bpf_path);
+        goto cleanup;
+    }
+    {
+        int load_error = bpf_object__load(object);
+
+        if (load_error != 0) {
+            int saved_errno = errno;
+            char libbpf_error[128];
+
+            if (libbpf_strerror(load_error, libbpf_error,
+                                sizeof(libbpf_error)) != 0)
+                snprintf(libbpf_error, sizeof(libbpf_error),
+                         "未知 libbpf 错误");
+            fprintf(stderr,
+                    "加载 eBPF 失败: libbpf=%d (%s), errno=%d (%s), euid=%ld\n",
+                    load_error, libbpf_error, saved_errno,
+                    strerror(saved_errno), (long)geteuid());
+            fprintf(stderr,
+                    "请查看上方 verifier 日志中 processed 行之前的首条错误。\n");
+            goto cleanup;
+        }
+    }
+    program = bpf_object__find_program_by_name(object,
+                                               "capture_committed_resp");
+    chunk_program = bpf_object__find_program_by_name(object,
+                                                     "emit_large_chunk");
+    events_fd = bpf_object__find_map_fd_by_name(object, "repl_events");
+    enabled_fd = bpf_object__find_map_fd_by_name(object, "repl_enabled");
+    stats_fd = bpf_object__find_map_fd_by_name(object, "repl_stats");
+    programs_fd = bpf_object__find_map_fd_by_name(object,
+                                                  "repl_chunk_programs");
+    if (program == NULL || chunk_program == NULL || events_fd < 0 ||
+        enabled_fd < 0 || stats_fd < 0 || programs_fd < 0)
+        goto cleanup;
+    chunk_program_fd = bpf_program__fd(chunk_program);
+    {
+        uint32_t key = 0;
+
+        if (chunk_program_fd < 0 ||
+            bpf_map_update_elem(programs_fd, &key, &chunk_program_fd,
+                                BPF_ANY) != 0) {
+            perror("注册 eBPF 分块 tail-call 程序");
+            goto cleanup;
+        }
+    }
+    ring = ring_buffer__new(events_fd, handle_chunk, &state, NULL);
+    if (libbpf_get_error(ring)) {
+        ring = NULL;
+        goto cleanup;
+    }
+    options.sz = sizeof(options);
+    link = bpf_program__attach_uprobe_opts(program, target_pid, exe_path,
+                                           (size_t)offset, &options);
+    if (libbpf_get_error(link)) {
+        link = NULL;
+        fprintf(stderr, "挂载 kvs_repl_commit_raw uprobe 失败\n");
+        goto cleanup;
+    }
+
+    snprintf(socket_path, sizeof(socket_path), "%s%d.sock",
+             REPL_IPC_SOCKET_PREFIX, target_pid);
+    unlink(socket_path);
+    listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listen_fd < 0)
+        goto cleanup;
+    address.sun_family = AF_UNIX;
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", socket_path);
+    if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
+        listen(listen_fd, 1) != 0) {
+        perror("监听主进程 IPC");
+        goto cleanup;
+    }
+
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+    printf("repl_forwarder: 已附加 PID %d，等待 %s\n",
+           target_pid, socket_path);
+    client_fd = accept(listen_fd, NULL, NULL);
+    if (client_fd < 0)
+        goto cleanup;
+    result = serve_client(ring, &state, enabled_fd, stats_fd) == 0 ? 0 : 1;
+
+cleanup:
+    queue_clear(&state);
+    if (replica_fd >= 0)
+        close(replica_fd);
+    if (client_fd >= 0)
+        close(client_fd);
+    if (listen_fd >= 0)
+        close(listen_fd);
+    if (socket_path[0] != '\0')
+        unlink(socket_path);
+    if (link != NULL)
+        bpf_link__destroy(link);
+    if (ring != NULL)
+        ring_buffer__free(ring);
+    if (object != NULL)
+        bpf_object__close(object);
+    return result;
+}

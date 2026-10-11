@@ -5,91 +5,215 @@
 
 #include "repl_common.h"
 
-struct  resp_request{
-    int argc;
-    char **argv;
-    unsigned long *argv_len;
-};//用户态resp_request_t在ebpf的布局, 保持字段顺序和类型一致
-
-//key 是执行写命令的 pid/tid, value 是本次 request 的地址. uprobe 返回后, execute_request() 函数体立即查询并删除这个标记。
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, REPL_RING_SIZE);
+} repl_events SEC(".maps");
 
 struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 4096);
-    __type(key, __u64);
-    __type(value, struct repl_write_mark);
-} write_marks SEC(".maps");
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} repl_enabled SEC(".maps");
 
-static __always_inline int command_equal(
-    const char *command,
-    char c0,
-    char c1,
-    char c2)
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} repl_sequence SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct repl_bpf_stats);
+} repl_stats SEC(".maps");
+
+struct repl_capture_state {
+    __u64 resp;
+    __u64 sequence;
+    __u32 total_len;
+    __u32 offset;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct repl_capture_state);
+} repl_capture_state SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} repl_chunk_programs SEC(".maps");
+
+static __always_inline void record_drop(void)
 {
-    return command[0] == c0 &&
-            command[1] == c1 &&
-            command[2] == c2 &&
-            command[3] == '\0';
+    __u32 key = 0;
+    struct repl_bpf_stats *stats = bpf_map_lookup_elem(&repl_stats, &key);
+
+    if (stats != 0)
+        __sync_fetch_and_add(&stats->dropped_commands, 1);
 }
 
-//挂载到execute_request()入口, 并获取第一个参数resp_request_t *request
-//x86-64 下使用 PT_REGS_PARM1(ctx) 获取第一个参数。
-SEC("uprobe/execute_request")
-int capture_write_command(struct pt_regs *ctx){
-    struct resp_request *request;
-    char **argv = NULL;
-    char *command_ptr = NULL;
-    char command[8] = {};
+#define DEFINE_EMIT_EVENT(function_name, event_type)                         \
+static __always_inline int function_name(const char *resp, __u32 len,       \
+                                          __u64 sequence)                    \
+{                                                                            \
+    struct event_type *event;                                                \
+                                                                             \
+    event = bpf_ringbuf_reserve(&repl_events, sizeof(*event), 0);            \
+    if (event == 0)                                                          \
+        return -1;                                                           \
+    event->header.sequence = sequence;                                       \
+    event->header.total_len = len;                                           \
+    event->header.offset = 0;                                                \
+    event->header.chunk_len = len;                                           \
+    event->header.reserved = 0;                                              \
+    if (bpf_probe_read_user(event->data, len, resp) != 0) {                  \
+        bpf_ringbuf_discard(event, 0);                                       \
+        return -2;                                                           \
+    }                                                                        \
+    bpf_ringbuf_submit(event, 0);                                            \
+    return 0;                                                                \
+}
 
-    int argc = 0;
-    int command_len;
-    __u64 pid_tgid;
-    struct repl_write_mark mark = {};
+DEFINE_EMIT_EVENT(emit_tiny_event, repl_tiny_chunk_event)
+DEFINE_EMIT_EVENT(emit_medium_event, repl_medium_chunk_event)
+DEFINE_EMIT_EVENT(emit_small_event, repl_chunk_event)
 
-    //获取excute_request()的第一个参数
+static __always_inline void record_emit_result(struct repl_bpf_stats *stats,
+                                                int result)
+{
+    if (result == -2)
+        __sync_fetch_and_add(&stats->read_errors, 1);
+    else if (result != 0)
+        __sync_fetch_and_add(&stats->ring_full, 1);
+}
 
-    request = (struct resp_request *)PT_REGS_PARM1(ctx);
+SEC("uprobe/repl_emit_large_chunk")
+int emit_large_chunk(struct pt_regs *ctx)
+{
+    struct repl_capture_state *state;
+    struct repl_large_chunk_event *event;
+    struct repl_bpf_stats *stats;
+    __u32 verifier_remaining;
+    __u32 remaining;
+    __u32 chunk_len;
+    __u32 next_offset;
+    __u32 key = 0;
 
-    if(request == NULL)
+    state = bpf_map_lookup_elem(&repl_capture_state, &key);
+    stats = bpf_map_lookup_elem(&repl_stats, &key);
+    if (state == 0 || stats == 0)
         return 0;
-    
-    //===========uprobe访问用户态程序内存, 使用bpf_probe_read_user()获取请求信息到event中===============
-    if(bpf_probe_read_user(&argc, sizeof(argc), &request->argc)!=0){
-        return 0;//首先获取参数量, 获取失败返回0
-    }//读取参数量
-    if(argc < 2 || argc > 3)
-        return 0;//校验参数量, SET/MODE有三个参数,DEL有两个,参数量不匹配返回0;
-    if(bpf_probe_read_user(&argv, sizeof(argv), &request->argv)!=0){
-        return 0;//获取指向参数数组的指针地址
+    if (state->resp == 0 || state->total_len == 0 ||
+        state->total_len > REPL_MAX_MESSAGE_SIZE ||
+        state->offset >= state->total_len) {
+        __sync_fetch_and_add(&stats->dropped_commands, 1);
+        return 0;
     }
-    if(argv == NULL)
-        return 0;//校验地址
-    if(bpf_probe_read_user(&command_ptr, sizeof(command_ptr),&argv[0])!=0){
-        return 0;//获取第一个参数/命令的地址
+
+    remaining = state->total_len - state->offset;
+    if (remaining >= REPL_LARGE_CHUNK_SIZE) {
+        chunk_len = REPL_LARGE_CHUNK_SIZE;
+    } else {
+        verifier_remaining = remaining;
+        __asm__ __volatile__("" : "+r"(verifier_remaining));
+        chunk_len = verifier_remaining & (REPL_LARGE_CHUNK_SIZE - 1U);
     }
-    if(command_ptr==NULL)
-        return 0;
-    command_len = bpf_probe_read_user_str(command, sizeof(command), command_ptr);//从用户态读取命令字符串
-    if(command_len <= 0) 
-        return 0;
-    int is_set = command_equal(command, 'S', 'E', 'T');
-    int is_mod = command_equal(command, 'M', 'O', 'D');
-    int is_del = command_equal(command, 'D', 'E', 'L');
-    //忽略其他命令(GET,EXIST...)
-    if(!is_set && !is_mod && !is_del)
-        return 0;
-    if((is_set || is_mod) && argc != 3)
-        return 0;
-    if(is_del &&argc !=2)
+    if (chunk_len == 0)
         return 0;
 
-    /*
-     * 到这里已经确认是 SET/MOD/DEL。只记录发现结果和 request 地址，
-     * 不读取 key/value，因此单条命令不再受 eBPF 固定事件大小限制。
-     */
-    pid_tgid = bpf_get_current_pid_tgid();
-    mark.request_addr = (__u64)request;
-    bpf_map_update_elem(&write_marks, &pid_tgid, &mark, BPF_ANY);
+    event = bpf_ringbuf_reserve(&repl_events, sizeof(*event), 0);
+    if (event == 0) {
+        __sync_fetch_and_add(&stats->ring_full, 1);
+        return 0;
+    }
+    event->header.sequence = state->sequence;
+    event->header.total_len = state->total_len;
+    event->header.offset = state->offset;
+    event->header.chunk_len = chunk_len;
+    event->header.reserved = 0;
+    if (bpf_probe_read_user(event->data, chunk_len,
+                            (const char *)state->resp + state->offset) != 0) {
+        bpf_ringbuf_discard(event, 0);
+        __sync_fetch_and_add(&stats->read_errors, 1);
+        return 0;
+    }
+    bpf_ringbuf_submit(event, 0);
+
+    next_offset = state->offset + chunk_len;
+    if (next_offset < state->total_len) {
+        state->offset = next_offset;
+        bpf_tail_call(ctx, &repl_chunk_programs, 0);
+        __sync_fetch_and_add(&stats->tail_call_failures, 1);
+    }
     return 0;
 }
-char LICENSE[] SEC("license") = "GPL";//声明 eBPF 程序的许可证
+
+/* 该探针只在客户端写操作成功提交后触发。 */
+SEC("uprobe/kvs_repl_commit_raw")
+int capture_committed_resp(struct pt_regs *ctx)
+{
+    const char *resp = (const char *)PT_REGS_PARM1(ctx);
+    __u64 len = (__u64)PT_REGS_PARM2(ctx);
+    struct repl_bpf_stats *stats;
+    __u64 *counter;
+    __u64 sequence;
+    __u32 *enabled;
+    __u32 key = 0;
+
+    enabled = bpf_map_lookup_elem(&repl_enabled, &key);
+    if (enabled == 0 || *enabled == 0)
+        return 0;
+    if (resp == 0 || len == 0 || len > REPL_MAX_MESSAGE_SIZE) {
+        record_drop();
+        return 0;
+    }
+    counter = bpf_map_lookup_elem(&repl_sequence, &key);
+    stats = bpf_map_lookup_elem(&repl_stats, &key);
+    if (counter == 0 || stats == 0)
+        return 0;
+    sequence = __sync_fetch_and_add(counter, 1) + 1;
+
+    if (len <= REPL_TINY_CHUNK_SIZE) {
+        record_emit_result(stats,
+                           emit_tiny_event(resp, (__u32)len, sequence));
+        return 0;
+    }
+    if (len <= REPL_MEDIUM_CHUNK_SIZE) {
+        record_emit_result(stats,
+                           emit_medium_event(resp, (__u32)len, sequence));
+        return 0;
+    }
+    if (len <= REPL_CHUNK_SIZE) {
+        record_emit_result(stats,
+                           emit_small_event(resp, (__u32)len, sequence));
+        return 0;
+    }
+
+    {
+        struct repl_capture_state *state;
+
+        state = bpf_map_lookup_elem(&repl_capture_state, &key);
+        if (state == 0) {
+            __sync_fetch_and_add(&stats->dropped_commands, 1);
+            return 0;
+        }
+        state->resp = (__u64)resp;
+        state->sequence = sequence;
+        state->total_len = (__u32)len;
+        state->offset = 0;
+        bpf_tail_call(ctx, &repl_chunk_programs, 0);
+        __sync_fetch_and_add(&stats->tail_call_failures, 1);
+    }
+    return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";

@@ -3,12 +3,45 @@
 
 #include <linux/types.h>
 
-/*
- * eBPF 只判断当前请求是不是写命令，不再复制 key/value。
- * value 保存 execute_request() 收到的 request 地址。用户态在函数体刚
- * 开始、request 仍然有效时核对该地址，然后自行深拷贝完整请求。
- */
-struct repl_write_mark {
-    __u64 request_addr;
+#define REPL_TINY_CHUNK_SIZE 256U
+#define REPL_MEDIUM_CHUNK_SIZE 1024U
+#define REPL_CHUNK_SIZE 4096U
+#define REPL_LARGE_CHUNK_SIZE (128U * 1024U)
+#define REPL_MAX_MESSAGE_SIZE (4U * 1024U * 1024U)
+#define REPL_RING_SIZE (16U * 1024U * 1024U)
+
+struct repl_chunk_header {
+    __u64 sequence;
+    __u32 total_len;
+    __u32 offset;
+    __u32 chunk_len;
+    __u32 reserved;
+};
+
+struct repl_chunk_event {
+    struct repl_chunk_header header;
+    char data[REPL_CHUNK_SIZE];
+};
+
+struct repl_tiny_chunk_event {
+    struct repl_chunk_header header;
+    char data[REPL_TINY_CHUNK_SIZE];
+};
+
+struct repl_medium_chunk_event {
+    struct repl_chunk_header header;
+    char data[REPL_MEDIUM_CHUNK_SIZE];
+};
+
+struct repl_large_chunk_event {
+    struct repl_chunk_header header;
+    char data[REPL_LARGE_CHUNK_SIZE];
+};
+
+struct repl_bpf_stats {
+    __u64 dropped_commands;
+    __u64 read_errors;
+    __u64 ring_full;
+    __u64 tail_call_failures;
 };
 #endif

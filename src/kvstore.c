@@ -678,7 +678,7 @@ int execute_request(resp_request_t *request, char **response){
 	if(request == NULL || response == NULL || request->argc <= 0 ||
 	   request->argv == NULL)
 		return -1;
-	//按配置使用 NETWORK 直接识别或消费 eBPF 标记，此时 request 仍有效，可以安全深拷贝。
+	//NETWORK 模式直接识别请求；EBPF 模式在成功响应后捕获原始 RESP。
 	repl_capture_request(request);
     char *tokens[request->argc];
 	for(size_t i=0;i<request->argc;i++){
