@@ -21,8 +21,8 @@ git submodule update --init
 ```
 遇到网络问题可配置代理:
 ```
-git config --global http.proxy http://127.0.0.1:<port>
-git config --global https.proxy http://127.0.0.1:<port>
+git config --global http.proxy http://x.x.x.1:<port>
+git config --global https.proxy http://x.x.x.1:<port>
 ```
 ### 创建并把软件RDMA实例(rxe0)绑定到底层物理网卡
 ```
@@ -40,13 +40,19 @@ make            #编译kvstore程序/客户端程序
 ```
 sudo ./kvstore
 ```
+当 `REPLICATION_MODE = EBPF` 时，在主节点启动后、从节点启动前运行独立转发守护进程：
+```
+sudo ./repl_forwarder $(pgrep -n -x kvstore)
+```
+守护进程将 uprobe 挂载到主进程的 `kvs_repl_commit_raw()` 通知点。写命令成功后，eBPF 将原始 RESP 写入 ring buffer；普通命令按实际长度选择 256 B、1 KiB 或 4 KiB 紧凑事件，大命令按 128 KiB 分块。守护进程重组完整命令、缓存首次同步期间的增量，并在首次同步完成后通过 TCP 按 FIFO 顺序转发。`REPLICATION_MODE = NETWORK` 时不需要启动该守护进程。
+
 ### 启动从节点
 修改 /kvsotre/config/config.ini 中的**ROLE**的值为**SLAVE**
 ```
 sudo ./kvstore
 ```
 ### 节点属性配置
-通过修改 /kvsotre/config/config.ini 修改节点属性, 包括**主节点ip, 开放端口, 持久化文件路径, 节点角色, 持久化方式, 存储引擎**
+通过修改 /kvsotre/config/config.ini 修改节点属性, 包括**主节点ip, 开放端口, 持久化文件路径, 节点角色, 持久化方式, 存储引擎**。`REPLICATION_MODE` 控制增量捕获方式：`EBPF` 使用 uprobe 捕获，`NETWORK` 在应用层直接将写命令加入 TCP 转发队列。
 
 ### 客户端操作
 ```
@@ -357,15 +363,15 @@ bash run_long_command_test.sh
 
 **核心步骤:**
 
-**整体逻辑:** 首次同步后, 主节点在该线程的m_sync_server()中加载ebpf程序, 过滤用户的写操作, 并通过tcp转发给从节点的replication_server()增量服务.
+**整体逻辑:** 独立 `repl_forwarder` 守护进程加载 eBPF 并挂载主进程的成功写通知点。首次同步开始后捕获原始 RESP，RDMA 快照完成前缓存，完成后通过 TCP 转发给从节点的 `replication_server()` 增量服务。
 
 **主节点的ebpf逻辑:**
 
-1. **捕获写命令(ebpf程序):** 段标记write_marks, 加载ebpf程序时创建bpf map对象, 返回fd供BPF程序/用户态读写->设置探针SEC挂载到命令执行入口("uprobe/execute_request")->execute_request()触发capture_write_command(),解析命令结构体, 捕获写命令并复制进write_marks
+1. **成功后通知:** 网络层保留当前命令的原始 RESP；`SET/MOD/DEL` 执行并持久化成功、返回 `+OK` 后调用 `kvs_repl_commit_raw(resp, len)`。从节点回放连接不会触发通知，避免复制循环。
 
-2. **消息复制队列():** 在命令执行函数execute_request()的入a口执行repl_capture_request(), 消费一个write_marks, 将其加入消息复制队列
+2. **eBPF 分块捕获:** uprobe 挂载到 `kvs_repl_commit_raw()`，普通命令按长度使用 256 B、1 KiB 或 4 KiB 事件，较大的原始 RESP 按 128 KiB 分块，最大支持 4 MiB。每块携带命令序号、总长度和偏移；ring buffer 满或读取失败时守护进程停止当前复制会话，避免静默发送残缺命令。大块路径使用最多 32 次 tail call，每次程序只处理一块，避免 Linux 5.15 verifier 展开循环状态。
 
-3. **主节点主动连接从节点:** bpf_object__open_file()打开ebpf程序->bpf_object__load()把已经open好的eBPF ELF对象加载进内核->bpf_object__find_program_by_name()从已加载bpf_object按名字查找 eBPF 程序实例(capture_write_command), 用于后续attach挂载->bpf_object__find_map_fd_by_name()从bpf_object按map名获取map的fd, 供用户态读写BPF映射(write_marks)->find_function_offset()解析目标 ELF,取出指定函数在二进制内的文件偏移->bpf_program__attach_uprobe_opts()在当前进程二进制文件内offset位置挂载uprobe探针->持续执行消息出队和增量转发
+3. **守护进程重组转发:** `repl_forwarder` 校验序号和连续偏移后重组完整 RESP。收到主进程的 `TARGET` 控制消息才开启捕获；收到 RDMA ACK 对应的 `LIVE` 消息后先清空同步期间 FIFO，再实时发送后续命令。主进程不加载 libbpf、不查询 BPF map，也不为 EBPF 模式重新编码或逐条发送 IPC。
 
 **关键代码:** `kvsotre/src/network/kvs_ntyco.c`, `kvsotre/src/kvs_sync.c`
 
