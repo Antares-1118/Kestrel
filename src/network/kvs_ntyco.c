@@ -24,6 +24,7 @@
 #define CQ_DEPTH 16
 #define REPL_TCP_PORT 2003
 #define CLIENT_READ_BUFFER_SIZE 8192
+#define RDMA_READ_CHUNK_SIZE (1024U * 1024U)
 
 static double elapsed_seconds(const struct timespec *start,
 			      const struct timespec *end)
@@ -1044,8 +1045,6 @@ void s_sync_server(void *arg)
 	if (info.data_len > 0) {
 		char *snapshot = mem_alloc(info.data_len);
 		struct ibv_mr *local_mr = NULL;
-		struct ibv_sge sge = {0};
-		struct ibv_send_wr wr = {0}, *bad = NULL;
 		void *inst = NULL;
 		struct timespec transfer_start, transfer_end;
 
@@ -1062,23 +1061,36 @@ void s_sync_server(void *arg)
 			goto cleanup;
 		}
 
-		sge.addr = (uintptr_t)snapshot;
-		sge.length = info.data_len;
-		sge.lkey = local_mr->lkey;
-		wr.wr_id = (uintptr_t)snapshot;
-		wr.opcode = IBV_WR_RDMA_READ;
-		wr.send_flags = IBV_SEND_SIGNALED;
-		wr.sg_list = &sge;
-		wr.num_sge = 1;
-		wr.wr.rdma.remote_addr = info.remote_addr;
-		wr.wr.rdma.rkey = info.remote_rkey;
-
 		clock_gettime(CLOCK_MONOTONIC, &transfer_start);
-		if (ibv_post_send(conn.id->qp, &wr, &bad) != 0 ||
-		    rdma_wait_cq(conn.cq) != 0) {
-			ibv_dereg_mr(local_mr);
-			mem_free(snapshot);
-			goto cleanup;
+		for (size_t offset = 0; offset < info.data_len;) {
+			size_t remaining = (size_t)info.data_len - offset;
+			uint32_t chunk_len = remaining > RDMA_READ_CHUNK_SIZE
+				? RDMA_READ_CHUNK_SIZE : (uint32_t)remaining;
+			struct ibv_sge sge = {
+				.addr = (uintptr_t)(snapshot + offset),
+				.length = chunk_len,
+				.lkey = local_mr->lkey,
+			};
+			struct ibv_send_wr wr = {
+				.wr_id = (uintptr_t)(snapshot + offset),
+				.opcode = IBV_WR_RDMA_READ,
+				.send_flags = IBV_SEND_SIGNALED,
+				.sg_list = &sge,
+				.num_sge = 1,
+				.wr.rdma = {
+					.remote_addr = info.remote_addr + offset,
+					.rkey = info.remote_rkey,
+				},
+			};
+			struct ibv_send_wr *bad = NULL;
+
+			if (ibv_post_send(conn.id->qp, &wr, &bad) != 0 ||
+			    rdma_wait_cq(conn.cq) != 0) {
+				ibv_dereg_mr(local_mr);
+				mem_free(snapshot);
+				goto cleanup;
+			}
+			offset += chunk_len;
 		}
 		clock_gettime(CLOCK_MONOTONIC, &transfer_end);
 		log_sync_rate("RDMA", "slave", info.data_len,
