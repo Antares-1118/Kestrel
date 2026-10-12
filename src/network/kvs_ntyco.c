@@ -888,8 +888,6 @@ void m_sync_server(void *arg)
 	info.remote_addr = snapshot_mr == NULL ? 0 : (uint64_t)snapshot_mr->addr;
 	info.remote_rkey = snapshot_mr == NULL ? 0 : snapshot_mr->rkey;
 	info.data_len = (uint32_t)snapshot_len;
-	fprintf(stderr, "FULL_SYNC metadata mode=RDMA side=master bytes=%zu\n",
-	        snapshot_len);
 
 	//从节点拿到 private_data 后可能立刻 RDMA READ 并 SEND ACK，因此在 accept 之前先把 ACK 的 RECV 挂到 RQ。
 	if (rdma_post_recv(&conn, &ack, sizeof(ack), &ack_mr) != 0)
@@ -1037,9 +1035,6 @@ void s_sync_server(void *arg)
 	memcpy(&info, event->param.conn.private_data, sizeof(info));
 	rdma_ack_cm_event(event);
 	event = NULL;
-	fprintf(stderr, "FULL_SYNC metadata mode=RDMA side=slave bytes=%u\n",
-	        info.data_len);
-
 	//printf("从节点: 已连接主节点，快照大小=%u 字节\n", info.data_len);
 
 	if (info.data_len > 0) {
@@ -1114,9 +1109,6 @@ void s_sync_server(void *arg)
 		ibv_dereg_mr(local_mr);
 		mem_free(snapshot);
 	}
-	if (info.data_len == 0)
-		fprintf(stderr, "FULL_SYNC mode=RDMA side=slave bytes=0 elapsed_ms=0.000 rate=0.00 MiB/s\n");
-
 	/* 仍保留应用层 ACK：告诉主节点 RDMA READ + 本地快照加载已经完成。
 	 * 主节点没有发送快照数据；这个 SEND 方向是从节点 -> 主节点。 */
 	{
@@ -1160,9 +1152,6 @@ static void *rdma_thread_main(void *arg)
 	port = thread_arg->port;
 	is_master = thread_arg->is_master;
 	mem_free(thread_arg);
-	fprintf(stderr, "FULL_SYNC begin mode=%s side=%s\n",
-	        g_config.FULL_SYNC_MODE, is_master ? "master" : "slave");
-
 	if (strcmp(g_config.FULL_SYNC_MODE, "SENDFILE") == 0) {
 		if (is_master) {
 			if (sendfile_sync_master() != 0)
@@ -1327,27 +1316,20 @@ static int sendfile_sync_slave(void)
 	char *snapshot = NULL;
 	void *inst = sync_engine_instance();
 	char ack = 1;
-	struct timespec transfer_start, transfer_end;
 	if (fd < 0 || inst == NULL) return -1;
 	if (tcp_recv_all(fd, &net_len, sizeof(net_len)) != 0) goto fail;
 	snapshot_len = net_to_host64(net_len);
 	if (snapshot_len > SIZE_MAX) goto fail;
-	clock_gettime(CLOCK_MONOTONIC, &transfer_start);
 	if (snapshot_len != 0) {
 		snapshot = mem_alloc((size_t)snapshot_len);
 		if (snapshot == NULL || tcp_recv_all(fd, snapshot, (size_t)snapshot_len) != 0)
 			goto fail;
-		clock_gettime(CLOCK_MONOTONIC, &transfer_end);
 		if (kvs_rdma_rdb_load(inst, snapshot, (size_t)snapshot_len) != 0) {
 			fprintf(stderr, "从节点: sendfile 快照解析失败 engine=%s len=%zu\n",
 			        g_config.ENGINE, (size_t)snapshot_len);
 			goto fail;
 		}
 	}
-	if (snapshot_len == 0)
-		clock_gettime(CLOCK_MONOTONIC, &transfer_end);
-	log_sync_rate("SENDFILE", "slave", (size_t)snapshot_len,
-	              &transfer_start, &transfer_end);
 	if (send_all(fd, &ack, 1) != 0) goto fail;
 	if (snapshot != NULL) mem_free(snapshot);
 	close(fd);

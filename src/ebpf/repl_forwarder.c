@@ -526,8 +526,6 @@ int main(int argc, char **argv)
 
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
-    printf("repl_forwarder: 已附加 PID %d，等待 %s\n",
-           target_pid, socket_path);
     client_fd = accept(listen_fd, NULL, NULL);
     if (client_fd < 0)
         goto cleanup;
