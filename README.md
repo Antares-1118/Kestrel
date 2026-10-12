@@ -40,19 +40,34 @@ make            #编译kvstore程序/客户端程序
 ```
 sudo ./kvstore
 ```
-当 `REPLICATION_MODE = EBPF` 时，在主节点启动后、从节点启动前运行独立转发守护进程：
+当 `REPLICATION_MODE = EBPF` 时，在主节点启动后、从节点启动前运行独立转发转发进程：
 ```
 sudo ./repl_forwarder $(pgrep -n -x kvstore)
 ```
-守护进程将 uprobe 挂载到主进程的 `kvs_repl_commit_raw()` 通知点。写命令成功后，eBPF 将原始 RESP 写入 ring buffer；普通命令按实际长度选择 256 B、1 KiB 或 4 KiB 紧凑事件，大命令按 128 KiB 分块。守护进程重组完整命令、缓存首次同步期间的增量，并在首次同步完成后通过 TCP 按 FIFO 顺序转发。`REPLICATION_MODE = NETWORK` 时不需要启动该守护进程。
+转发进程将 uprobe 挂载到主进程的 `kvs_repl_commit_raw()` 通知点。写命令成功后，eBPF 将原始 RESP 写入 ring buffer；普通命令按实际长度选择 256 B、1 KiB 或 4 KiB 紧凑事件，大命令按 128 KiB 分块。转发进程重组完整命令、缓存首次同步期间的增量，并在首次同步完成后通过 TCP 按 FIFO 顺序转发。`REPLICATION_MODE = NETWORK` 时不需要启动该转发进程。
 
 ### 启动从节点
 修改 /kvsotre/config/config.ini 中的**ROLE**的值为**SLAVE**
 ```
 sudo ./kvstore
 ```
+
+首次同步方式由 `FULL_SYNC_MODE` 控制：
+
+```ini
+FULL_SYNC_MODE = RDMA       ; 默认, RDMA READ 全量同步
+FULL_SYNC_MODE = SENDFILE   ; TCP sendfile 传输快照并加载到从节点
+```
+
+`SENDFILE` 使用 `full_sync_port`，默认 `2004`；增量复制仍使用 `m2s_port`。网络基准测试请独立运行系统 `iperf3`，不要修改 `FULL_SYNC_MODE`。
+
+```bash
+sudo apt install iperf3
+iperf3 -s -p 2004                 # 从节点
+iperf3 -c <从节点IP> -p 2004 -t 10 # 主节点
+```
 ### 节点属性配置
-通过修改 /kvsotre/config/config.ini 修改节点属性, 包括**主节点ip, 开放端口, 持久化文件路径, 节点角色, 持久化方式, 存储引擎**。`REPLICATION_MODE` 控制增量捕获方式：`EBPF` 使用 uprobe 捕获，`NETWORK` 在应用层直接将写命令加入 TCP 转发队列。
+通过修改 /kvsotre/config/config.ini 修改节点属性, 包括**主节点ip, 开放端口, 持久化文件路径, 节点角色, 持久化方式, 存储引擎**。`FULL_SYNC_MODE` 控制首次同步方式：`RDMA` 使用 RDMA READ，`SENDFILE` 使用 TCP sendfile。`REPLICATION_MODE` 控制增量捕获方式：`EBPF` 使用 uprobe 捕获，`NETWORK` 在应用层直接将写命令加入 TCP 转发队列。
 
 ### 客户端操作
 ```
@@ -191,7 +206,7 @@ bash run_long_command_test.sh
 #### 7.SAVE指令对性能的影响
 
 ##### 测试方案
-
+对比不同数据量下save指令耗时
 ##### 测试结果
 |Data|time|qps|
 |---|---|---|
@@ -204,6 +219,37 @@ bash run_long_command_test.sh
 ##### 结果分析
 100w条记录测试性能发生退化, 主要受内存池free策略影响. 当前free策略会从第一个尺寸档开始遍历所有页面寻找指针归属, 因此每次释放都会扫描大量页面(时间复杂度O(N²)), 使用glibc的内存方案时则没有大幅退化, 进一步验证了这一分析.
 1k条记录测试性能低, 推测主要原因是save操作固定开销(文件的打开与关闭, ring初始化等)占比较大无法被充分分摊.
+
+#### 8.主从同步性能的影响
+
+##### 8.1增量数据同步性能测试方案
+对比开启ebpf转发和网络转发情况下插入10w条数据的qps
+
+##### 测试结果
+|Method|qps|
+|---|---|
+|ebpf|14283|
+|network|12318|
+
+##### 结果分析
+100w条记录测试性能发生退化, 主要受内存池free策略影响. 当前free策略会从第一个尺寸档开始遍历所有页面寻找指针归属, 因此每次释放都会扫描大量页面(时间复杂度O(N²)), 使用glibc的内存方案时则没有大幅退化, 进一步验证了这一分析.
+1k条记录测试性能低, 推测主要原因是save操作固定开销(文件的打开与关闭, ring初始化等)占比较大无法被充分分摊.
+
+##### 8.2已有数据(首次)同步性能测试方案
+RDMA、sendfile 的同步速率可通过程序输出的 `FULL_SYNC` 日志对比；网络基准吞吐请单独运行 `iperf3`。
+
+##### 测试结果
+|Method|rate(2.8MB)|rate(14MB)|
+|---|---|---|
+|iperf3|1.12 MiB/s|1.12 MiB/s|
+|sendfile|1.02 MiB/s|1.03 MiB/s|
+|rdma|36 MiB/s|2.53 MiB/s|
+
+
+
+##### 结果分析
+
+
 
 ## 核心功能实现
 
@@ -363,15 +409,15 @@ bash run_long_command_test.sh
 
 **核心步骤:**
 
-**整体逻辑:** 独立 `repl_forwarder` 守护进程加载 eBPF 并挂载主进程的成功写通知点。首次同步开始后捕获原始 RESP，RDMA 快照完成前缓存，完成后通过 TCP 转发给从节点的 `replication_server()` 增量服务。
+**整体逻辑:** 独立 `repl_forwarder` 转发进程加载 eBPF 并挂载主进程的成功写通知点。首次同步开始后捕获原始 RESP，RDMA 快照完成前缓存，完成后通过 TCP 转发给从节点的 `replication_server()` 增量服务。
 
 **主节点的ebpf逻辑:**
 
 1. **成功后通知:** 网络层保留当前命令的原始 RESP；`SET/MOD/DEL` 执行并持久化成功、返回 `+OK` 后调用 `kvs_repl_commit_raw(resp, len)`。从节点回放连接不会触发通知，避免复制循环。
 
-2. **eBPF 分块捕获:** uprobe 挂载到 `kvs_repl_commit_raw()`，普通命令按长度使用 256 B、1 KiB 或 4 KiB 事件，较大的原始 RESP 按 128 KiB 分块，最大支持 4 MiB。每块携带命令序号、总长度和偏移；ring buffer 满或读取失败时守护进程停止当前复制会话，避免静默发送残缺命令。大块路径使用最多 32 次 tail call，每次程序只处理一块，避免 Linux 5.15 verifier 展开循环状态。
+2. **eBPF 分块捕获:** uprobe 挂载到 `kvs_repl_commit_raw()`，普通命令按长度使用 256 B、1 KiB 或 4 KiB 事件，较大的原始 RESP 按 128 KiB 分块，最大支持 4 MiB。每块携带命令序号、总长度和偏移；ring buffer 满或读取失败时转发进程停止当前复制会话，避免静默发送残缺命令。大块路径使用最多 32 次 tail call，每次程序只处理一块，避免 Linux 5.15 verifier 展开循环状态。
 
-3. **守护进程重组转发:** `repl_forwarder` 校验序号和连续偏移后重组完整 RESP。收到主进程的 `TARGET` 控制消息才开启捕获；收到 RDMA ACK 对应的 `LIVE` 消息后先清空同步期间 FIFO，再实时发送后续命令。主进程不加载 libbpf、不查询 BPF map，也不为 EBPF 模式重新编码或逐条发送 IPC。
+3. **转发进程重组转发:** `repl_forwarder` 校验序号和连续偏移后重组完整 RESP。收到主进程的 `TARGET` 控制消息才开启捕获；收到 RDMA ACK 对应的 `LIVE` 消息后先清空同步期间 FIFO，再实时发送后续命令。主进程不加载 libbpf、不查询 BPF map，也不为 EBPF 模式重新编码或逐条发送 IPC。
 
 **关键代码:** `kvsotre/src/network/kvs_ntyco.c`, `kvsotre/src/kvs_sync.c`
 
