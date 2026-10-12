@@ -10,7 +10,8 @@ int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len){
         off_t offset = 0;
         char *rdb_buf = malloc((size_t)offset); 
         for(int i=0; i<arr_inst->total; i++){
-            rdb_write_req_t *req = build_record(arr_inst->table[i].key, arr_inst->table[i].value, offset);
+            /* 网络快照固定使用逐条 CRC，不能受本地 CHECK_MODE=all 影响。 */
+            rdb_write_req_t *req = build_record_sv(arr_inst->table[i].key, arr_inst->table[i].value, offset);
             if(req == NULL){
                 return -1;
             }
@@ -36,7 +37,7 @@ int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len){
         char *rdb_buf = malloc((size_t)offset); 
         for(rbtree_node *node = rbt_inst->root == rbt_inst->nil ? rbt_inst->nil : rbtree_mini(rbt_inst, rbt_inst->root);
             node != rbt_inst->nil; node = rbtree_successor(rbt_inst, node)){
-                rdb_write_req_t *req = build_record(node->key, (const char *)node->value, offset);
+                rdb_write_req_t *req = build_record_sv(node->key, (const char *)node->value, offset);
                 if(req == NULL){
                 return -1;
                 }
@@ -61,7 +62,7 @@ int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len){
         char *rdb_buf = malloc((size_t)offset); 
         for(int i = 0; i < hash_inst->max_slots; i++){
             for(hashnode_t *node = hash_inst->nodes[i]; node != NULL; node = node->next){
-                rdb_write_req_t *req = build_record(node->key, node->value, offset);
+                rdb_write_req_t *req = build_record_sv(node->key, node->value, offset);
                 if(req == NULL){
                     return -1;
                 }
@@ -88,7 +89,7 @@ int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len){
         char *rdb_buf = malloc((size_t)offset); 
         for(kvs_st_node_t *node = st_inst->sentinel_node->next[0];
             node!=NULL;node=node->next[0]){
-                rdb_write_req_t *req = build_record(node->key, node->value, offset);
+                rdb_write_req_t *req = build_record_sv(node->key, node->value, offset);
                 if(req == NULL){
                     return -1;
                 }

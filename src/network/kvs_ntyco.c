@@ -17,11 +17,33 @@
 #include "kvs_sync.h"
 #include <stdatomic.h>
 #include <sys/un.h>
+#include <sys/sendfile.h>
+#include <time.h>
 #include "../ebpf/repl_ipc.h"
 #define QP_DEPTH 16
 #define CQ_DEPTH 16
 #define REPL_TCP_PORT 2003
 #define CLIENT_READ_BUFFER_SIZE 8192
+
+static double elapsed_seconds(const struct timespec *start,
+			      const struct timespec *end)
+{
+	return (double)(end->tv_sec - start->tv_sec) +
+	       (double)(end->tv_nsec - start->tv_nsec) / 1000000000.0;
+}
+
+static void log_sync_rate(const char *mode, const char *side,
+			  size_t bytes, const struct timespec *start,
+			  const struct timespec *end)
+{
+	double seconds = elapsed_seconds(start, end);
+	double mib_per_sec = seconds > 0.0
+		? (double)bytes / (1024.0 * 1024.0) / seconds : 0.0;
+
+	fprintf(stderr,
+	        "FULL_SYNC mode=%s side=%s bytes=%zu elapsed_ms=%.3f rate=%.2f MiB/s\n",
+	        mode, side, bytes, seconds * 1000.0, mib_per_sec);
+}
 
 typedef struct{
 	char *buf;
@@ -423,31 +445,44 @@ static int start_daemon_forwarder(const char *slave_ip,
 {
 	struct sockaddr_un address = {0};
 	struct repl_ipc_target target = {.port = g_config.m2s_port};
-	struct repl_ipc_status status;
+	struct repl_ipc_status status = {.status = -1};
+	int last_errno = ENOENT;
 
 	address.sun_family = AF_UNIX;
 	snprintf(address.sun_path, sizeof(address.sun_path), "%s%d.sock",
 	         REPL_IPC_SOCKET_PREFIX, getpid());
 	snprintf(target.ip, sizeof(target.ip), "%s", slave_ip);
-	for (int retry = 0; retry < 30; retry++) {
+	/* eBPF loading/verifier work happens before repl_forwarder creates its
+	 * socket.  Give the daemon enough time to finish that work instead of
+	 * failing the RDMA handshake after the old three-second window. */
+	for (int retry = 0; retry < 300; retry++) {
 		forwarder->forward_fd = socket(AF_UNIX, SOCK_STREAM, 0);
 		if (forwarder->forward_fd >= 0 &&
 		    connect(forwarder->forward_fd, (struct sockaddr *)&address,
 		            sizeof(address)) == 0)
 			break;
-		if (forwarder->forward_fd >= 0)
+		if (forwarder->forward_fd >= 0) {
+			last_errno = errno;
 			close(forwarder->forward_fd);
+		} else {
+			last_errno = errno;
+		}
 		forwarder->forward_fd = -1;
 		usleep(100000);
 	}
 	if (forwarder->forward_fd < 0) {
-		fprintf(stderr, "连接 repl_forwarder 失败: %s\n", address.sun_path);
+		fprintf(stderr, "连接 repl_forwarder 失败: %s (%s)\n",
+		        address.sun_path, strerror(last_errno));
 		return -1;
 	}
 	if (ipc_send_message(forwarder->forward_fd, REPL_IPC_TARGET,
 	                     &target, sizeof(target)) != 0 ||
 	    ipc_read_all(forwarder->forward_fd, &status, sizeof(status)) != 0 ||
 	    status.status != 0) {
+		fprintf(stderr, "repl_forwarder 握手失败: %s\n",
+		        status.status < 0 ? strerror(errno) : "目标从节点连接失败");
+		close(forwarder->forward_fd);
+		forwarder->forward_fd = -1;
 		return -1;
 	}
 	forwarder->daemon_mode = 1;
@@ -482,7 +517,7 @@ static int start_network_forwarder(const char *slave_ip,
 }
 
 static int start_repl_forwarder(const char *slave_ip,
-				repl_forwarder_t *forwarder)
+				 repl_forwarder_t *forwarder)
 {
 	int result;
 
@@ -852,6 +887,8 @@ void m_sync_server(void *arg)
 	info.remote_addr = snapshot_mr == NULL ? 0 : (uint64_t)snapshot_mr->addr;
 	info.remote_rkey = snapshot_mr == NULL ? 0 : snapshot_mr->rkey;
 	info.data_len = (uint32_t)snapshot_len;
+	fprintf(stderr, "FULL_SYNC metadata mode=RDMA side=master bytes=%zu\n",
+	        snapshot_len);
 
 	//从节点拿到 private_data 后可能立刻 RDMA READ 并 SEND ACK，因此在 accept 之前先把 ACK 的 RECV 挂到 RQ。
 	if (rdma_post_recv(&conn, &ack, sizeof(ack), &ack_mr) != 0)
@@ -878,13 +915,11 @@ void m_sync_server(void *arg)
 		goto snapshot_cleanup;
 	//printf("主节点: RDMA QP 已连接, 快照元数据已通过 CM private_data 交给从节点\n");
 
-	 
 	if (rdma_wait_cq(conn.cq) != 0 || ack.ok != 1) {//轮询完成队列, 仅提交过接收从节点ack的请求
 	//此时主节点不再 SEND 快照元数据, 也不 SEND 快照本体, 从节点使用 private_data 中的 addr/rkey/len 直接执行 RDMA READ
 		fprintf(stderr, "主节点: 从节点首次同步失败\n");
 		goto snapshot_cleanup;
 	}
-
 	//首次同步完成，现在开始发送同步期间缓存的命令，随后持续实时转发。
 	run_repl_forwarder(&forwarder);
 	stop_repl_forwarder(&forwarder);
@@ -1001,6 +1036,8 @@ void s_sync_server(void *arg)
 	memcpy(&info, event->param.conn.private_data, sizeof(info));
 	rdma_ack_cm_event(event);
 	event = NULL;
+	fprintf(stderr, "FULL_SYNC metadata mode=RDMA side=slave bytes=%u\n",
+	        info.data_len);
 
 	//printf("从节点: 已连接主节点，快照大小=%u 字节\n", info.data_len);
 
@@ -1010,6 +1047,7 @@ void s_sync_server(void *arg)
 		struct ibv_sge sge = {0};
 		struct ibv_send_wr wr = {0}, *bad = NULL;
 		void *inst = NULL;
+		struct timespec transfer_start, transfer_end;
 
 		if (info.remote_addr == 0 || info.remote_rkey == 0) {
 			fprintf(stderr, "从节点: 快照元数据无效\n");
@@ -1035,12 +1073,16 @@ void s_sync_server(void *arg)
 		wr.wr.rdma.remote_addr = info.remote_addr;
 		wr.wr.rdma.rkey = info.remote_rkey;
 
+		clock_gettime(CLOCK_MONOTONIC, &transfer_start);
 		if (ibv_post_send(conn.id->qp, &wr, &bad) != 0 ||
 		    rdma_wait_cq(conn.cq) != 0) {
 			ibv_dereg_mr(local_mr);
 			mem_free(snapshot);
 			goto cleanup;
 		}
+		clock_gettime(CLOCK_MONOTONIC, &transfer_end);
+		log_sync_rate("RDMA", "slave", info.data_len,
+		              &transfer_start, &transfer_end);
 
 		/* RDMA READ 完成后，快照内存才是完整的，才能交给解析器。 */
 		if (strcmp(g_config.ENGINE, "ARRAY") == 0) inst = &global_array;
@@ -1048,8 +1090,10 @@ void s_sync_server(void *arg)
 		else if (strcmp(g_config.ENGINE, "HASH") == 0) inst = &global_hash;
 		else if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) inst = &global_skiptable;
 
-		if (inst == NULL || kvs_rdma_rdb_load(inst, snapshot, info.data_len) != 0) {
-			fprintf(stderr, "从节点: 快照解析失败\n");
+		int load_ret = inst == NULL ? -2 : kvs_rdma_rdb_load(inst, snapshot, info.data_len);
+		if (load_ret != 0) {
+			fprintf(stderr, "从节点: 快照解析失败 engine=%s len=%u inst=%p ret=%d\n",
+			        g_config.ENGINE, info.data_len, inst, load_ret);
 			ibv_dereg_mr(local_mr);
 			mem_free(snapshot);
 			goto cleanup;
@@ -1058,6 +1102,8 @@ void s_sync_server(void *arg)
 		ibv_dereg_mr(local_mr);
 		mem_free(snapshot);
 	}
+	if (info.data_len == 0)
+		fprintf(stderr, "FULL_SYNC mode=RDMA side=slave bytes=0 elapsed_ms=0.000 rate=0.00 MiB/s\n");
 
 	/* 仍保留应用层 ACK：告诉主节点 RDMA READ + 本地快照加载已经完成。
 	 * 主节点没有发送快照数据；这个 SEND 方向是从节点 -> 主节点。 */
@@ -1088,6 +1134,9 @@ typedef struct {
 	int is_master;
 } rdma_thread_arg_t;
 
+static int sendfile_sync_master(void);
+static int sendfile_sync_slave(void);
+
 static void *rdma_thread_main(void *arg)
 {
 	rdma_thread_arg_t *thread_arg = arg;
@@ -1099,11 +1148,24 @@ static void *rdma_thread_main(void *arg)
 	port = thread_arg->port;
 	is_master = thread_arg->is_master;
 	mem_free(thread_arg);
+	fprintf(stderr, "FULL_SYNC begin mode=%s side=%s\n",
+	        g_config.FULL_SYNC_MODE, is_master ? "master" : "slave");
 
-	if (is_master)
+	if (strcmp(g_config.FULL_SYNC_MODE, "SENDFILE") == 0) {
+		if (is_master) {
+			if (sendfile_sync_master() != 0)
+				fprintf(stderr, "主节点 sendfile 首次同步失败\n");
+		} else if (sendfile_sync_slave() != 0) {
+			fprintf(stderr, "从节点 sendfile 首次同步失败\n");
+		}
+	} else if (strcmp(g_config.FULL_SYNC_MODE, "RDMA") != 0) {
+		fprintf(stderr, "无效的 FULL_SYNC_MODE: %s，必须是 RDMA 或 SENDFILE\n",
+		        g_config.FULL_SYNC_MODE);
+	} else if (is_master) {
 		m_sync_server(&port);
-	else
+	} else {
 		s_sync_server(&port);
+	}
 	return NULL;
 }
 
@@ -1128,6 +1190,161 @@ static int start_rdma_thread(unsigned short port, int is_master)
 	return 0;
 }
 
+static void *sync_engine_instance(void)
+{
+	if (strcmp(g_config.ENGINE, "ARRAY") == 0) return &global_array;
+	if (strcmp(g_config.ENGINE, "RBTREE") == 0) return &global_rbtree;
+	if (strcmp(g_config.ENGINE, "HASH") == 0) return &global_hash;
+	if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) return &global_skiptable;
+	return NULL;
+}
+
+static int tcp_recv_all(int fd, void *buffer, size_t length)
+{
+	char *p = buffer;
+	size_t received = 0;
+	while (received < length) {
+		ssize_t n = recv(fd, p + received, length - received, 0);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) return -1;
+		received += (size_t)n;
+	}
+	return 0;
+}
+
+static uint64_t host_to_net64(uint64_t value)
+{
+	uint32_t high = htonl((uint32_t)(value >> 32));
+	uint32_t low = htonl((uint32_t)value);
+	return ((uint64_t)low << 32) | high;
+}
+
+static uint64_t net_to_host64(uint64_t value)
+{
+	return host_to_net64(value);
+}
+
+static int connect_tcp_port(const char *ip, int port)
+{
+	struct sockaddr_in address = {0};
+	int fd = -1;
+	address.sin_family = AF_INET;
+	address.sin_port = htons((unsigned short)port);
+	if (inet_pton(AF_INET, ip, &address.sin_addr) != 1) return -1;
+	for (int retry = 0; retry < 50; retry++) {
+		fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (fd >= 0 && connect(fd, (struct sockaddr *)&address,
+		                       sizeof(address)) == 0) return fd;
+		if (fd >= 0) close(fd);
+		fd = -1;
+		usleep(100000);
+	}
+	return -1;
+}
+
+static int sendfile_sync_master(void)
+{
+	int listen_fd = -1, client_fd = -1, file_fd = -1, result = -1;
+	struct sockaddr_in address = {0}, peer = {0};
+	socklen_t peer_len = sizeof(peer);
+	char *snapshot = NULL;
+	size_t snapshot_len = 0;
+	void *inst = sync_engine_instance();
+	repl_forwarder_t forwarder = {.forward_fd = -1};
+	int forwarder_started = 0;
+
+	listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (listen_fd < 0) return -1;
+	int reuse = 1;
+	setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+	address.sin_family = AF_INET;
+	address.sin_port = htons((unsigned short)g_config.full_sync_port);
+	address.sin_addr.s_addr = htonl(INADDR_ANY);
+	if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
+	    listen(listen_fd, 1) != 0) goto cleanup;
+	client_fd = accept(listen_fd, (struct sockaddr *)&peer, &peer_len);
+	if (client_fd < 0) goto cleanup;
+	{
+		char slave_ip[INET_ADDRSTRLEN];
+		if (inet_ntop(AF_INET, &peer.sin_addr, slave_ip, sizeof(slave_ip)) == NULL ||
+		    start_repl_forwarder(slave_ip, &forwarder) != 0) goto cleanup;
+		forwarder_started = 1;
+	}
+	if (inst == NULL || kvs_rdma_rdb_create(inst, &snapshot, &snapshot_len) != 0)
+		goto cleanup;
+	{
+		FILE *tmp = tmpfile();
+		uint64_t net_len = host_to_net64((uint64_t)snapshot_len);
+		off_t offset = 0;
+		if (tmp == NULL || (snapshot_len != 0 &&
+		    fwrite(snapshot, 1, snapshot_len, tmp) != snapshot_len) ||
+		    fflush(tmp) != 0) {
+			if (tmp != NULL) fclose(tmp);
+			goto cleanup;
+		}
+		file_fd = dup(fileno(tmp));
+		fclose(tmp);
+		if (file_fd < 0 || send_all(client_fd, (const char *)&net_len,
+		                            sizeof(net_len)) != 0) goto cleanup;
+		while ((size_t)offset < snapshot_len) {
+			size_t left = snapshot_len - (size_t)offset;
+			ssize_t sent = sendfile(client_fd, file_fd, &offset, left);
+			if (sent <= 0) goto cleanup;
+		}
+	}
+	{
+		char ack;
+		if (tcp_recv_all(client_fd, &ack, 1) != 0 || ack != 1) goto cleanup;
+	}
+	run_repl_forwarder(&forwarder);
+	result = 0;
+cleanup:
+	if (forwarder_started) stop_repl_forwarder(&forwarder);
+	repl_queue_clear();
+	if (file_fd >= 0) close(file_fd);
+	if (client_fd >= 0) close(client_fd);
+	if (listen_fd >= 0) close(listen_fd);
+	free(snapshot);
+	return result;
+}
+
+static int sendfile_sync_slave(void)
+{
+	int fd = connect_tcp_port(g_config.server_ip, g_config.full_sync_port);
+	uint64_t net_len, snapshot_len;
+	char *snapshot = NULL;
+	void *inst = sync_engine_instance();
+	char ack = 1;
+	struct timespec transfer_start, transfer_end;
+	if (fd < 0 || inst == NULL) return -1;
+	if (tcp_recv_all(fd, &net_len, sizeof(net_len)) != 0) goto fail;
+	snapshot_len = net_to_host64(net_len);
+	if (snapshot_len > SIZE_MAX) goto fail;
+	clock_gettime(CLOCK_MONOTONIC, &transfer_start);
+	if (snapshot_len != 0) {
+		snapshot = mem_alloc((size_t)snapshot_len);
+		if (snapshot == NULL || tcp_recv_all(fd, snapshot, (size_t)snapshot_len) != 0)
+			goto fail;
+		clock_gettime(CLOCK_MONOTONIC, &transfer_end);
+		if (kvs_rdma_rdb_load(inst, snapshot, (size_t)snapshot_len) != 0) {
+			fprintf(stderr, "从节点: sendfile 快照解析失败 engine=%s len=%zu\n",
+			        g_config.ENGINE, (size_t)snapshot_len);
+			goto fail;
+		}
+	}
+	if (snapshot_len == 0)
+		clock_gettime(CLOCK_MONOTONIC, &transfer_end);
+	log_sync_rate("SENDFILE", "slave", (size_t)snapshot_len,
+	              &transfer_start, &transfer_end);
+	if (send_all(fd, &ack, 1) != 0) goto fail;
+	if (snapshot != NULL) mem_free(snapshot);
+	close(fd);
+	return 0;
+fail:
+	if (snapshot != NULL) mem_free(snapshot);
+	close(fd);
+	return -1;
+}
 
 int ntyco_start(int port_1, int port_2, msg_alloc_handler handler) {
 
@@ -1145,7 +1362,7 @@ int ntyco_start(int port_1, int port_2, msg_alloc_handler handler) {
 		// 普通客户端由 NtyCo 协程处理；RDMA CM 在独立线程中运行,避免阻塞整个协程调度器
 		nty_coroutine_create(&co, server, &port_1);
 		if (start_rdma_thread((unsigned short)port_2, 1) != 0)
-			fprintf(stderr, "主节点 RDMA 线程启动失败\n");
+			fprintf(stderr, "主节点首次同步线程启动失败\n");
 	}
 
 	if(strcmp(g_config.ROLE, "SLAVE")==0){
@@ -1154,7 +1371,7 @@ int ntyco_start(int port_1, int port_2, msg_alloc_handler handler) {
 		//2003 专门接收 eBPF 转发的增量命令,不对普通客户端使用
 		nty_coroutine_create(&repl_co, replication_server, &repl_port);
 		if (start_rdma_thread((unsigned short)port_2, 0) != 0)
-			fprintf(stderr, "从节点 RDMA 线程启动失败\n");
+			fprintf(stderr, "从节点首次同步线程启动失败\n");
 	}
 	nty_schedule_run();
 

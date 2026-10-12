@@ -27,6 +27,7 @@ typedef struct rdb_write_req{
 
 
 rdb_write_req_t *build_record(const char*key, const char*value, off_t offset);
+rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset);
 int submit_write(int fd, struct io_uring *ring, rdb_write_req_t *req);
 int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe);
 
