@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -512,6 +513,14 @@ int main(int argc, char **argv)
     if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
         listen(listen_fd, 1) != 0) {
         perror("监听主进程 IPC");
+        goto cleanup;
+    }
+    /* The forwarder is commonly started with sudo while kvstore runs as a
+     * regular user.  A root-owned socket created with the process umask is
+     * otherwise not writable by the kvstore process, making connect(2) fail
+     * with EACCES.  The path contains the target PID and is removed on exit. */
+    if (chmod(socket_path, 0666) != 0) {
+        perror("设置主进程 IPC 权限");
         goto cleanup;
     }
 
