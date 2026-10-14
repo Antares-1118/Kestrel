@@ -272,6 +272,35 @@ int recv_buf_append(recv_buf_t *recv_buf, const char *tmp_buf, int recv_len){//�
 	return recv_buf->len;
 }
 
+static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)
+{
+	if (recv_buf == NULL || extra <= 0 || recv_buf->len < 0)
+		return -1;
+
+	size_t required = (size_t)recv_buf->len + (size_t)extra;
+	if (required > (size_t)INT_MAX)
+		return -1;
+	if (required <= (size_t)recv_buf->capacity)
+		return 0;
+
+	int new_capacity = recv_buf->capacity > 0
+		? recv_buf->capacity : CLIENT_READ_BUFFER_SIZE;
+	while ((size_t)new_capacity < required) {
+		if (new_capacity > INT_MAX / 2) {
+			new_capacity = (int)required;
+			break;
+		}
+		new_capacity *= 2;
+	}
+
+	char *new_buf = realloc(recv_buf->buf, (size_t)new_capacity + 1);
+	if (new_buf == NULL)
+		return -1;
+	recv_buf->buf = new_buf;
+	recv_buf->capacity = new_capacity;
+	return 0;
+}
+
 static void recv_buf_consume(recv_buf_t *recv_buf, size_t consumed){//缓冲区消费
 	//移除已解析请求,保留缓冲区中尚未处理的粘包数据。
 	memmove(recv_buf->buf, recv_buf->buf + consumed,
@@ -608,14 +637,14 @@ void server_reader(void *arg) {
 	int connection_error = 0;
 
 	while (!connection_error) {//接收请求字节流并扩容缓冲区
-		char tmp_buf[CLIENT_READ_BUFFER_SIZE];
-		int ret = recv(fd, tmp_buf, sizeof(tmp_buf), 0);
+		if (recv_buf_reserve(&recv_buf, CLIENT_READ_BUFFER_SIZE) != 0)
+			break;
+		int ret = recv(fd, recv_buf.buf + recv_buf.len,
+		               (size_t)recv_buf.capacity - (size_t)recv_buf.len, 0);
 		if (ret <= 0)
 			break;
-		if (recv_buf_append(&recv_buf, tmp_buf, ret) <= 0) {
-			connection_error = 1;
-			break;
-		}
+		recv_buf.len += ret;
+		recv_buf.buf[recv_buf.len] = '\0';
 
 		while (recv_buf.len > 0) {//处理请求
 			resp_request_t request = {0};
