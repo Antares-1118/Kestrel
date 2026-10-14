@@ -55,6 +55,7 @@ int resp_encode_request(const char *cmd, resp_request_t *request)
     request->argv_len = NULL;
     request->argv_inplace = 0;
     request->argv_owned = 0;
+    request->command_id = -1;
 
     p = cmd;
 
@@ -235,6 +236,7 @@ int resp_decode_request_inplace_cached(char *buf, size_t buf_len,
     request->argv_len = NULL;
     request->argv_inplace = 0;
     request->argv_owned = 0;
+    request->command_id = -1;
     *consumed = 0;
 
     if (buf_len == 0)
@@ -325,6 +327,7 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
     request->argv_len = NULL;
     request->argv_inplace = 0;
     request->argv_owned = 0;
+    request->command_id = -1;
 
     if(buf_len >= 2 && buf[p] == '*' && p + 1 < buf_len){//解析到数组
         size_t start = p;
@@ -446,6 +449,7 @@ void resp_request_free(resp_request_t *request)
     request->argv_len = NULL;
     request->argv_inplace = 0;
     request->argv_owned = 0;
+    request->command_id = -1;
 }
 /*
 int execute_request(resp_request_t *request, char **response){

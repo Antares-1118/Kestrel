@@ -31,31 +31,68 @@ extern kvs_skiptable_t global_skiptable;
 
 extern int mem_track();
 
-const char *command[] = {
-    "SET", "GET", "DEL", "MOD", "EXIST", "SAVE", "ECHO",
+int kvs_identify_command(const char *name, size_t length)
+{
+    if (name == NULL)
+        return KVS_CMD_COUNT;
+
+    switch (length) {
+    case 3:
+        switch (name[0]) {
+        case 'S':
+            if (memcmp(name, "SET", 3) == 0) return KVS_CMD_SET;
+            break;
+        case 'G':
+            if (memcmp(name, "GET", 3) == 0) return KVS_CMD_GET;
+            break;
+        case 'D':
+            if (memcmp(name, "DEL", 3) == 0) return KVS_CMD_DEL;
+            break;
+        case 'M':
+            if (memcmp(name, "MOD", 3) == 0) return KVS_CMD_MOD;
+            break;
+        default:
+            break;
+        }
+        break;
+    case 4:
+        if (name[0] == 'S' && memcmp(name, "SAVE", 4) == 0)
+            return KVS_CMD_SAVE;
+        if (name[0] == 'E' && memcmp(name, "ECHO", 4) == 0)
+            return KVS_CMD_ECHO;
+        break;
+    case 5:
+        if (name[0] == 'E' && memcmp(name, "EXIST", 5) == 0)
+            return KVS_CMD_EXIST;
+        break;
+    default:
+        break;
+    }
+
+    return KVS_CMD_COUNT;
+}
+
+enum kvs_engine_type {
+    KVS_ENGINE_INVALID = 0,
+    KVS_ENGINE_ARRAY,
+    KVS_ENGINE_RBTREE,
+    KVS_ENGINE_HASH,
+    KVS_ENGINE_SKIPTABLE,
 };
 
-enum {
-    KVS_CMD_START = 0,
+static enum kvs_engine_type active_engine;
 
-    KVS_CMD_SET = KVS_CMD_START,
-    KVS_CMD_GET,
-    KVS_CMD_DEL,
-    KVS_CMD_MOD,
-    KVS_CMD_EXIST,
-    KVS_CMD_SAVE,
-    KVS_CMD_ECHO,
-
-    KVS_CMD_COUNT,
-};
-
-const char *response[] = {
-
-};
-
-
+static enum kvs_engine_type identify_engine(const char *name)
+{
+    if (strcmp(name, "ARRAY") == 0) return KVS_ENGINE_ARRAY;
+    if (strcmp(name, "RBTREE") == 0) return KVS_ENGINE_RBTREE;
+    if (strcmp(name, "HASH") == 0) return KVS_ENGINE_HASH;
+    if (strcmp(name, "SKIPTABLE") == 0) return KVS_ENGINE_SKIPTABLE;
+    return KVS_ENGINE_INVALID;
+}
 
 int init_kvengine(void){
+	active_engine = identify_engine(g_config.ENGINE);
 
     //===================日志初始化==========================
     if(file_path != NULL){
@@ -76,22 +113,22 @@ int init_kvengine(void){
     }
     //===================日志初始化结束==========================
 
-    if(strcmp(g_config.ENGINE, "ARRAY")==0){
+    if(active_engine == KVS_ENGINE_ARRAY){
         memset(&global_array, 0 ,sizeof(kvs_array_t));
         if(kvs_array_create(&global_array, file_path) != 0) return -1;
     }
 
-    else if(strcmp(g_config.ENGINE, "RBTREE")==0){
+    else if(active_engine == KVS_ENGINE_RBTREE){
         memset(&global_rbtree, 0 ,sizeof(kvs_rbtree_t));
         if(kvs_rbtree_create(&global_rbtree, file_path) != 0) return -1;
     }
 
-    else if(strcmp(g_config.ENGINE, "HASH")==0){
+    else if(active_engine == KVS_ENGINE_HASH){
         memset(&global_hash, 0 ,sizeof(kvs_hash_t));
         if(kvs_hash_create(&global_hash, file_path) != 0) return -1;
     }
 
-    else if(strcmp(g_config.ENGINE, "SKIPTABLE")==0){
+    else if(active_engine == KVS_ENGINE_SKIPTABLE){
         memset(&global_skiptable, 0 ,sizeof(kvs_skiptable_t));
         //kvs_st_init(&global_skiptable);
         //int ret = kvs_st_load(&global_skiptable, file_path);
@@ -119,23 +156,23 @@ void dest_kvengine(void){
 
     wal_destroy();
 
-    if(strcmp(g_config.ENGINE, "ARRAY")==0){
+    if(active_engine == KVS_ENGINE_ARRAY){
         kvs_array_destroy(&global_array);
         mem_free(file_path);
     }
 
-    if(strcmp(g_config.ENGINE, "RBTREE")==0){
+    if(active_engine == KVS_ENGINE_RBTREE){
         kvs_rbtree_destroy(&global_rbtree);
         mem_free(file_path);
     }
 
 
-    if(strcmp(g_config.ENGINE, "HASH")==0){
+    if(active_engine == KVS_ENGINE_HASH){
         kvs_hash_destroy(&global_hash);
         mem_free(file_path);
     }
 
-    if(strcmp(g_config.ENGINE, "SKIPTABLE")==0){
+    if(active_engine == KVS_ENGINE_SKIPTABLE){
         kvs_st_destory(&global_skiptable);
     }
 
@@ -205,13 +242,11 @@ int kvs_filter_protocol(char **tokens, int count,
        response == NULL || request == NULL)
         return -1;
 
-    int cmd = KVS_CMD_START;
-
-    for(cmd = KVS_CMD_START;cmd<KVS_CMD_COUNT;cmd++){
-        if(strcmp(request->argv[0], command[cmd]) == 0) {
-            break;
-        }
-    }
+	int cmd = request->command_id;
+	if (cmd < 0 || cmd >= KVS_CMD_COUNT) {
+		cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
+		request->command_id = cmd;
+	}
 
     int length = 0;
     int ret = 0;
@@ -238,7 +273,7 @@ int kvs_filter_protocol(char **tokens, int count,
     }
 
     
-    if(strcmp(g_config.ENGINE, "ARRAY")==0){
+    if(active_engine == KVS_ENGINE_ARRAY){
         switch(cmd){
             case KVS_CMD_SET:
                 if(opnd_1 == NULL||opnd_2 == NULL){
@@ -349,7 +384,7 @@ int kvs_filter_protocol(char **tokens, int count,
         }
     }
 
-    if(strcmp(g_config.ENGINE, "RBTREE")==0){
+    if(active_engine == KVS_ENGINE_RBTREE){
 //rbtree
         switch(cmd){
             case KVS_CMD_SET:
@@ -459,7 +494,7 @@ int kvs_filter_protocol(char **tokens, int count,
         }
     }
 
-    if(strcmp(g_config.ENGINE, "HASH")==0){
+    if(active_engine == KVS_ENGINE_HASH){
         switch(cmd){
             case KVS_CMD_SET:
                 if(opnd_1 == NULL || opnd_2 == NULL){
@@ -565,7 +600,7 @@ int kvs_filter_protocol(char **tokens, int count,
         }
     }
 //SKIPTABLE
-    if(strcmp(g_config.ENGINE, "SKIPTABLE")==0){
+    if(active_engine == KVS_ENGINE_SKIPTABLE){
         switch(cmd){
             case KVS_CMD_SET:
                 if(opnd_1 == NULL||opnd_2 == NULL){

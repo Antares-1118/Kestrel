@@ -20,6 +20,17 @@
 #define MEM_BACKEND MEM_BACKEND_CUSTOM
 #endif
 
+enum kvs_command_id {
+    KVS_CMD_SET = 0,
+    KVS_CMD_GET,
+    KVS_CMD_DEL,
+    KVS_CMD_MOD,
+    KVS_CMD_EXIST,
+    KVS_CMD_SAVE,
+    KVS_CMD_ECHO,
+    KVS_CMD_COUNT,
+};
+
 typedef struct resp_request resp_request_t;
 
 typedef struct response_buffer {
@@ -39,6 +50,7 @@ extern int reactor_start(unsigned short port, msg_handler handler);
 extern int ntyco_start(int port_1, int port_2, msg_alloc_handler handler);
 /* NETWORK 模式在 execute_request() 入口识别写请求并加入复制队列。 */
 extern void repl_capture_request(resp_request_t *request);
+int kvs_identify_command(const char *name, size_t length);
 extern int proactor_start(int port, msg_handler handler);
 
 

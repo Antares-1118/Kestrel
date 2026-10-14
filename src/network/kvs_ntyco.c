@@ -373,10 +373,10 @@ static int is_replication_write_request(resp_request_t *request)
 	if (request == NULL || request->argv == NULL || request->argc < 2 ||
 	    request->argv[0] == NULL)
 		return 0;
-	if (strcmp(request->argv[0], "DEL") == 0)
+	if (request->command_id == KVS_CMD_DEL)
 		return request->argc == 2;
-	if (strcmp(request->argv[0], "SET") == 0 ||
-	    strcmp(request->argv[0], "MOD") == 0)
+	if (request->command_id == KVS_CMD_SET ||
+	    request->command_id == KVS_CMD_MOD)
 		return request->argc == 3;
 	return 0;
 }
@@ -638,8 +638,8 @@ static int is_read_command(resp_request_t *request)
 		return 0;
 
 	//从节点仅允许执行不会修改数据的命令。
-	return strcmp(request->argv[0], "GET") == 0 ||
-	       strcmp(request->argv[0], "EXIST") == 0;
+	return request->command_id == KVS_CMD_GET ||
+	       request->command_id == KVS_CMD_EXIST;
 }
 
 /* 稳定的语义 uprobe 挂载点，守护进程会在函数返回前复制 RESP。 */
@@ -712,6 +712,8 @@ void server_reader(void *arg) {
 				connection_error = 1;
 				break;
 			}
+			request.command_id = kvs_identify_command(
+				request.argv[0], request.argv_len[0]);
 
 			if(strcmp(g_config.ROLE, "SLAVE")==0){
 			//从节点拒绝客户端写请求,但允许主节点复制流写入。
