@@ -146,11 +146,10 @@ void dest_kvengine(void){
 }
 
 
-static int set_response(char **response, const char *format, ...)
+static int set_response(response_buffer_t *response, const char *format, ...)
 {
     va_list args;
     va_list copy;
-    char *buffer;
     int length;
 
     if (response == NULL || format == NULL)
@@ -158,24 +157,26 @@ static int set_response(char **response, const char *format, ...)
 
     va_start(args, format);
     va_copy(copy, args);
-    length = vsnprintf(NULL, 0, format, copy);
+    length = vsnprintf(response->data, response->capacity, format, copy);
     va_end(copy);
     if (length < 0) {
         va_end(args);
         return -1;
     }
 
-    buffer = mem_alloc((size_t)length + 1);
-    if (buffer == NULL) {
-        va_end(args);
-        return -1;
+    if ((size_t)length >= response->capacity) {
+        char *buffer = mem_alloc((size_t)length + 1);
+        if (buffer == NULL) {
+            va_end(args);
+            return -1;
+        }
+        vsnprintf(buffer, (size_t)length + 1, format, args);
+        if (response->data != NULL)
+            mem_free(response->data);
+        response->data = buffer;
+        response->capacity = (size_t)length + 1;
     }
-    vsnprintf(buffer, (size_t)length + 1, format, args);
     va_end(args);
-
-    if (*response != NULL)
-        mem_free(*response);
-    *response = buffer;
     return length;
 }
 
@@ -196,7 +197,9 @@ static int persist_request(resp_request_t *request)
     return ret;
 }
 
-int kvs_filter_protocol(char **tokens, int count, char **response, resp_request_t* request){
+int kvs_filter_protocol(char **tokens, int count,
+                        response_buffer_t *response,
+                        resp_request_t *request){
 
     if(tokens == NULL || count == 0 || tokens[0] == NULL ||
        response == NULL || request == NULL)
@@ -674,22 +677,14 @@ int kvs_filter_protocol(char **tokens, int count, char **response, resp_request_
     return length;
 }
 
-int execute_request(resp_request_t *request, char **response){
+int execute_request(resp_request_t *request, response_buffer_t *response){
 	if(request == NULL || response == NULL || request->argc <= 0 ||
 	   request->argv == NULL)
 		return -1;
 	//NETWORK 模式直接识别请求；EBPF 模式在成功响应后捕获原始 RESP。
 	repl_capture_request(request);
-    char *tokens[request->argc];
-	for(size_t i=0;i<request->argc;i++){
-		tokens[i] = request->argv[i];
-	}
-	*response = NULL;
-	int ret = kvs_filter_protocol(tokens, request->argc, response, request);
-	if (ret < 0 && *response != NULL) {
-		mem_free(*response);
-		*response = NULL;
-	}
+	int ret = kvs_filter_protocol(request->argv, request->argc,
+	                              response, request);
 	return ret;
 }
 

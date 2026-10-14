@@ -22,12 +22,18 @@
 
 typedef struct resp_request resp_request_t;
 
+typedef struct response_buffer {
+    char *data;
+    size_t capacity;
+} response_buffer_t;
+
 extern char *file_path;
 extern char *log_path;
 extern int slave_fd;
 
 typedef int (*msg_handler)(char *rmsg, int length, char *kvs_response);
-typedef int (*msg_alloc_handler)(resp_request_t *request, char **response);
+typedef int (*msg_alloc_handler)(resp_request_t *request,
+                                 response_buffer_t *response);
 
 extern int reactor_start(unsigned short port, msg_handler handler);
 extern int ntyco_start(int port_1, int port_2, msg_alloc_handler handler);
@@ -180,7 +186,9 @@ extern kvs_skiptable_t global_skiptable;
 
 int kvs_split_token(char *msg, char *tokens[]);
 //int kvs_protocol(char *msg, int length, char **response);
-int kvs_filter_protocol(char **tokens, int count, char **response, resp_request_t* request);
+int kvs_filter_protocol(char **tokens, int count,
+                        response_buffer_t *response,
+                        resp_request_t *request);
 int kvs_protocol_alloc(char *msg, int length, char **response);
 char *get_filename(const char *path);
 int kvs_st_init(kvs_skiptable_t *inst);
@@ -196,6 +204,6 @@ int kvs_st_delete(kvs_skiptable_t *inst, char *key);
 int kvs_st_mod(kvs_skiptable_t *inst, char *key, char *value);
 int kvs_st_exist(kvs_skiptable_t *inst, char *key);
 int kvs_psync(int fd, char* path, char* response, size_t response_size);
-int execute_request(resp_request_t *request, char **response);
+int execute_request(resp_request_t *request, response_buffer_t *response);
 
 #endif

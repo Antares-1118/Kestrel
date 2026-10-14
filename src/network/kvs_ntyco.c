@@ -665,6 +665,7 @@ void server_reader(void *arg) {
 	mem_free(reader_arg);
 	recv_buf_t recv_buf;
 	recv_buf_t response_buf;
+	response_buffer_t response = {0};
 	char *argv_cache[CLIENT_ARG_CACHE_SIZE];
 	size_t argv_len_cache[CLIENT_ARG_CACHE_SIZE];
 	recv_buf_init(&recv_buf);
@@ -685,7 +686,6 @@ void server_reader(void *arg) {
 		while (recv_buf.len > 0) {//处理请求
 			resp_request_t request = {0};
 			size_t consumed = 0;
-			char *response = NULL;
 			int status = resp_decode_request_inplace_cached(
 				recv_buf.buf + recv_buf.offset,
 				(size_t)recv_buf.len, &request,
@@ -733,19 +733,19 @@ void server_reader(void *arg) {
 
 			//执行当前完整请求。普通客户端需要响应，复制连接只负责单向回放。
 			int response_len = execute_request(&request, &response);
-			if (response_len < 0 || response == NULL) {
+			if (response_len < 0 || response.data == NULL) {
 				connection_error = 1;
 			} else {
 				/* 只有 SET/MOD/DEL 修改存储成功，并且启用持久化时持久化也成功，
 				 * 才会返回 +OK。 */
 				if (!is_replication && response_len == 5 &&
-				    memcmp(response, "+OK\r\n", 5) == 0) {
+				    memcmp(response.data, "+OK\r\n", 5) == 0) {
 					resp_request_set_delimiters(&request, '\r');
 					kvs_repl_commit_raw(recv_buf.buf + recv_buf.offset, consumed);
 					resp_request_set_delimiters(&request, '\0');
 				}
 				if (!is_replication &&
-				    recv_buf_append(&response_buf, response,
+				    recv_buf_append(&response_buf, response.data,
 				                    response_len) <= 0)
 					connection_error = 1;
 				/* 2000 端口上的普通客户端仍然需要命令响应。
@@ -753,8 +753,6 @@ void server_reader(void *arg) {
 				 * 普通客户端响应先拼接，当前接收批次处理完后统一发送。 */
 			}
 
-			if (response != NULL)
-				mem_free(response);
 			resp_request_free(&request);
 			recv_buf_consume(&recv_buf, consumed);
 
@@ -771,6 +769,8 @@ void server_reader(void *arg) {
 	}
 
 	close(fd);
+	if (response.data != NULL)
+		mem_free(response.data);
 	recv_buf_free(&recv_buf);
 	recv_buf_free(&response_buf);
 }
