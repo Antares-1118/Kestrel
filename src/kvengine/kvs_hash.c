@@ -47,20 +47,49 @@ typedef struct hashtable_s {
 kvs_hash_t global_hash;
 //Connection 
 // 'C' + 'o' + 'n'
-static int _hash(char *key, int size) {
+static int _hash(const char *key, int size) {
 
-	if (!key) return -1;
+	if (!key || size <= 0) return -1;
 
-	int sum = 0;
-	int i = 0;
-
-	while (key[i] != 0) {
-		sum += key[i];
-		i ++;
+	/* FNV-1a 改善数字键和相似键的桶分布。 */
+	uint64_t hash = UINT64_C(14695981039346656037);
+	while (*key != '\0') {
+		hash ^= (unsigned char)*key++;
+		hash *= UINT64_C(1099511628211);
 	}
 
-	return sum % size;
+	/* 动态扩容保持桶数为 2 的幂，位掩码比取模更轻量。 */
+	if (((unsigned int)size & ((unsigned int)size - 1U)) == 0)
+		return (int)(hash & ((uint64_t)(unsigned int)size - 1U));
+	return (int)(hash % (uint64_t)(unsigned int)size);
 
+}
+
+static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
+{
+	if (hash == NULL || hash->nodes == NULL || new_slots <= hash->max_slots)
+		return -1;
+
+	hashnode_t **new_nodes = calloc((size_t)new_slots, sizeof(*new_nodes));
+	if (new_nodes == NULL)
+		return -1;
+
+	/* 仅重新挂接节点，不复制 key 和 value。 */
+	for (int i = 0; i < hash->max_slots; i++) {
+		hashnode_t *node = hash->nodes[i];
+		while (node != NULL) {
+			hashnode_t *next = node->next;
+			int idx = _hash(node->key, new_slots);
+			node->next = new_nodes[idx];
+			new_nodes[idx] = node;
+			node = next;
+		}
+	}
+
+	free(hash->nodes);
+	hash->nodes = new_nodes;
+	hash->max_slots = new_slots;
+	return 0;
 }
 
 hashnode_t *_create_node(char *key, char *value) {
@@ -149,7 +178,7 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 
 	if (!hash || !key || !value) return -1;
 
-	int idx = _hash(key, MAX_TABLE_SIZE);
+	int idx = _hash(key, hash->max_slots);
 
 
 	hashnode_t *node = hash->nodes[idx];
@@ -161,6 +190,14 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 		node = node->next;
 	}
 #endif
+	/* 负载因子超过 0.75 前扩容，降低桶链表的平均长度。 */
+	if ((size_t)(hash->count + 1) * 4U >
+	    (size_t)hash->max_slots * 3U) {
+		if (hash->max_slots > INT32_MAX / 2 ||
+		    kvs_hash_resize(hash, hash->max_slots * 2) != 0)
+			return -1;
+		idx = _hash(key, hash->max_slots);
+	}
 
 	hashnode_t *new_node = _create_node(key, value);
 	if(new_node == NULL) return -1;
@@ -177,7 +214,7 @@ char * kvs_hash_get(kvs_hash_t *hash, char *key) {
 
 	if (!hash || !key) return NULL;
 
-	int idx = _hash(key, MAX_TABLE_SIZE);
+	int idx = _hash(key, hash->max_slots);
 
 	hashnode_t *node = hash->nodes[idx];
 
@@ -202,7 +239,7 @@ int kvs_hash_count(kvs_hash_t *hash) {
 int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 	if (!hash || !key) return -2;
 
-	int idx = _hash(key, MAX_TABLE_SIZE);
+	int idx = _hash(key, hash->max_slots);
 
 	hashnode_t *head = hash->nodes[idx];
 	if (head == NULL) return -1; // noexist
@@ -259,7 +296,7 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value){
 
 	if (!hash || !key) return -1;
 
-	int idx = _hash(key, MAX_TABLE_SIZE);
+	int idx = _hash(key, hash->max_slots);
 
 	hashnode_t *node = hash->nodes[idx];
 
