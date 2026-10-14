@@ -11,6 +11,7 @@
 
 #define MEM_POOL_SIZE   4096*1024*10
 #define PAGE_SIZE       4096
+#define MEM_POOL_PAGE_COUNT (MEM_POOL_SIZE / PAGE_SIZE)
 
 typedef struct list_node_s{//空闲链表节点,用于描述空闲空间
 
@@ -48,6 +49,8 @@ typedef struct large_alloc_s {//大块分配记录
 typedef struct mem_pool_s{//索引分级页链表和大块链表
 
     mem_page_t *page[9];
+    mem_page_t *page_index[MEM_POOL_PAGE_COUNT];
+    char *mem_base;
     large_alloc_t *large_list;
 
 }mem_pool_t;
@@ -106,6 +109,12 @@ static int page_init(mem_pool_t *pool, mem_page_t *m, int block_size) {
 
     mem_pool_t *p = pool;
     int k = __builtin_ctz((unsigned int)block_size)-4;
+    if (p->mem_base == NULL)
+        return -1;
+    size_t page_index = (size_t)(m->mem - p->mem_base) / PAGE_SIZE;
+    if (page_index >= MEM_POOL_PAGE_COUNT || p->page_index[page_index] != NULL)
+        return -1;
+
     if(p->page[k]==NULL){
         p->page[k] = m;
         m->next = NULL;
@@ -113,6 +122,7 @@ static int page_init(mem_pool_t *pool, mem_page_t *m, int block_size) {
         m->next = p->page[k];
         p->page[k] = m;
     }
+    p->page_index[page_index] = m;
 
 	return 0;
 }
@@ -346,22 +356,16 @@ static int mem_free_ctx(free_list_t *list, mem_pool_t *pool, void *ptr)
     if (list == NULL || pool == NULL || ptr == NULL)
         return -1;
 
-    for (int i = 0; i < 9; ++i) {
-        mem_page_t **link = &pool->page[i];
+    char *block = ptr;
+    if (pool->mem_base != NULL &&
+        block >= pool->mem_base &&
+        block < pool->mem_base + MEM_POOL_SIZE) {
+        size_t page_index = (size_t)(block - pool->mem_base) / PAGE_SIZE;
+        mem_page_t *page = pool->page_index[page_index];
 
-        while (*link != NULL) {
-            mem_page_t *page = *link;
-
-            char *block = ptr;
-
-            if (block < page->mem ||                        //判断在哪一个二级链表中
-                block >= page->mem + PAGE_SIZE) {
-                link = &page->next;
-                continue;
-            }
-
+        if (page != NULL && block < page->mem + PAGE_SIZE) {
             size_t offset = (size_t)(block - page->mem);
-            if (offset % page->block_size != 0)
+            if (offset % (size_t)page->block_size != 0)
                 return -2;
 
             *(char **)block = page->free_ptr;
@@ -373,6 +377,11 @@ static int mem_free_ctx(free_list_t *list, mem_pool_t *pool, void *ptr)
                 if (ret != 0)
                     return ret;
 
+                pool->page_index[page_index] = NULL;
+                mem_page_t **link = &pool->page[__builtin_ctz(
+                    (unsigned int)page->block_size) - 4];
+                while (*link != page)
+                    link = &(*link)->next;
                 *link = page->next;
                 free(page);
             }
@@ -413,6 +422,7 @@ int mempool_init(void){
         free_list_destroy(&g_free_list);
         return ret;
     }
+    g_mem_pool.mem_base = g_free_list.mem_base;
 
     g_mem_initialized = 1;
     return 0;
