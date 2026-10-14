@@ -258,52 +258,50 @@ void rbtree_delete_fixup(rbtree *T, rbtree_node *x) {
 	x->color = BLACK;
 }
 
+static void rbtree_transplant(rbtree *T, rbtree_node *u, rbtree_node *v)
+{
+	if (u->parent == T->nil)
+		T->root = v;
+	else if (u == u->parent->left)
+		u->parent->left = v;
+	else
+		u->parent->right = v;
+	v->parent = u->parent;
+}
+
 rbtree_node *rbtree_delete(rbtree *T, rbtree_node *z) {
+	rbtree_node *y = z;
+	rbtree_node *x;
+	unsigned char original_color = y->color;
 
-	rbtree_node *y = T->nil;
-	rbtree_node *x = T->nil;
-
-	if ((z->left == T->nil) || (z->right == T->nil)) {
-		y = z;
+	if (z->left == T->nil) {
+		x = z->right;
+		rbtree_transplant(T, z, z->right);
+	} else if (z->right == T->nil) {
+		x = z->left;
+		rbtree_transplant(T, z, z->left);
 	} else {
-		y = rbtree_successor(T, z);
-	}
-
-	if (y->left != T->nil) {
-		x = y->left;
-	} else if (y->right != T->nil) {
+		y = rbtree_mini(T, z->right);
+		original_color = y->color;
 		x = y->right;
-	}
-
-	x->parent = y->parent;
-	if (y->parent == T->nil) {
-		T->root = x;
-	} else if (y == y->parent->left) {
-		y->parent->left = x;
-	} else {
-		y->parent->right = x;
-	}
-
-	if (y != z) { 
-#if	ENABLE_KEY_CHAR
-			void *tmp = z->key;
-			z->key = y->key;
-			y->key = tmp;
-
-		tmp = z->value;
-		z->value = y->value;
-			y->value = tmp;
-#else
-			z->key = y->key;
-			z->value = y->value;
-#endif
+		if (y->parent == z) {
+			x->parent = y;
+		} else {
+			rbtree_transplant(T, y, y->right);
+			y->right = z->right;
+			y->right->parent = y;
 		}
+		rbtree_transplant(T, z, y);
+		y->left = z->left;
+		y->left->parent = y;
+		y->color = z->color;
+	}
 
-	if (y->color == BLACK) {
+	if (original_color == BLACK) {
 		rbtree_delete_fixup(T, x);
 	}
 
-	return y;
+	return z;
 }
 
 rbtree_node *rbtree_search(rbtree *T, KEY_TYPE key) {
@@ -438,6 +436,47 @@ int main() {
 typedef struct _rbtree kvs_rbtree_t;
 kvs_rbtree_t global_rbtree;
 
+static rbtree_node *kvs_rbtree_node_create(const char *key, const char *value)
+{
+	size_t key_len = strlen(key) + 1;
+	size_t value_len = strlen(value) + 1;
+	if (key_len > SIZE_MAX - sizeof(rbtree_node) ||
+	    value_len > SIZE_MAX - sizeof(rbtree_node) - key_len)
+		return NULL;
+
+	rbtree_node *node = mem_alloc(sizeof(*node) + key_len + value_len);
+	if (node == NULL)
+		return NULL;
+
+	memset(node, 0, sizeof(*node));
+	node->key = (char *)(node + 1);
+	node->value = node->key + key_len;
+	memcpy(node->key, key, key_len);
+	memcpy(node->value, value, value_len);
+	return node;
+}
+
+static void kvs_rbtree_node_replace(kvs_rbtree_t *inst,
+				    rbtree_node *node,
+				    rbtree_node *replacement)
+{
+	replacement->color = node->color;
+	replacement->parent = node->parent;
+	replacement->left = node->left;
+	replacement->right = node->right;
+
+	if (node->parent == inst->nil)
+		inst->root = replacement;
+	else if (node == node->parent->left)
+		node->parent->left = replacement;
+	else
+		node->parent->right = replacement;
+	if (node->left != inst->nil)
+		node->left->parent = replacement;
+	if (node->right != inst->nil)
+		node->right->parent = replacement;
+}
+
 int kvs_rbtree_create(kvs_rbtree_t *inst, const char *file_path){
 
 	if(inst == NULL || file_path == NULL) return -1;
@@ -470,8 +509,6 @@ void kvs_rbtree_destroy(kvs_rbtree_t *inst){
 		while((node = inst->root)!=inst->nil){
 			rbtree_node *mini = rbtree_mini(inst, node);
 			rbtree_node *cur = rbtree_delete(inst, mini);
-			mem_free(cur->key);
-			mem_free(cur->value);
 			mem_free(cur);
 		}
 
@@ -496,17 +533,8 @@ int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value){
 			return -1;
 		}
 	if(rbtree_search(inst, key) != inst->nil) return 1;
-	rbtree_node *node = (rbtree_node*)mem_alloc(sizeof(rbtree_node));
-	if(node == NULL) return -1;
-	node->key = mem_alloc(strlen(key)+1);
-	if(node->key == NULL) { mem_free(node); return -2; }
-	memset(node->key, 0, strlen(key)+1);
-	strcpy(node->key, key);
-
-	node->value = mem_alloc(strlen(value)+1);
-	if(node->value == NULL) { mem_free(node->key); mem_free(node); return -2; }
-	memset(node->value, 0, strlen(value)+1);
-	strcpy(node->value, value);
+	rbtree_node *node = kvs_rbtree_node_create(key, value);
+	if(node == NULL) return -2;
 
 	rbtree_insert(inst, node);
 
@@ -522,8 +550,6 @@ int kvs_rbtree_del(kvs_rbtree_t *inst, char *key){
 	if(node == inst->nil) return 1;
 
 	rbtree_node *cur = rbtree_delete(inst, node);
-	mem_free(cur->key);
-	mem_free(cur->value);
 	mem_free(cur);
 
 	return 0;
@@ -535,11 +561,10 @@ int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value){
 	if(node == NULL) return 1;
 	if(node == inst->nil) return 1;
 
-	mem_free(node->value);
-	node->value = mem_alloc(strlen(value)+1);
-	if(node->value == NULL) return -2;
-	memset(node->value, 0, (strlen(value)+1));
-	strcpy(node->value, value);
+	rbtree_node *replacement = kvs_rbtree_node_create(key, value);
+	if (replacement == NULL) return -2;
+	kvs_rbtree_node_replace(inst, node, replacement);
+	mem_free(node);
 
 	return 0;
 }
