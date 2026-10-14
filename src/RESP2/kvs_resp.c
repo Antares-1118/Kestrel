@@ -53,6 +53,8 @@ int resp_encode_request(const char *cmd, resp_request_t *request)
     request->argc = 0;
     request->argv = NULL;
     request->argv_len = NULL;
+    request->argv_inplace = 0;
+    request->argv_owned = 0;
 
     p = cmd;
 
@@ -143,6 +145,7 @@ int resp_encode_request(const char *cmd, resp_request_t *request)
     }
 
     request->argc = argc;
+    request->argv_owned = 1;
 
     for (int i = 0; i < argc; i++) {
         request->argv[i] = NULL;
@@ -182,12 +185,146 @@ int resp_encode_request(const char *cmd, resp_request_t *request)
     return 0;
 }
 
+static int resp_parse_decimal_line(const char *buf, size_t buf_len,
+                                   size_t *position, size_t limit,
+                                   size_t *value)
+{
+    size_t p = *position;
+    size_t parsed = 0;
+    int has_digit = 0;
+
+    while (p < buf_len) {
+        unsigned char ch = (unsigned char)buf[p];
+
+        if (ch == '\r') {
+            if (p + 1 >= buf_len)
+                return RESP_INCOMPLETE;
+            if (buf[p + 1] != '\n' || !has_digit)
+                return RESP_INVALID;
+            *position = p + 2;
+            *value = parsed;
+            return RESP_COMPLETE;
+        }
+        if (ch < '0' || ch > '9')
+            return RESP_INVALID;
+        has_digit = 1;
+        if (parsed > (limit - (size_t)(ch - '0')) / 10)
+            return RESP_INVALID;
+        parsed = parsed * 10 + (size_t)(ch - '0');
+        p++;
+    }
+
+    return RESP_INCOMPLETE;
+}
+
+int resp_decode_request_inplace_cached(char *buf, size_t buf_len,
+                                       resp_request_t *request,
+                                       char **argv_cache,
+                                       size_t *argv_len_cache,
+                                       size_t cache_capacity,
+                                       size_t *consumed)
+{
+    size_t p = 0;
+    size_t argc;
+    int status;
+
+    if (buf == NULL || request == NULL || consumed == NULL)
+        return RESP_INVALID;
+    request->argc = 0;
+    request->argv = NULL;
+    request->argv_len = NULL;
+    request->argv_inplace = 0;
+    request->argv_owned = 0;
+    *consumed = 0;
+
+    if (buf_len == 0)
+        return RESP_INCOMPLETE;
+    if (buf[p++] != '*')
+        return RESP_INVALID;
+    status = resp_parse_decimal_line(buf, buf_len, &p,
+                                     RESP_MAX_ARGS, &argc);
+    if (status != RESP_COMPLETE)
+        return status;
+    if (argc == 0)
+        return RESP_INVALID;
+
+    if (argc <= cache_capacity && argv_cache != NULL &&
+        argv_len_cache != NULL) {
+        request->argv = argv_cache;
+        request->argv_len = argv_len_cache;
+    } else {
+        request->argv = mem_alloc(sizeof(*request->argv) * argc);
+        request->argv_len = mem_alloc(sizeof(*request->argv_len) * argc);
+        if (request->argv == NULL || request->argv_len == NULL) {
+            if (request->argv != NULL) mem_free(request->argv);
+            if (request->argv_len != NULL) mem_free(request->argv_len);
+            request->argv = NULL;
+            request->argv_len = NULL;
+            return RESP_INVALID;
+        }
+        request->argv_owned = 1;
+    }
+    request->argc = (int)argc;
+    request->argv_inplace = 1;
+    memset(request->argv, 0, sizeof(*request->argv) * argc);
+
+    for (size_t i = 0; i < argc; i++) {
+        size_t bulk_len;
+
+        if (p >= buf_len) {
+            status = RESP_INCOMPLETE;
+            goto fail;
+        }
+        if (buf[p++] != '$') {
+            status = RESP_INVALID;
+            goto fail;
+        }
+        status = resp_parse_decimal_line(buf, buf_len, &p,
+                                         RESP_MAX_BULK_SIZE, &bulk_len);
+        if (status != RESP_COMPLETE)
+            goto fail;
+        if (bulk_len > buf_len - p || buf_len - p - bulk_len < 2) {
+            status = RESP_INCOMPLETE;
+            goto fail;
+        }
+        if (buf[p + bulk_len] != '\r' || buf[p + bulk_len + 1] != '\n') {
+            status = RESP_INVALID;
+            goto fail;
+        }
+
+        request->argv[i] = buf + p;
+        request->argv_len[i] = bulk_len;
+        buf[p + bulk_len] = '\0';
+        p += bulk_len + 2;
+        if (p > RESP_MAX_MESSAGE) {
+            status = RESP_INVALID;
+            goto fail;
+        }
+    }
+
+    *consumed = p;
+    return RESP_COMPLETE;
+
+fail:
+    resp_request_free(request);
+    return status;
+}
+
+int resp_decode_request_inplace(char *buf, size_t buf_len,
+                                resp_request_t *request, size_t *consumed)
+{
+    return resp_decode_request_inplace_cached(buf, buf_len, request,
+                                              NULL, NULL, 0, consumed);
+}
+
 
 int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request, size_t *consumed){//接收缓冲区, buf中有效字节, 数解析后的resp_request_t, resp_request_t占用字节数
     
     size_t p = 0;
     request->argv = NULL;
     request->argv_len = NULL;
+    request->argv_inplace = 0;
+    request->argv_owned = 0;
 
     if(buf_len >= 2 && buf[p] == '*' && p + 1 < buf_len){//解析到数组
         size_t start = p;
@@ -230,8 +367,11 @@ int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request
 
     request->argv_len = mem_alloc(sizeof(size_t) * request->argc);
     if (request->argv_len == 0) {
+        mem_free(request->argv);
+        request->argv = NULL;
         return -2;
     }
+    request->argv_owned = 1;
     for(int i = 0; i < request->argc; i++){
         request->argv_len[i] = 0;
     }
@@ -287,18 +427,25 @@ void resp_request_free(resp_request_t *request)
 
     if (request->argv != NULL) {//逐项释放参数,再释放参数指针数组
         for (int i = 0; i < request->argc; i++) {
-            if (request->argv[i] != NULL)
-                mem_free(request->argv[i]);
+            if (request->argv[i] != NULL) {
+                if (request->argv_inplace)
+                    request->argv[i][request->argv_len[i]] = '\r';
+                else
+                    mem_free(request->argv[i]);
+            }
         }
-        mem_free(request->argv);
+        if (request->argv_owned)
+            mem_free(request->argv);
     }
 
-    if (request->argv_len != NULL)
+    if (request->argv_len != NULL && request->argv_owned)
         mem_free(request->argv_len);
 
     request->argc = 0;//重置请求,避免调用方继续使用已释放的数据
     request->argv = NULL;
     request->argv_len = NULL;
+    request->argv_inplace = 0;
+    request->argv_owned = 0;
 }
 /*
 int execute_request(resp_request_t *request, char **response){

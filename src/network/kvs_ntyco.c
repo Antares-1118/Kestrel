@@ -25,6 +25,7 @@
 #define CQ_DEPTH 16
 #define REPL_TCP_PORT 2003
 #define CLIENT_READ_BUFFER_SIZE 8192
+#define CLIENT_ARG_CACHE_SIZE 8
 #define RDMA_READ_CHUNK_SIZE (1024U * 1024U)
 
 static double elapsed_seconds(const struct timespec *start,
@@ -648,6 +649,14 @@ void kvs_repl_commit_raw(const void *resp, size_t len)
 	__asm__ __volatile__("" : : "r"(resp), "r"(len) : "memory");
 }
 
+static void resp_request_set_delimiters(resp_request_t *request, char value)
+{
+	if (request == NULL || !request->argv_inplace)
+		return;
+	for (int i = 0; i < request->argc; i++)
+		request->argv[i][request->argv_len[i]] = value;
+}
+
 //=======================================客户端服务↓===============================================
 void server_reader(void *arg) {
 	reader_arg_t *reader_arg = arg;
@@ -656,6 +665,8 @@ void server_reader(void *arg) {
 	mem_free(reader_arg);
 	recv_buf_t recv_buf;
 	recv_buf_t response_buf;
+	char *argv_cache[CLIENT_ARG_CACHE_SIZE];
+	size_t argv_len_cache[CLIENT_ARG_CACHE_SIZE];
 	recv_buf_init(&recv_buf);
 	recv_buf_init(&response_buf);
 	int connection_error = 0;
@@ -675,9 +686,11 @@ void server_reader(void *arg) {
 			resp_request_t request = {0};
 			size_t consumed = 0;
 			char *response = NULL;
-			int status = resp_decode_request(recv_buf.buf + recv_buf.offset,
-			                                 (size_t)recv_buf.len,
-			                                 &request, &consumed);
+			int status = resp_decode_request_inplace_cached(
+				recv_buf.buf + recv_buf.offset,
+				(size_t)recv_buf.len, &request,
+				argv_cache, argv_len_cache, CLIENT_ARG_CACHE_SIZE,
+				&consumed);
 
 			if (status == RESP_INCOMPLETE) {
 				//当前请求尚未接收完整,保留缓冲区等待下一批数据。
@@ -707,8 +720,8 @@ void server_reader(void *arg) {
 						if (recv_buf_append(&response_buf, readonly,
 						                    sizeof(readonly) - 1) <= 0)
 							connection_error = 1;
-					recv_buf_consume(&recv_buf, consumed);
 					resp_request_free(&request);
+					recv_buf_consume(&recv_buf, consumed);
 					if (connection_error)
 						break;
 					continue;
@@ -726,8 +739,11 @@ void server_reader(void *arg) {
 				/* 只有 SET/MOD/DEL 修改存储成功，并且启用持久化时持久化也成功，
 				 * 才会返回 +OK。 */
 				if (!is_replication && response_len == 5 &&
-				    memcmp(response, "+OK\r\n", 5) == 0)
+				    memcmp(response, "+OK\r\n", 5) == 0) {
+					resp_request_set_delimiters(&request, '\r');
 					kvs_repl_commit_raw(recv_buf.buf + recv_buf.offset, consumed);
+					resp_request_set_delimiters(&request, '\0');
+				}
 				if (!is_replication &&
 				    recv_buf_append(&response_buf, response,
 				                    response_len) <= 0)
@@ -739,8 +755,8 @@ void server_reader(void *arg) {
 
 			if (response != NULL)
 				mem_free(response);
-			recv_buf_consume(&recv_buf, consumed);
 			resp_request_free(&request);
+			recv_buf_consume(&recv_buf, consumed);
 
 			if (connection_error)
 				break;

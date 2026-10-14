@@ -10,6 +10,8 @@ typedef struct resp_request {
       int argc;                 //参数量
       char **argv;              //指向参数内容的指针
       size_t *argv_len;         //参数长度
+      int argv_inplace;         //参数是否直接引用可写输入缓冲区
+      int argv_owned;           //argv 和 argv_len 是否由请求拥有
 } resp_request_t;
 
 enum resp_parse_result {        //参数是否完整与有效
@@ -26,6 +28,14 @@ char* substr_ptr(const char *start, const char *end);
 int resp_encode_request(const char *cmd, resp_request_t* request);
 
 int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request, size_t *consumed);
+int resp_decode_request_inplace(char *buf, size_t buf_len,
+                                resp_request_t *request, size_t *consumed);
+int resp_decode_request_inplace_cached(char *buf, size_t buf_len,
+                                       resp_request_t *request,
+                                       char **argv_cache,
+                                       size_t *argv_len_cache,
+                                       size_t cache_capacity,
+                                       size_t *consumed);
 
 void resp_request_free(resp_request_t *request);
 
