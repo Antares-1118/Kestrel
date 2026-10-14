@@ -6,6 +6,7 @@
 #include "../kvstore.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include "../kvstore.h"
 #include "../RESP2/kvs_resp.h"
@@ -249,8 +250,17 @@ void recv_buf_free(recv_buf_t *recv_buf)//释放缓冲区
 int recv_buf_append(recv_buf_t *recv_buf, const char *tmp_buf, int recv_len){//缓冲区扩容
 	if (recv_buf == NULL || tmp_buf == NULL || recv_len <= 0) return -1;
 	if (recv_buf->len + recv_len > recv_buf->capacity) {
-		//容量不足时扩展到恰好能容纳本次接收数据的大小。
-		int new_capacity = recv_buf->len + recv_len;
+		//容量不足时按 2 倍增长，减少频繁 realloc 和数据复制。
+		size_t required = (size_t)recv_buf->len + (size_t)recv_len;
+		int new_capacity = recv_buf->capacity > 0 ? recv_buf->capacity : CLIENT_READ_BUFFER_SIZE;
+		while ((size_t)new_capacity < required) {
+			if (new_capacity > INT_MAX / 2) {
+				new_capacity = required > (size_t)INT_MAX ? 0 : (int)required;
+				break;
+			}
+			new_capacity *= 2;
+		}
+		if (new_capacity == 0) return -1;
 		char *new_buf = realloc(recv_buf->buf, (size_t)new_capacity + 1);
 		if (new_buf == NULL) return -1;
 		recv_buf->buf = new_buf;
