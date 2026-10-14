@@ -47,22 +47,28 @@ typedef struct hashtable_s {
 kvs_hash_t global_hash;
 //Connection 
 // 'C' + 'o' + 'n'
-static int _hash(const char *key, int size) {
-
-	if (!key || size <= 0) return -1;
-
-	/* FNV-1a 改善数字键和相似键的桶分布。 */
+static uint64_t hash_key(const char *key, size_t key_len)
+{
 	uint64_t hash = UINT64_C(14695981039346656037);
-	while (*key != '\0') {
-		hash ^= (unsigned char)*key++;
+	for (size_t i = 0; i < key_len; i++) {
+		hash ^= (unsigned char)key[i];
 		hash *= UINT64_C(1099511628211);
 	}
+	return hash;
+}
 
-	/* 动态扩容保持桶数为 2 的幂，位掩码比取模更轻量。 */
+static int hash_index(uint64_t hash, int size)
+{
 	if (((unsigned int)size & ((unsigned int)size - 1U)) == 0)
 		return (int)(hash & ((uint64_t)(unsigned int)size - 1U));
 	return (int)(hash % (uint64_t)(unsigned int)size);
+}
 
+static int hash_node_matches(const hashnode_t *node, const char *key,
+			     uint32_t key_len, uint64_t hash)
+{
+	return node->hash == hash && node->key_len == key_len &&
+	       memcmp(node->key, key, key_len) == 0;
 }
 
 static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
@@ -79,7 +85,7 @@ static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
 		hashnode_t *node = hash->nodes[i];
 		while (node != NULL) {
 			hashnode_t *next = node->next;
-			int idx = _hash(node->key, new_slots);
+			int idx = hash_index(node->hash, new_slots);
 			node->next = new_nodes[idx];
 			new_nodes[idx] = node;
 			node = next;
@@ -92,22 +98,29 @@ static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
 	return 0;
 }
 
-static hashnode_t *_create_node(const char *key, const char *value) {
-	size_t key_len = strlen(key) + 1;
-	size_t value_len = strlen(value) + 1;
-	if (key_len > SIZE_MAX - sizeof(hashnode_t) ||
-	    value_len > SIZE_MAX - sizeof(hashnode_t) - key_len)
+static hashnode_t *_create_node(const char *key, uint32_t key_len,
+			       const char *value, uint32_t value_len,
+			       uint64_t hash) {
+	size_t key_size = (size_t)key_len + 1;
+	size_t value_size = (size_t)value_len + 1;
+	if (key_size > SIZE_MAX - sizeof(hashnode_t) ||
+	    value_size > SIZE_MAX - sizeof(hashnode_t) - key_size)
 		return NULL;
 
 	/* 节点、key、value 使用同一连续内存块。 */
-	hashnode_t *node = mem_alloc(sizeof(*node) + key_len + value_len);
+	hashnode_t *node = mem_alloc(sizeof(*node) + key_size + value_size);
 	if (node == NULL)
 		return NULL;
 	node->key = (char *)(node + 1);
-	node->value = node->key + key_len;
+	node->value = node->key + key_size;
 	memcpy(node->key, key, key_len);
+	node->key[key_len] = '\0';
 	memcpy(node->value, value, value_len);
+	node->value[value_len] = '\0';
 	node->next = NULL;
+	node->hash = hash;
+	node->key_len = key_len;
+	node->value_len = value_len;
 
 	return node;
 }
@@ -165,13 +178,17 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 
 	if (!hash || !key || !value) return -1;
 
-	int idx = _hash(key, hash->max_slots);
+	size_t key_size = strlen(key);
+	if (key_size > UINT32_MAX) return -1;
+	uint32_t key_len = (uint32_t)key_size;
+	uint64_t key_hash = hash_key(key, key_len);
+	int idx = hash_index(key_hash, hash->max_slots);
 
 
 	hashnode_t *node = hash->nodes[idx];
 #if 1
 	while (node != NULL) {
-		if (strcmp(node->key, key) == 0) { // exist
+		if (hash_node_matches(node, key, key_len, key_hash)) { // exist
 			return 1;
 		}
 		node = node->next;
@@ -183,10 +200,13 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 		if (hash->max_slots > INT32_MAX / 2 ||
 		    kvs_hash_resize(hash, hash->max_slots * 2) != 0)
 			return -1;
-		idx = _hash(key, hash->max_slots);
+		idx = hash_index(key_hash, hash->max_slots);
 	}
 
-	hashnode_t *new_node = _create_node(key, value);
+	size_t value_size = strlen(value);
+	if (value_size > UINT32_MAX) return -1;
+	hashnode_t *new_node = _create_node(key, key_len, value,
+	                                        (uint32_t)value_size, key_hash);
 	if(new_node == NULL) return -1;
 	new_node->next = hash->nodes[idx];
 	hash->nodes[idx] = new_node;
@@ -201,13 +221,17 @@ char * kvs_hash_get(kvs_hash_t *hash, char *key) {
 
 	if (!hash || !key) return NULL;
 
-	int idx = _hash(key, hash->max_slots);
+	size_t key_size = strlen(key);
+	if (key_size > UINT32_MAX) return NULL;
+	uint32_t key_len = (uint32_t)key_size;
+	uint64_t key_hash = hash_key(key, key_len);
+	int idx = hash_index(key_hash, hash->max_slots);
 
 	hashnode_t *node = hash->nodes[idx];
 
 	while (node != NULL) {
 
-		if (strcmp(node->key, key) == 0) {
+		if (hash_node_matches(node, key, key_len, key_hash)) {
 			return node->value;
 		}
 
@@ -226,12 +250,16 @@ int kvs_hash_count(kvs_hash_t *hash) {
 int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 	if (!hash || !key) return -2;
 
-	int idx = _hash(key, hash->max_slots);
+	size_t key_size = strlen(key);
+	if (key_size > UINT32_MAX) return -2;
+	uint32_t key_len = (uint32_t)key_size;
+	uint64_t key_hash = hash_key(key, key_len);
+	int idx = hash_index(key_hash, hash->max_slots);
 
 	hashnode_t *head = hash->nodes[idx];
 	if (head == NULL) return -1; // noexist
 	// head node
-	if (strcmp(head->key, key) == 0) {
+	if (hash_node_matches(head, key, key_len, key_hash)) {
 		hashnode_t *tmp = head->next;
 		hash->nodes[idx] = tmp;
 		
@@ -243,7 +271,7 @@ int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 
 	hashnode_t *cur = head;
 	while (cur->next != NULL) {
-		if (strcmp(cur->next->key, key) == 0) break; // search node
+		if (hash_node_matches(cur->next, key, key_len, key_hash)) break;
 		
 		cur = cur->next;
 	}
@@ -279,15 +307,24 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value){
 
 	if (!hash || !key) return -1;
 
-	int idx = _hash(key, hash->max_slots);
+	size_t key_size = strlen(key);
+	if (key_size > UINT32_MAX) return -1;
+	uint32_t key_len = (uint32_t)key_size;
+	uint64_t key_hash = hash_key(key, key_len);
+	int idx = hash_index(key_hash, hash->max_slots);
 
 	hashnode_t **link = &hash->nodes[idx];
-	while (*link != NULL && strcmp((*link)->key, key) != 0)
+	while (*link != NULL &&
+	       !hash_node_matches(*link, key, key_len, key_hash))
 		link = &(*link)->next;
 	if(*link == NULL) return 1;
 
 	hashnode_t *old_node = *link;
-	hashnode_t *new_node = _create_node(old_node->key, value);
+	size_t value_size = strlen(value);
+	if (value_size > UINT32_MAX) return -1;
+	hashnode_t *new_node = _create_node(old_node->key, old_node->key_len,
+	                                        value, (uint32_t)value_size,
+	                                        old_node->hash);
 	if(new_node == NULL) return -2;
 	new_node->next = old_node->next;
 	*link = new_node;

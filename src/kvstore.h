@@ -2,6 +2,7 @@
 #define __KV_STORE_H__
 
 #include <stddef.h>
+#include <stdint.h>
 
 
 #define KVS_MAX_TROKENS         1024
@@ -141,6 +142,9 @@ typedef struct hashnode_s {
 	char value[MAX_VALUE_LEN];
 #endif	
 	struct hashnode_s *next;
+	uint64_t hash;
+	uint32_t key_len;
+	uint32_t value_len;
 	
 } hashnode_t;
 
