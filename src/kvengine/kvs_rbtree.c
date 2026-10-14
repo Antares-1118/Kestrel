@@ -141,21 +141,25 @@ void rbtree_insert_fixup(rbtree *T, rbtree_node *z) {
 }
 
 
-void rbtree_insert(rbtree *T, rbtree_node *z) {
+int rbtree_insert(rbtree *T, rbtree_node *z) {
 
 	rbtree_node *y = T->nil;
 	rbtree_node *x = T->root;
+#if ENABLE_KEY_CHAR
+	int cmp = 0;
+#endif
 
 	while (x != T->nil) {
 		y = x;
 
 #if ENABLE_KEY_CHAR
-		if(strcmp(z->key, x->key) < 0){
+		cmp = strcmp(z->key, x->key);
+		if(cmp < 0){
 			x = x->left;
-		}else if((strcmp(z->key, x->key) > 0)){
+		}else if(cmp > 0){
 			x = x->right;
 		}else{
-			return;
+			return 1;
 		}
 #else
 		if (z->key < x->key) {
@@ -163,7 +167,7 @@ void rbtree_insert(rbtree *T, rbtree_node *z) {
 		} else if (z->key > x->key) {
 			x = x->right;
 		} else { //Exist
-			return ;
+			return 1;
 		}
 #endif		
 	}
@@ -172,7 +176,7 @@ void rbtree_insert(rbtree *T, rbtree_node *z) {
 	if (y == T->nil) {
 		T->root = z;
 #if	ENABLE_KEY_CHAR
-	}else if(strcmp(z->key, y->key)<0){
+	}else if(cmp < 0){
 #else
 	}else if (z->key < y->key) {
 #endif
@@ -186,6 +190,7 @@ void rbtree_insert(rbtree *T, rbtree_node *z) {
 	z->color = RED;
 
 	rbtree_insert_fixup(T, z);
+	return 0;
 }
 
 void rbtree_delete_fixup(rbtree *T, rbtree_node *x) {
@@ -532,11 +537,14 @@ int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value){
 	if(inst==NULL||key==NULL||value==NULL) {
 			return -1;
 		}
-	if(rbtree_search(inst, key) != inst->nil) return 1;
 	rbtree_node *node = kvs_rbtree_node_create(key, value);
 	if(node == NULL) return -2;
 
-	rbtree_insert(inst, node);
+	/* 插入遍历同时完成查重，避免 SET 先查找再插入的两次树遍历。 */
+	if(rbtree_insert(inst, node) != 0){
+		mem_free(node);
+		return 1;
+	}
 
 	return 0;
 
