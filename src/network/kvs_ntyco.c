@@ -50,6 +50,7 @@ static void log_sync_rate(const char *mode, const char *side,
 typedef struct{
 	char *buf;
 	int capacity;//总容量
+	int offset;//未消费数据起始偏移
 	int len;//当前数据长度
 }recv_buf_t;//动态扩容缓冲区
 
@@ -233,6 +234,7 @@ void recv_buf_init(recv_buf_t *recv_buf)//动态缓冲区定义
 {
     recv_buf->buf = NULL;
     recv_buf->capacity = 0;
+    recv_buf->offset = 0;
     recv_buf->len = 0;
 }
 
@@ -244,14 +246,22 @@ void recv_buf_free(recv_buf_t *recv_buf)//释放缓冲区
         recv_buf->buf = NULL;
     }
     recv_buf->capacity = 0;
+    recv_buf->offset = 0;
     recv_buf->len = 0;
 }
 
 int recv_buf_append(recv_buf_t *recv_buf, const char *tmp_buf, int recv_len){//缓冲区扩容
 	if (recv_buf == NULL || tmp_buf == NULL || recv_len <= 0) return -1;
-	if (recv_buf->len + recv_len > recv_buf->capacity) {
+	size_t required = (size_t)recv_buf->offset + (size_t)recv_buf->len +
+	                  (size_t)recv_len;
+	if (required > (size_t)recv_buf->capacity && recv_buf->offset > 0) {
+		memmove(recv_buf->buf, recv_buf->buf + recv_buf->offset,
+		        (size_t)recv_buf->len);
+		recv_buf->offset = 0;
+		required = (size_t)recv_buf->len + (size_t)recv_len;
+	}
+	if (required > (size_t)recv_buf->capacity) {
 		//容量不足时按 2 倍增长，减少频繁 realloc 和数据复制。
-		size_t required = (size_t)recv_buf->len + (size_t)recv_len;
 		int new_capacity = recv_buf->capacity > 0 ? recv_buf->capacity : CLIENT_READ_BUFFER_SIZE;
 		while ((size_t)new_capacity < required) {
 			if (new_capacity > INT_MAX / 2) {
@@ -266,9 +276,10 @@ int recv_buf_append(recv_buf_t *recv_buf, const char *tmp_buf, int recv_len){//�
 		recv_buf->buf = new_buf;
 		recv_buf->capacity = new_capacity;
 	}
-	memcpy(recv_buf->buf + recv_buf->len, tmp_buf, (size_t)recv_len);
+	memcpy(recv_buf->buf + recv_buf->offset + recv_buf->len,
+	       tmp_buf, (size_t)recv_len);
 	recv_buf->len += recv_len;
-	recv_buf->buf[recv_buf->len] = '\0';
+	recv_buf->buf[recv_buf->offset + recv_buf->len] = '\0';
 	return recv_buf->len;
 }
 
@@ -277,9 +288,16 @@ static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)
 	if (recv_buf == NULL || extra <= 0 || recv_buf->len < 0)
 		return -1;
 
-	size_t required = (size_t)recv_buf->len + (size_t)extra;
+	size_t required = (size_t)recv_buf->offset + (size_t)recv_buf->len +
+                  (size_t)extra;
 	if (required > (size_t)INT_MAX)
 		return -1;
+	if (required > (size_t)recv_buf->capacity && recv_buf->offset > 0) {
+		memmove(recv_buf->buf, recv_buf->buf + recv_buf->offset,
+		        (size_t)recv_buf->len);
+		recv_buf->offset = 0;
+		required = (size_t)recv_buf->len + (size_t)extra;
+	}
 	if (required <= (size_t)recv_buf->capacity)
 		return 0;
 
@@ -303,10 +321,16 @@ static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)
 
 static void recv_buf_consume(recv_buf_t *recv_buf, size_t consumed){//缓冲区消费
 	//移除已解析请求,保留缓冲区中尚未处理的粘包数据。
-	memmove(recv_buf->buf, recv_buf->buf + consumed,
-	        (size_t)recv_buf->len - consumed);
+	if (consumed > (size_t)recv_buf->len)
+		return;
+	recv_buf->offset += (int)consumed;
 	recv_buf->len -= (int)consumed;
-	recv_buf->buf[recv_buf->len] = '\0';
+	if (recv_buf->len == 0) {
+		recv_buf->offset = 0;
+		recv_buf->buf[0] = '\0';
+	} else {
+		recv_buf->buf[recv_buf->offset + recv_buf->len] = '\0';
+	}
 }
 
 static int send_all(int fd, const char *buf, size_t len){//send指定长度
@@ -639,18 +663,19 @@ void server_reader(void *arg) {
 	while (!connection_error) {//接收请求字节流并扩容缓冲区
 		if (recv_buf_reserve(&recv_buf, CLIENT_READ_BUFFER_SIZE) != 0)
 			break;
-		int ret = recv(fd, recv_buf.buf + recv_buf.len,
-		               (size_t)recv_buf.capacity - (size_t)recv_buf.len, 0);
+		int ret = recv(fd, recv_buf.buf + recv_buf.offset + recv_buf.len,
+		               (size_t)recv_buf.capacity -
+		               (size_t)recv_buf.offset - (size_t)recv_buf.len, 0);
 		if (ret <= 0)
 			break;
 		recv_buf.len += ret;
-		recv_buf.buf[recv_buf.len] = '\0';
+		recv_buf.buf[recv_buf.offset + recv_buf.len] = '\0';
 
 		while (recv_buf.len > 0) {//处理请求
 			resp_request_t request = {0};
 			size_t consumed = 0;
 			char *response = NULL;
-			int status = resp_decode_request(recv_buf.buf,
+			int status = resp_decode_request(recv_buf.buf + recv_buf.offset,
 			                                 (size_t)recv_buf.len,
 			                                 &request, &consumed);
 
@@ -702,7 +727,7 @@ void server_reader(void *arg) {
 				 * 才会返回 +OK。 */
 				if (!is_replication && response_len == 5 &&
 				    memcmp(response, "+OK\r\n", 5) == 0)
-					kvs_repl_commit_raw(recv_buf.buf, consumed);
+					kvs_repl_commit_raw(recv_buf.buf + recv_buf.offset, consumed);
 				if (!is_replication &&
 				    recv_buf_append(&response_buf, response,
 				                    response_len) <= 0)
