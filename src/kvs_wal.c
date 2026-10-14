@@ -5,66 +5,106 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <pthread.h>
+#include <zlib.h>
 #include "kvstore.h"
 #include "kvs_wal.h"
-#include "kvs_sync.h"
-#include "persist/kvs_pers.h"
-#include <liburing.h>
 
 static int g_wal_fd = -1;
-static struct io_uring g_wal_ring;
-static unsigned int g_wal_pending = 0;
 static off_t g_wal_offset = 0;
-static int g_wal_ring_ready = 0;
 static pthread_t g_wal_flush_thread;
 static pthread_mutex_t g_wal_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wal_cond = PTHREAD_COND_INITIALIZER;
 static int g_wal_thread_started = 0;
 static int g_wal_stop = 0;
 static int g_wal_error = 0;
+static char *g_wal_batch = NULL;
+static size_t g_wal_batch_len = 0;
+static size_t g_wal_batch_capacity = 0;
+static unsigned int g_wal_batch_records = 0;
+static char *g_wal_spare_batch = NULL;
+static size_t g_wal_spare_capacity = 0;
 
 #define WAL_FLUSH_INTERVAL_NS (10L * 1000L * 1000L)
+#define WAL_BATCH_RECORDS 128U
+#define WAL_BATCH_INITIAL_CAPACITY (64U * 1024U)
 
-static int wal_flush(void){
-    int result = 0;
+static int wal_write_batch(const char *buf, size_t len, off_t offset)
+{
+    size_t written = 0;
 
-    if(!g_wal_ring_ready || g_wal_pending == 0) return 0;
-
-    if(io_uring_submit(&g_wal_ring) < 0) return -1;
-
-    while(g_wal_pending > 0){
-        struct io_uring_cqe *cqe;
-        if(io_uring_wait_cqe(&g_wal_ring, &cqe) < 0) return -1;
-
-        int ret = handle_write_cqe(g_wal_fd, &g_wal_ring, cqe);
-        if(ret == 0){
-            g_wal_pending--;
-        }else if(ret < 0){
-            g_wal_pending--;
-            result = -1;
-        }
+    while(written < len){
+        ssize_t ret = pwrite(g_wal_fd, buf + written, len - written,
+                             offset + (off_t)written);
+        if(ret < 0 && errno == EINTR)
+            continue;
+        if(ret <= 0)
+            return -1;
+        written += (size_t)ret;
     }
-
-    return result;
+    return 0;
 }
 
 static void *wal_flush_main(void *arg){
     (void)arg;
-    pthread_mutex_lock(&g_wal_lock);
-    while(!g_wal_stop){
+    for(;;){
+        char *batch;
+        size_t batch_len;
+        size_t batch_capacity;
+        off_t batch_offset;
+        int stop_after_flush;
+        int write_failed = 0;
         struct timespec deadline;
+
+        pthread_mutex_lock(&g_wal_lock);
         clock_gettime(CLOCK_REALTIME, &deadline);
         deadline.tv_nsec += WAL_FLUSH_INTERVAL_NS;
         if(deadline.tv_nsec >= 1000000000L){
             deadline.tv_sec++;
             deadline.tv_nsec -= 1000000000L;
         }
-        pthread_cond_timedwait(&g_wal_cond, &g_wal_lock, &deadline);
-        if(!g_wal_stop && wal_flush() != 0)
+
+        while(!g_wal_stop && g_wal_batch_records < WAL_BATCH_RECORDS){
+            int ret = pthread_cond_timedwait(&g_wal_cond, &g_wal_lock,
+                                             &deadline);
+            if(ret == ETIMEDOUT)
+                break;
+        }
+
+        batch = g_wal_batch;
+        batch_len = g_wal_batch_len;
+        batch_capacity = g_wal_batch_capacity;
+        batch_offset = g_wal_offset;
+        g_wal_batch = NULL;
+        g_wal_batch_len = 0;
+        g_wal_batch_capacity = 0;
+        g_wal_batch_records = 0;
+        g_wal_offset += (off_t)batch_len;
+        stop_after_flush = g_wal_stop;
+        pthread_mutex_unlock(&g_wal_lock);
+
+        if(batch_len > 0 && wal_write_batch(batch, batch_len,
+                                            batch_offset) != 0)
+            write_failed = 1;
+
+        /* 刷盘期间前台使用另一块缓冲区，完成后回收本批次供下轮复用。 */
+        pthread_mutex_lock(&g_wal_lock);
+        if(write_failed)
             g_wal_error = 1;
+        if(g_wal_spare_batch == NULL){
+            g_wal_spare_batch = batch;
+            g_wal_spare_capacity = batch_capacity;
+            batch = NULL;
+        }
+        pthread_mutex_unlock(&g_wal_lock);
+        free(batch);
+
+        if(stop_after_flush)
+            break;
     }
-    pthread_mutex_unlock(&g_wal_lock);
     return NULL;
 }
 
@@ -79,21 +119,17 @@ int wal_init(const char *log_path){
         return -1;
     }
 
-    if(io_uring_queue_init(KVS_PERSIST_QUEUE_DEPTH, &g_wal_ring, 0) != 0){
-        close(g_wal_fd);
-        g_wal_fd = -1;
-        return -1;
-    }
-
-    g_wal_pending = 0;
-    g_wal_ring_ready = 1;
     g_wal_stop = 0;
     g_wal_error = 0;
+    g_wal_batch = NULL;
+    g_wal_batch_len = 0;
+    g_wal_batch_capacity = 0;
+    g_wal_batch_records = 0;
+    g_wal_spare_batch = NULL;
+    g_wal_spare_capacity = 0;
     if(pthread_create(&g_wal_flush_thread, NULL, wal_flush_main, NULL) != 0){
-        io_uring_queue_exit(&g_wal_ring);
         close(g_wal_fd);
         g_wal_fd = -1;
-        g_wal_ring_ready = 0;
         return -1;
     }
     g_wal_thread_started = 1;
@@ -111,16 +147,20 @@ void wal_destroy(void){
     }
 
     pthread_mutex_lock(&g_wal_lock);
-    if(g_wal_ring_ready){
-        wal_flush();
-        if(g_wal_fd >= 0) fsync(g_wal_fd);
-        io_uring_queue_exit(&g_wal_ring);
-        g_wal_ring_ready = 0;
+    if(g_wal_fd >= 0){
+        fsync(g_wal_fd);
+        close(g_wal_fd);
     }
-    if(g_wal_fd >= 0) close(g_wal_fd);
     g_wal_fd = -1;
-    g_wal_pending = 0;
     g_wal_offset = 0;
+    free(g_wal_batch);
+    g_wal_batch = NULL;
+    g_wal_batch_len = 0;
+    g_wal_batch_capacity = 0;
+    g_wal_batch_records = 0;
+    free(g_wal_spare_batch);
+    g_wal_spare_batch = NULL;
+    g_wal_spare_capacity = 0;
     pthread_mutex_unlock(&g_wal_lock);
 }
 
@@ -188,49 +228,58 @@ char *get_wal(char *log_name){
 
 int wal_write(const char *log_path, const char *buf, size_t len){
     (void)log_path;
-    if(buf == NULL || len == 0)
+    if(buf == NULL || len == 0 || len > UINT_MAX ||
+       len > SIZE_MAX - sizeof(uint32_t))
         return -1;
-
-    rdb_write_req_t *req = calloc(1, sizeof(*req));
-    if(req == NULL) return -1;
 
     size_t record_len = len + sizeof(uint32_t);
-    req->buf = malloc(record_len);
-    if(req->buf == NULL){
-        free(req);
-        return -1;
-    }
-
-    memcpy(req->buf, buf, len);
     uint32_t crc = (uint32_t)crc32(0, (const Bytef *)buf, (uInt)len);
-    memcpy(req->buf + len, &crc, sizeof(crc));
-    req->len = record_len;
-    req->written = 0;
-    req->system_buf = 1;
 
     pthread_mutex_lock(&g_wal_lock);
-    if(g_wal_fd < 0 || !g_wal_ring_ready || g_wal_error){
+    if(g_wal_fd < 0 || !g_wal_thread_started || g_wal_stop || g_wal_error ||
+       g_wal_batch_len > SIZE_MAX - record_len){
         pthread_mutex_unlock(&g_wal_lock);
-        free(req->buf);
-        free(req);
-        return -1;
-    }
-    req->file_offset = g_wal_offset;
-
-    if(submit_write(g_wal_fd, &g_wal_ring, req) != 0){
-        pthread_mutex_unlock(&g_wal_lock);
-        free(req->buf);
-        free(req);
         return -1;
     }
 
-    g_wal_offset += (off_t)record_len;
-    g_wal_pending++;
+    if(g_wal_batch == NULL && g_wal_spare_batch != NULL){
+        g_wal_batch = g_wal_spare_batch;
+        g_wal_batch_capacity = g_wal_spare_capacity;
+        g_wal_spare_batch = NULL;
+        g_wal_spare_capacity = 0;
+    }
 
-    int ret = 0;
-    if(g_wal_pending == KVS_PERSIST_QUEUE_DEPTH)
-        ret = wal_flush();
+    size_t required = g_wal_batch_len + record_len;
+    if(required > g_wal_batch_capacity){
+        size_t capacity = g_wal_batch_capacity;
+        if(capacity == 0)
+            capacity = WAL_BATCH_INITIAL_CAPACITY;
+        while(capacity < required){
+            if(capacity > SIZE_MAX / 2){
+                capacity = required;
+                break;
+            }
+            capacity *= 2;
+        }
+
+        char *new_batch = realloc(g_wal_batch, capacity);
+        if(new_batch == NULL){
+            pthread_mutex_unlock(&g_wal_lock);
+            return -1;
+        }
+        g_wal_batch = new_batch;
+        g_wal_batch_capacity = capacity;
+    }
+
+    memcpy(g_wal_batch + g_wal_batch_len, buf, len);
+    memcpy(g_wal_batch + g_wal_batch_len + len, &crc, sizeof(crc));
+    g_wal_batch_len = required;
+    g_wal_batch_records++;
+
+    /* 达到批量阈值只唤醒后台线程，请求线程不等待磁盘完成。 */
+    if(g_wal_batch_records >= WAL_BATCH_RECORDS)
+        pthread_cond_signal(&g_wal_cond);
 
     pthread_mutex_unlock(&g_wal_lock);
-    return ret;
+    return 0;
 }
