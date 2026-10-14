@@ -92,32 +92,21 @@ static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
 	return 0;
 }
 
-hashnode_t *_create_node(char *key, char *value) {
+static hashnode_t *_create_node(const char *key, const char *value) {
+	size_t key_len = strlen(key) + 1;
+	size_t value_len = strlen(value) + 1;
+	if (key_len > SIZE_MAX - sizeof(hashnode_t) ||
+	    value_len > SIZE_MAX - sizeof(hashnode_t) - key_len)
+		return NULL;
 
-	hashnode_t *node = (hashnode_t*)mem_alloc(sizeof(hashnode_t));
-	if (!node) return NULL;
-#if ENABLE_KEY_POINTER
-    char *kcopy = mem_alloc(strlen(key) + 1);
-    if(kcopy == NULL) return NULL;
-    memset(kcopy, 0, strlen(key)+1);
-    strncpy(kcopy, key, strlen(key));
-
-    node->key = kcopy;
-
-    char *kvalue = mem_alloc(strlen(value) + 1);
-
-    memset(kvalue, 0, strlen(value)+1);
-    if(kvalue == NULL) {
-        mem_free(kvalue);
-        return NULL;
-    }
-    strncpy(kvalue, value, strlen(value));
-
-     node->value = kvalue;
-#else
-	strncpy(node->key, key, MAX_KEY_LEN);
-	strncpy(node->value, value, MAX_VALUE_LEN);
-#endif
+	/* 节点、key、value 使用同一连续内存块。 */
+	hashnode_t *node = mem_alloc(sizeof(*node) + key_len + value_len);
+	if (node == NULL)
+		return NULL;
+	node->key = (char *)(node + 1);
+	node->value = node->key + key_len;
+	memcpy(node->key, key, key_len);
+	memcpy(node->value, value, value_len);
 	node->next = NULL;
 
 	return node;
@@ -160,8 +149,6 @@ void kvs_hash_destroy(kvs_hash_t *hash) {
 			node = node->next;
 			hash->nodes[i] = node;
 			
-				mem_free(tmp->key);
-				mem_free(tmp->value);
 				mem_free(tmp);
 			
 		}
@@ -248,8 +235,6 @@ int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 		hashnode_t *tmp = head->next;
 		hash->nodes[idx] = tmp;
 		
-			mem_free(head->key);
-			mem_free(head->value);
 			mem_free(head);
 		hash->count --;
 		
@@ -270,8 +255,6 @@ int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 
 	hashnode_t *tmp = cur->next;
 	cur->next = tmp->next;
-    mem_free(tmp->key);
-    mem_free(tmp->value);
 	mem_free(tmp);
 	hash->count --;
 	
@@ -298,24 +281,17 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value){
 
 	int idx = _hash(key, hash->max_slots);
 
-	hashnode_t *node = hash->nodes[idx];
+	hashnode_t **link = &hash->nodes[idx];
+	while (*link != NULL && strcmp((*link)->key, key) != 0)
+		link = &(*link)->next;
+	if(*link == NULL) return 1;
 
-	while (node != NULL) {
-
-		if (strcmp(node->key, key) == 0) {
-			break;
-		}
-
-		node = node->next;
-	}
-    if(node == NULL) return 1;
-
-    mem_free(node->value);
-    char *kvalue = mem_alloc(strlen(value) + 1);
-    memset(kvalue, 0, strlen(value)+1);
-    if(kvalue == NULL) return -2;
-    strncpy(kvalue, value, strlen(value));
-    node->value = kvalue;
+	hashnode_t *old_node = *link;
+	hashnode_t *new_node = _create_node(old_node->key, value);
+	if(new_node == NULL) return -2;
+	new_node->next = old_node->next;
+	*link = new_node;
+	mem_free(old_node);
 
 	return 0;
 
