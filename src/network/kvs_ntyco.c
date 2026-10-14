@@ -712,6 +712,8 @@ void server_reader(void *arg) {
 				connection_error = 1;
 				break;
 			}
+			request.raw = recv_buf.buf + recv_buf.offset;
+			request.raw_len = consumed;
 			request.command_id = kvs_identify_command(
 				request.argv[0], request.argv_len[0]);
 

@@ -13,6 +13,8 @@ typedef struct resp_request {
       int argv_inplace;         //参数是否直接引用可写输入缓冲区
       int argv_owned;           //argv 和 argv_len 是否由请求拥有
       int command_id;           //缓存的命令编号
+      const char *raw;          //接收缓冲区中的原始 RESP 请求
+      size_t raw_len;           //原始 RESP 请求长度
 } resp_request_t;
 
 enum resp_parse_result {        //参数是否完整与有效

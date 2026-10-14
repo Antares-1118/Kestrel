@@ -226,6 +226,18 @@ static int persist_request(resp_request_t *request)
     if (strcmp(g_config.PERSISTENCE_MODE, "AOF") != 0)
         return 0;
 
+    if (request->raw != NULL && request->raw_len > 0 &&
+        request->argv_inplace) {
+        /* 原地解析会把 bulk 结尾的 '\r' 临时改成 '\0'，写入前恢复原始 RESP。 */
+        for (int i = 0; i < request->argc; i++)
+            request->argv[i][request->argv_len[i]] = '\r';
+        ret = wal_write(log_path, request->raw, request->raw_len);
+        for (int i = 0; i < request->argc; i++)
+            request->argv[i][request->argv_len[i]] = '\0';
+        return ret;
+    }
+
+    /* 非网络来源没有原始字节流，保留编码路径作为兼容兜底。 */
     ret = resp_encode_stream(request, &encoded, &encoded_len);
     if (ret == 0)
         ret = wal_write(log_path, encoded, encoded_len);
