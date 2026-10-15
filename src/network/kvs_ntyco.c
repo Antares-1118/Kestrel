@@ -1332,6 +1332,7 @@ static int sendfile_sync_master(void)
 	int listen_fd = -1, client_fd = -1, file_fd = -1, result = -1;
 	struct sockaddr_in address = {0}, peer = {0};
 	socklen_t peer_len = sizeof(peer);
+	struct timespec transfer_start, transfer_end;
 	char *snapshot = NULL;
 	size_t snapshot_len = 0;
 	void *inst = sync_engine_instance();
@@ -1369,6 +1370,8 @@ static int sendfile_sync_master(void)
 		}
 		file_fd = dup(fileno(tmp));
 		fclose(tmp);
+		if (clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0)
+			goto cleanup;
 		if (file_fd < 0 || send_all(client_fd, (const char *)&net_len,
 		                            sizeof(net_len)) != 0) goto cleanup;
 		while ((size_t)offset < snapshot_len) {
@@ -1376,11 +1379,18 @@ static int sendfile_sync_master(void)
 			ssize_t sent = sendfile(client_fd, file_fd, &offset, left);
 			if (sent <= 0) goto cleanup;
 		}
+		if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0)
+			goto cleanup;
+		log_sync_rate("SENDFILE", "master", snapshot_len,
+		              &transfer_start, &transfer_end);
 	}
 	{
 		char ack;
 		if (tcp_recv_all(client_fd, &ack, 1) != 0 || ack != 1) goto cleanup;
 	}
+	fprintf(stderr,
+	        "FULL_SYNC mode=SENDFILE side=master stage=complete bytes=%zu\n",
+	        snapshot_len);
 	run_repl_forwarder(&forwarder);
 	result = 0;
 cleanup:
@@ -1397,6 +1407,7 @@ static int sendfile_sync_slave(void)
 {
 	int fd = connect_tcp_port(g_config.server_ip, g_config.full_sync_port);
 	uint64_t net_len, snapshot_len;
+	struct timespec transfer_start, transfer_end;
 	char *snapshot = NULL;
 	void *inst = sync_engine_instance();
 	char ack = 1;
@@ -1404,10 +1415,20 @@ static int sendfile_sync_slave(void)
 	if (tcp_recv_all(fd, &net_len, sizeof(net_len)) != 0) goto fail;
 	snapshot_len = net_to_host64(net_len);
 	if (snapshot_len > SIZE_MAX) goto fail;
+	if (clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0) goto fail;
+	fprintf(stderr,
+	        "FULL_SYNC mode=SENDFILE side=slave stage=receive_start bytes=%zu\n",
+	        (size_t)snapshot_len);
 	if (snapshot_len != 0) {
 		snapshot = mem_alloc((size_t)snapshot_len);
 		if (snapshot == NULL || tcp_recv_all(fd, snapshot, (size_t)snapshot_len) != 0)
 			goto fail;
+		if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0) goto fail;
+		log_sync_rate("SENDFILE", "slave", (size_t)snapshot_len,
+		              &transfer_start, &transfer_end);
+		fprintf(stderr,
+		        "FULL_SYNC mode=SENDFILE side=slave stage=load_start bytes=%zu\n",
+		        (size_t)snapshot_len);
 		if (kvs_rdma_rdb_load(inst, snapshot, (size_t)snapshot_len) != 0) {
 			fprintf(stderr, "从节点: sendfile 快照解析失败 engine=%s len=%zu\n",
 			        g_config.ENGINE, (size_t)snapshot_len);
@@ -1415,6 +1436,9 @@ static int sendfile_sync_slave(void)
 		}
 	}
 	if (send_all(fd, &ack, 1) != 0) goto fail;
+	fprintf(stderr,
+	        "FULL_SYNC mode=SENDFILE side=slave stage=complete bytes=%zu\n",
+	        (size_t)snapshot_len);
 	if (snapshot != NULL) mem_free(snapshot);
 	close(fd);
 	return 0;
