@@ -3,13 +3,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <sys/mman.h>
+#include <pthread.h>
 #include "kvstore.h"
 
 #if MEM_BACKEND == MEM_BACKEND_JEMALLOC
 #include <jemalloc/jemalloc.h>
 #endif
 
-#define MEM_POOL_SIZE   4096*1024*10*10
+#define MEM_POOL_SIZE   4096*1024*10
 #define PAGE_SIZE       4096
 #define MEM_POOL_PAGE_COUNT (MEM_POOL_SIZE / PAGE_SIZE)
 
@@ -59,9 +61,18 @@ typedef struct mem_pool_s{//索引分级页链表和大块链表
 static free_list_t g_free_list;
 static mem_pool_t g_mem_pool;
 static int g_mem_initialized = 0;
+#if MEM_BACKEND == MEM_BACKEND_CUSTOM
+static pthread_mutex_t g_mem_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 static void *free_list_get(free_list_t *list, size_t size);
 static int free_list_put(free_list_t *list, void *ptr, size_t size);
+
+static void release_physical_pages(void *ptr, size_t size)
+{
+    /* 保留内存池的虚拟地址，后续复用时由 Linux 缺页分配新的零页。 */
+    (void)madvise(ptr, size, MADV_DONTNEED);
+}
 
 int free_list_init(free_list_t *list){
 
@@ -351,6 +362,46 @@ static void *mem_alloc_ctx(free_list_t *list, mem_pool_t *pool, size_t size){
     return NULL;
 }
 
+#if MEM_BACKEND == MEM_BACKEND_CUSTOM
+static size_t mem_capacity_ctx(mem_pool_t *pool, void *ptr)
+{
+    char *block = ptr;
+
+    if (pool == NULL || ptr == NULL || pool->mem_base == NULL ||
+        block < pool->mem_base || block >= pool->mem_base + MEM_POOL_SIZE)
+        return 0;
+
+    size_t page_index = (size_t)(block - pool->mem_base) / PAGE_SIZE;
+    mem_page_t *page = pool->page_index[page_index];
+    if (page != NULL && block < page->mem + PAGE_SIZE) {
+        size_t offset = (size_t)(block - page->mem);
+        if (offset % (size_t)page->block_size == 0)
+            return (size_t)page->block_size;
+        return 0;
+    }
+
+    large_alloc_t *item = pool->large_list;
+    while (item != NULL && item->ptr != ptr)
+        item = item->next;
+    return item == NULL ? 0 : item->alloc_size;
+}
+
+static size_t allocation_class_size(size_t size)
+{
+    if (size == 0)
+        return 0;
+    if (size <= PAGE_SIZE) {
+        size_t class_size = 16;
+        while (class_size < size)
+            class_size <<= 1;
+        return class_size;
+    }
+    if (size > SIZE_MAX - (PAGE_SIZE - 1))
+        return 0;
+    return ((size + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+}
+#endif
+
 static int mem_free_ctx(free_list_t *list, mem_pool_t *pool, void *ptr)
 {
     if (list == NULL || pool == NULL || ptr == NULL)
@@ -377,6 +428,7 @@ static int mem_free_ctx(free_list_t *list, mem_pool_t *pool, void *ptr)
                 if (ret != 0)
                     return ret;
 
+                char *page_mem = page->mem;
                 pool->page_index[page_index] = NULL;
                 mem_page_t **link = &pool->page[__builtin_ctz(
                     (unsigned int)page->block_size) - 4];
@@ -384,6 +436,7 @@ static int mem_free_ctx(free_list_t *list, mem_pool_t *pool, void *ptr)
                     link = &(*link)->next;
                 *link = page->next;
                 free(page);
+                release_physical_pages(page_mem, PAGE_SIZE);
             }
 
             return 0;
@@ -396,10 +449,13 @@ static int mem_free_ctx(free_list_t *list, mem_pool_t *pool, void *ptr)
         int ret = free_list_put(list, item->ptr, item->alloc_size);
         if(ret!=0) return ret;
 
+        char *alloc_ptr = item->ptr;
+        size_t alloc_size = item->alloc_size;
         if(item->prev!=NULL) item->prev->next = item->next;
         else pool->large_list = item->next;
         if(item->next!=NULL) item->next->prev = item->prev;
         free(item);
+        release_physical_pages(alloc_ptr, alloc_size);
         return 0;
     }
 
@@ -456,27 +512,104 @@ int mempool_destroy(void)
 #if MEM_BACKEND == MEM_BACKEND_CUSTOM
 
 void *mem_alloc(size_t size){
-    if (!g_mem_initialized) return NULL;
-    return mem_alloc_ctx(&g_free_list, &g_mem_pool, size);
+    void *ptr;
+
+    pthread_mutex_lock(&g_mem_lock);
+    ptr = g_mem_initialized
+        ? mem_alloc_ctx(&g_free_list, &g_mem_pool, size) : NULL;
+    pthread_mutex_unlock(&g_mem_lock);
+    return ptr;
+}
+
+void *mem_calloc(size_t count, size_t size){
+    if (count != 0 && size > SIZE_MAX / count)
+        return NULL;
+
+    size_t total = count * size;
+    void *ptr = mem_alloc(total);
+    if (ptr != NULL)
+        memset(ptr, 0, total);
+    return ptr;
+}
+
+void *mem_realloc(void *ptr, size_t size){
+    if (ptr == NULL)
+        return mem_alloc(size);
+    if (size == 0) {
+        mem_free(ptr);
+        return NULL;
+    }
+    pthread_mutex_lock(&g_mem_lock);
+    if (!g_mem_initialized) {
+        pthread_mutex_unlock(&g_mem_lock);
+        return NULL;
+    }
+    size_t old_capacity = mem_capacity_ctx(&g_mem_pool, ptr);
+    size_t new_capacity = allocation_class_size(size);
+    if (old_capacity == 0 || new_capacity == 0) {
+        pthread_mutex_unlock(&g_mem_lock);
+        return NULL;
+    }
+    if (old_capacity == new_capacity) {
+        pthread_mutex_unlock(&g_mem_lock);
+        return ptr;
+    }
+
+    void *new_ptr = mem_alloc_ctx(&g_free_list, &g_mem_pool, size);
+    if (new_ptr == NULL) {
+        pthread_mutex_unlock(&g_mem_lock);
+        return NULL;
+    }
+    memcpy(new_ptr, ptr, old_capacity < size ? old_capacity : size);
+    if (mem_free_ctx(&g_free_list, &g_mem_pool, ptr) != 0) {
+        mem_free_ctx(&g_free_list, &g_mem_pool, new_ptr);
+        pthread_mutex_unlock(&g_mem_lock);
+        return NULL;
+    }
+    pthread_mutex_unlock(&g_mem_lock);
+    return new_ptr;
 }
 
 int mem_free(void *ptr){
-    if (!g_mem_initialized) return -1;
-    return mem_free_ctx(&g_free_list, &g_mem_pool, ptr);
+    int ret;
+
+    pthread_mutex_lock(&g_mem_lock);
+    ret = g_mem_initialized
+        ? mem_free_ctx(&g_free_list, &g_mem_pool, ptr) : -1;
+    pthread_mutex_unlock(&g_mem_lock);
+    return ret;
 }
 
 int mem_init(void){
-    return mempool_init();
+    int ret;
+
+    pthread_mutex_lock(&g_mem_lock);
+    ret = mempool_init();
+    pthread_mutex_unlock(&g_mem_lock);
+    return ret;
 }
 
 int mem_destroy(void){
-    return mempool_destroy();
+    int ret;
+
+    pthread_mutex_lock(&g_mem_lock);
+    ret = mempool_destroy();
+    pthread_mutex_unlock(&g_mem_lock);
+    return ret;
 }
 
 #elif MEM_BACKEND == MEM_BACKEND_SYSTEM
 
 void *mem_alloc(size_t size){
     return malloc(size);
+}
+
+void *mem_calloc(size_t count, size_t size){
+    return calloc(count, size);
+}
+
+void *mem_realloc(void *ptr, size_t size){
+    return realloc(ptr, size);
 }
 
 int mem_free(void *ptr){
@@ -496,6 +629,14 @@ int mem_destroy(void){
 
 void *mem_alloc(size_t size){
     return malloc(size);
+}
+
+void *mem_calloc(size_t count, size_t size){
+    return calloc(count, size);
+}
+
+void *mem_realloc(void *ptr, size_t size){
+    return realloc(ptr, size);
 }
 
 int mem_free(void *ptr){
