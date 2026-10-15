@@ -23,7 +23,7 @@ kvs_skiptable_t global_skiptable;
 
 kvs_st_node_t *sentinel_init(void)
 {
-    kvs_st_node_t *node = calloc(1, sizeof(kvs_st_node_t));
+    kvs_st_node_t *node = mem_calloc(1, sizeof(kvs_st_node_t));
     if (node == NULL) {
         return NULL;
     }
@@ -162,7 +162,7 @@ int kvs_st_destory(kvs_skiptable_t *inst){
         mem_free(node);
         node = next;
     }
-    free(sentinel);
+    mem_free(sentinel);
     inst->sentinel_node = NULL;
     inst->current_max_level = 0;
     return 0;
@@ -572,7 +572,7 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
         //2.将堆中的结构体保存的二进制数据准备到写请求,并将结构体指针存入sqe的user_data
         if(submit_write(fd, &ring, req)!=0){
             mem_free(req->buf);
-            free(req);
+            mem_free(req);
             goto save_cleanup;
         }
         offset += (off_t)req->len;

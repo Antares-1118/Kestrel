@@ -130,7 +130,7 @@ static int send_buffer_append(send_buffer_t *buffer,
             }
             new_capacity *= 2;
         }
-        new_data = realloc(buffer->data, new_capacity);
+        new_data = mem_realloc(buffer->data, new_capacity);
         if (new_data == NULL)
             return -1;
         buffer->data = new_data;
@@ -306,7 +306,7 @@ static int insert_batch_testcase(int fd, uint64_t start, uint64_t count,
     ret = 0;
 
 cleanup:
-    free(send_buffer.data);
+    mem_free(send_buffer.data);
     return ret;
 }
 

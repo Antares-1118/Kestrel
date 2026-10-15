@@ -484,7 +484,7 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
         //2.将堆中的结构体保存的二进制数据提交到写请求,并将结构体指针存入sqe的user_data
         if(submit_write(fd, &ring, req)!=0){
             mem_free(req->buf);
-            free(req);
+            mem_free(req);
             goto save_cleanup;
         }
         offset += (off_t)req->len;

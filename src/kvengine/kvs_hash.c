@@ -76,7 +76,7 @@ static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
 	if (hash == NULL || hash->nodes == NULL || new_slots <= hash->max_slots)
 		return -1;
 
-	hashnode_t **new_nodes = calloc((size_t)new_slots, sizeof(*new_nodes));
+	hashnode_t **new_nodes = mem_calloc((size_t)new_slots, sizeof(*new_nodes));
 	if (new_nodes == NULL)
 		return -1;
 
@@ -92,7 +92,7 @@ static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
 		}
 	}
 
-	free(hash->nodes);
+	mem_free(hash->nodes);
 	hash->nodes = new_nodes;
 	hash->max_slots = new_slots;
 	return 0;
@@ -131,7 +131,7 @@ int kvs_hash_create(kvs_hash_t *hash, const char *file_path) {
 
 	if (!hash || !file_path) return -1;
 
-	hash->nodes = (hashnode_t**)calloc(MAX_TABLE_SIZE, sizeof(hashnode_t*));
+	hash->nodes = (hashnode_t**)mem_calloc(MAX_TABLE_SIZE, sizeof(hashnode_t*));
 	if (!hash->nodes) return -1;
 
 	hash->max_slots = MAX_TABLE_SIZE;
@@ -167,7 +167,7 @@ void kvs_hash_destroy(kvs_hash_t *hash) {
 		}
 	}
 
-	free(hash->nodes);
+	mem_free(hash->nodes);
 	
 }
 
@@ -470,7 +470,7 @@ static int hash_rdb_save(kvs_hash_t *hash, const char *path)
 		for(hashnode_t *node = hash->nodes[i]; node != NULL; node = node->next){
 			rdb_write_req_t *req = build_record(node->key, node->value, offset);
 			if(req == NULL || submit_write(fd, &ring, req) != 0){
-				if(req != NULL){ mem_free(req->buf); free(req); }
+				if(req != NULL){ mem_free(req->buf); mem_free(req); }
 				goto cleanup;
 			}
 			offset += (off_t)req->len;

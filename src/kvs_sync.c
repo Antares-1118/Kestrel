@@ -1,113 +1,88 @@
 #include "kvs_sync.h"
 #include "kvstore.h"
 
-int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len){
-
-    if(inst==NULL) return -1;
-
-    if(strcmp(g_config.ENGINE, "ARRAY")==0){
-        kvs_array_t *arr_inst = (kvs_array_t *)inst;
-        off_t offset = 0;
-        char *rdb_buf = malloc((size_t)offset); 
-        for(int i=0; i<arr_inst->total; i++){
-            /* 网络快照固定使用逐条 CRC，不能受本地 CHECK_MODE=all 影响。 */
-            rdb_write_req_t *req = build_record_sv(arr_inst->table[i].key, arr_inst->table[i].value, offset);
-            if(req == NULL){
-                return -1;
-            }
-            size_t buf_len = (size_t)offset + (size_t)((off_t)req->len);
-            void *tmp = realloc(rdb_buf, buf_len);
-            if (tmp == NULL){
-                return -1;
-            }else{
-                rdb_buf = tmp;
-            }
-
-            memcpy(rdb_buf + (size_t)offset, req->buf, (size_t)((off_t)req->len));
-            offset += (off_t)req->len;
-        }
-        *out_buf = rdb_buf;
-        *out_len = offset;
-        return 0;
+static int snapshot_append(char **buffer, off_t *offset,
+                           const char *key, const char *value)
+{
+    rdb_write_req_t *req = build_record_sv(key, value, *offset);
+    if (req == NULL)
+        return -1;
+    if (*offset < 0 || (size_t)*offset > SIZE_MAX - req->len) {
+        mem_free(req->buf);
+        mem_free(req);
+        return -1;
     }
 
-    if(strcmp(g_config.ENGINE, "RBTREE")==0){
-        kvs_rbtree_t *rbt_inst = (kvs_rbtree_t *)inst;
-        off_t offset = 0;
-        char *rdb_buf = malloc((size_t)offset); 
-        for(rbtree_node *node = rbt_inst->root == rbt_inst->nil ? rbt_inst->nil : rbtree_mini(rbt_inst, rbt_inst->root);
-            node != rbt_inst->nil; node = rbtree_successor(rbt_inst, node)){
-                rdb_write_req_t *req = build_record_sv(node->key, (const char *)node->value, offset);
-                if(req == NULL){
-                return -1;
-                }
-                size_t buf_len = (size_t)offset + (size_t)((off_t)req->len);
-                void *tmp = realloc(rdb_buf, buf_len);
-                if (tmp == NULL){
-                    return -1;
-                }else{
-                    rdb_buf = tmp;
-                }
-                memcpy(rdb_buf + (size_t)offset, req->buf, (size_t)((off_t)req->len));
-                offset += (off_t)req->len;            
-        }
-        *out_buf = rdb_buf;
-        *out_len = offset;
-        return 0;        
+    size_t new_length = (size_t)*offset + req->len;
+    char *new_buffer = mem_realloc(*buffer, new_length);
+    if (new_buffer == NULL) {
+        mem_free(req->buf);
+        mem_free(req);
+        return -1;
     }
 
-    if(strcmp(g_config.ENGINE, "HASH")==0){
-        kvs_hash_t *hash_inst = (kvs_hash_t *)inst;
-        off_t offset = 0;
-        char *rdb_buf = malloc((size_t)offset); 
-        for(int i = 0; i < hash_inst->max_slots; i++){
-            for(hashnode_t *node = hash_inst->nodes[i]; node != NULL; node = node->next){
-                rdb_write_req_t *req = build_record_sv(node->key, node->value, offset);
-                if(req == NULL){
-                    return -1;
-                }
-                size_t buf_len = (size_t)offset + (size_t)((off_t)req->len);
-                void *tmp = realloc(rdb_buf, buf_len);
-                if (tmp == NULL){
-                    return -1;
-                }else{
-                    rdb_buf = tmp;
-                }
-                memcpy(rdb_buf + (size_t)offset, req->buf, (size_t)((off_t)req->len));
-                offset += (off_t)req->len;
+    *buffer = new_buffer;
+    memcpy(*buffer + (size_t)*offset, req->buf, req->len);
+    *offset += (off_t)req->len;
+    mem_free(req->buf);
+    mem_free(req);
+    return 0;
+}
+
+int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len)
+{
+    char *rdb_buf = NULL;
+    off_t offset = 0;
+
+    if (inst == NULL || out_buf == NULL || out_len == NULL)
+        return -1;
+
+    /* 网络快照固定使用逐条 CRC，不能受本地 CHECK_MODE=all 影响。 */
+    if (strcmp(g_config.ENGINE, "ARRAY") == 0) {
+        kvs_array_t *array = inst;
+        for (int i = 0; i < array->total; ++i) {
+            if (snapshot_append(&rdb_buf, &offset, array->table[i].key,
+                                array->table[i].value) != 0)
+                goto fail;
+        }
+    } else if (strcmp(g_config.ENGINE, "RBTREE") == 0) {
+        kvs_rbtree_t *tree = inst;
+        rbtree_node *node = tree->root == tree->nil
+            ? tree->nil : rbtree_mini(tree, tree->root);
+        for (; node != tree->nil; node = rbtree_successor(tree, node)) {
+            if (snapshot_append(&rdb_buf, &offset, node->key,
+                                (const char *)node->value) != 0)
+                goto fail;
+        }
+    } else if (strcmp(g_config.ENGINE, "HASH") == 0) {
+        kvs_hash_t *hash = inst;
+        for (int i = 0; i < hash->max_slots; ++i) {
+            for (hashnode_t *node = hash->nodes[i]; node != NULL;
+                 node = node->next) {
+                if (snapshot_append(&rdb_buf, &offset, node->key,
+                                    node->value) != 0)
+                    goto fail;
             }
         }
-        *out_buf = rdb_buf;
-        *out_len = offset;
-        return 0;
-    }
-            
-
-    if(strcmp(g_config.ENGINE, "SKIPTABLE")==0){
-        kvs_skiptable_t* st_inst = (kvs_skiptable_t *)inst;
-        off_t offset = 0;
-        char *rdb_buf = malloc((size_t)offset); 
-        for(kvs_st_node_t *node = st_inst->sentinel_node->next[0];
-            node!=NULL;node=node->next[0]){
-                rdb_write_req_t *req = build_record_sv(node->key, node->value, offset);
-                if(req == NULL){
-                    return -1;
-                }
-                size_t buf_len = (size_t)offset + (size_t)((off_t)req->len);
-                void *tmp = realloc(rdb_buf, buf_len);
-                if (tmp == NULL){
-                    return -1;
-                }else{
-                    rdb_buf = tmp;
-                }
-                memcpy(rdb_buf + (size_t)offset, req->buf, (size_t)((off_t)req->len));
-                offset += (off_t)req->len;
+    } else if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) {
+        kvs_skiptable_t *table = inst;
+        for (kvs_st_node_t *node = table->sentinel_node->next[0];
+             node != NULL; node = node->next[0]) {
+            if (snapshot_append(&rdb_buf, &offset, node->key,
+                                node->value) != 0)
+                goto fail;
         }
-        *out_buf = rdb_buf;
-        *out_len = offset;
-        return 0;        
+    } else {
+        goto fail;
     }
 
+    *out_buf = rdb_buf;
+    *out_len = (size_t)offset;
+    return 0;
+
+fail:
+    mem_free(rdb_buf);
+    return -1;
 }
 
 int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){

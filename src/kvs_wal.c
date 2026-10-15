@@ -100,7 +100,7 @@ static void *wal_flush_main(void *arg){
             batch = NULL;
         }
         pthread_mutex_unlock(&g_wal_lock);
-        free(batch);
+        mem_free(batch);
 
         if(stop_after_flush)
             break;
@@ -153,12 +153,12 @@ void wal_destroy(void){
     }
     g_wal_fd = -1;
     g_wal_offset = 0;
-    free(g_wal_batch);
+    mem_free(g_wal_batch);
     g_wal_batch = NULL;
     g_wal_batch_len = 0;
     g_wal_batch_capacity = 0;
     g_wal_batch_records = 0;
-    free(g_wal_spare_batch);
+    mem_free(g_wal_spare_batch);
     g_wal_spare_batch = NULL;
     g_wal_spare_capacity = 0;
     pthread_mutex_unlock(&g_wal_lock);
@@ -262,7 +262,7 @@ int wal_write(const char *log_path, const char *buf, size_t len){
             capacity *= 2;
         }
 
-        char *new_batch = realloc(g_wal_batch, capacity);
+        char *new_batch = mem_realloc(g_wal_batch, capacity);
         if(new_batch == NULL){
             pthread_mutex_unlock(&g_wal_lock);
             return -1;

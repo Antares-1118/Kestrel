@@ -752,7 +752,7 @@ int kvs_psync(int fd, char* path, char* response, size_t response_size){
         size_t len = (size_t)line_len;
         if (len + offset> ((size_t)-1)) {
             free(line);
-            free(sync_buf);
+            mem_free(sync_buf);
             fclose(fp);
             return -1;
         }
@@ -768,10 +768,10 @@ int kvs_psync(int fd, char* path, char* response, size_t response_size){
                 new_capacity *= 2;
             }
 
-            char *new_buf = realloc(sync_buf, new_capacity);
+            char *new_buf = mem_realloc(sync_buf, new_capacity);
             if (new_buf == NULL) {
                 free(line);
-                free(sync_buf);
+                mem_free(sync_buf);
                 fclose(fp);
                 return -1;
             }
@@ -785,7 +785,7 @@ int kvs_psync(int fd, char* path, char* response, size_t response_size){
 
     free(line);
     if (ferror(fp) || offset > INT_MAX) {
-        free(sync_buf);
+        mem_free(sync_buf);
         fclose(fp);
         return -1;
     }
@@ -797,13 +797,13 @@ int kvs_psync(int fd, char* path, char* response, size_t response_size){
         if (ret < 0 && errno == EINTR)
             continue;
         if (ret <= 0) {
-            free(sync_buf);
+            mem_free(sync_buf);
             return -1;
         }
         sent += (size_t)ret;
     }
 
-    free(sync_buf);
+    mem_free(sync_buf);
     (void)response_size;
     return (int)sent;
 }

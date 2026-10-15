@@ -243,7 +243,7 @@ void recv_buf_free(recv_buf_t *recv_buf)//释放缓冲区
 {
     if (recv_buf->buf)
     {
-        free(recv_buf->buf);
+        mem_free(recv_buf->buf);
         recv_buf->buf = NULL;
     }
     recv_buf->capacity = 0;
@@ -272,7 +272,7 @@ int recv_buf_append(recv_buf_t *recv_buf, const char *tmp_buf, int recv_len){//�
 			new_capacity *= 2;
 		}
 		if (new_capacity == 0) return -1;
-		char *new_buf = realloc(recv_buf->buf, (size_t)new_capacity + 1);
+		char *new_buf = mem_realloc(recv_buf->buf, (size_t)new_capacity + 1);
 		if (new_buf == NULL) return -1;
 		recv_buf->buf = new_buf;
 		recv_buf->capacity = new_capacity;
@@ -312,7 +312,7 @@ static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)
 		new_capacity *= 2;
 	}
 
-	char *new_buf = realloc(recv_buf->buf, (size_t)new_capacity + 1);
+	char *new_buf = mem_realloc(recv_buf->buf, (size_t)new_capacity + 1);
 	if (new_buf == NULL)
 		return -1;
 	recv_buf->buf = new_buf;
@@ -1020,7 +1020,7 @@ sync_cleanup:
 		forwarder_started = 0;
 	}
 	if (snapshot != NULL) {
-		free(snapshot);
+		mem_free(snapshot);
 		snapshot = NULL;
 	}
 	if (ack_mr != NULL) {
@@ -1389,7 +1389,7 @@ cleanup:
 	if (file_fd >= 0) close(file_fd);
 	if (client_fd >= 0) close(client_fd);
 	if (listen_fd >= 0) close(listen_fd);
-	free(snapshot);
+	mem_free(snapshot);
 	return result;
 }
 

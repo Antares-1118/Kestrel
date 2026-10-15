@@ -486,7 +486,7 @@ int kvs_rbtree_create(kvs_rbtree_t *inst, const char *file_path){
 
 	if(inst == NULL || file_path == NULL) return -1;
 
-	inst->nil = (rbtree_node*)calloc(1, sizeof(rbtree_node));
+	inst->nil = (rbtree_node*)mem_calloc(1, sizeof(rbtree_node));
 	if(inst->nil == NULL) return -1;
 	inst->nil->color = BLACK;
 	inst->nil->left = inst->nil;
@@ -517,7 +517,7 @@ void kvs_rbtree_destroy(kvs_rbtree_t *inst){
 			mem_free(cur);
 		}
 
-		free(inst->nil);
+		mem_free(inst->nil);
 }
 
 
@@ -754,7 +754,7 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 		node != inst->nil; node = rbtree_successor(inst, node)){
 		rdb_write_req_t *req = build_record(node->key, (const char *)node->value, offset);
 		if(req == NULL || submit_write(fd, &ring, req) != 0){
-			if(req != NULL){ mem_free(req->buf); free(req); }
+			if(req != NULL){ mem_free(req->buf); mem_free(req); }
 			goto cleanup;
 		}
 		offset += (off_t)req->len;

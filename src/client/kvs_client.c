@@ -29,7 +29,7 @@ static int send_buffer_append(send_buffer_t *buffer,
         while (new_capacity < buffer->len + len)//如果新的缓冲区长度小于 缓冲区内已有有效数据+数据长度,扩容2倍
             new_capacity *= 2;
 
-        new_data = realloc(buffer->data, new_capacity);//重新分配缓冲区给新数据
+        new_data = mem_realloc(buffer->data, new_capacity);//重新分配缓冲区给新数据
         if (new_data == NULL)
             return -1;
 
@@ -244,7 +244,7 @@ int main(int argc, char **argv){
     }
     
     free(line);
-    free(send_buffer.data);
+    mem_free(send_buffer.data);
     fclose(server);
     close(fd);
     mem_destroy();

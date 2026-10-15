@@ -19,12 +19,12 @@ rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset)
     size_t payload_len = sizeof(key_len) + key_len +sizeof(value_len) + value_len;
     size_t record_len = payload_len + sizeof(uint32_t);
 
-    rdb_write_req_t *req = calloc(1, sizeof(*req));//在堆上分配结构体
+    rdb_write_req_t *req = mem_calloc(1, sizeof(*req));//在堆上分配结构体
     if(req==NULL) return NULL;
 
     req->buf = mem_alloc(record_len);
     if(req->buf==NULL){
-        free(req);
+        mem_free(req);
         return NULL;
     }
     char *cursor = req->buf;
@@ -60,12 +60,12 @@ rdb_write_req_t *build_record_av(const char*key, const char*value, off_t offset)
     size_t payload_len = sizeof(key_len) + key_len +sizeof(value_len) + value_len;
     size_t record_len = payload_len;
 
-    rdb_write_req_t *req = calloc(1, sizeof(*req));//在堆上分配结构体
+    rdb_write_req_t *req = mem_calloc(1, sizeof(*req));//在堆上分配结构体
     if(req==NULL) return NULL;
 
     req->buf = mem_alloc(record_len);
     if(req->buf==NULL){
-        free(req);
+        mem_free(req);
         return NULL;
     }
     char *cursor = req->buf;
@@ -119,7 +119,7 @@ int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe){
     if(cqe->res < 0){
         if(req->system_buf) free(req->buf);
         else mem_free(req->buf);
-        free(req);
+        mem_free(req);
         io_uring_cqe_seen(ring, cqe);
         return -1;
     }
@@ -137,6 +137,6 @@ int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe){
     }
     if(req->system_buf) free(req->buf);
     else mem_free(req->buf);
-    free(req);
+    mem_free(req);
     return 0;
 }

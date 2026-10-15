@@ -174,6 +174,8 @@ int kvs_hash_load(kvs_hash_t *hash, const char *path);
 
 
 void *mem_alloc(size_t size);
+void *mem_calloc(size_t count, size_t size);
+void *mem_realloc(void *ptr, size_t size);
 int mem_free(void *ptr);
 int mem_init();
 int mem_destroy();
