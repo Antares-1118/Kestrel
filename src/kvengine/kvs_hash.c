@@ -73,7 +73,8 @@ static int hash_node_matches(const hashnode_t *node, const char *key,
 
 static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
 {
-	if (hash == NULL || hash->nodes == NULL || new_slots <= hash->max_slots)
+	if (hash == NULL || hash->nodes == NULL ||
+	    new_slots < MAX_TABLE_SIZE || new_slots == hash->max_slots)
 		return -1;
 
 	hashnode_t **new_nodes = mem_calloc((size_t)new_slots, sizeof(*new_nodes));
@@ -96,6 +97,23 @@ static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
 	hash->nodes = new_nodes;
 	hash->max_slots = new_slots;
 	return 0;
+}
+
+static void kvs_hash_maybe_shrink(kvs_hash_t *hash)
+{
+	int target_slots;
+
+	if (hash == NULL || hash->max_slots <= MAX_TABLE_SIZE)
+		return;
+
+	target_slots = hash->max_slots;
+	/* 负载低于 12.5% 时缩容，和 75% 的扩容阈值保持滞回。 */
+	while (target_slots > MAX_TABLE_SIZE &&
+	       (size_t)hash->count * 8U < (size_t)target_slots)
+		target_slots /= 2;
+
+	if (target_slots != hash->max_slots)
+		(void)kvs_hash_resize(hash, target_slots);
 }
 
 static hashnode_t *_create_node(const char *key, uint32_t key_len,
@@ -256,36 +274,18 @@ int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 	uint64_t key_hash = hash_key(key, key_len);
 	int idx = hash_index(key_hash, hash->max_slots);
 
-	hashnode_t *head = hash->nodes[idx];
-	if (head == NULL) return -1; // noexist
-	// head node
-	if (hash_node_matches(head, key, key_len, key_hash)) {
-		hashnode_t *tmp = head->next;
-		hash->nodes[idx] = tmp;
-		
-			mem_free(head);
-		hash->count --;
-		
-		return 0;
-	}
-
-	hashnode_t *cur = head;
-	while (cur->next != NULL) {
-		if (hash_node_matches(cur->next, key, key_len, key_hash)) break;
-		
-		cur = cur->next;
-	}
-
-	if (cur->next == NULL) {
-		
+	hashnode_t **link = &hash->nodes[idx];
+	while (*link != NULL &&
+	       !hash_node_matches(*link, key, key_len, key_hash))
+		link = &(*link)->next;
+	if (*link == NULL)
 		return -1;
-	}
 
-	hashnode_t *tmp = cur->next;
-	cur->next = tmp->next;
-	mem_free(tmp);
-	hash->count --;
-	
+	hashnode_t *node = *link;
+	*link = node->next;
+	mem_free(node);
+	hash->count--;
+	kvs_hash_maybe_shrink(hash);
 	return 0;
 }
 
