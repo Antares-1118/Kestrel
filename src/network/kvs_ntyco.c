@@ -1017,8 +1017,6 @@ static int rdma_master_client_session(unsigned short port)
 	struct ibv_mr *ack_mr = NULL;
 	char temp_path[PATH_MAX] = {0};
 	size_t snapshot_len = 0;
-	struct timespec transfer_start = {0};
-	struct timespec transfer_end = {0};
 	repl_forwarder_t forwarder = {.forward_fd = -1};
 	int forwarder_started = 0;
 	int temp_created = 0;
@@ -1086,18 +1084,12 @@ static int rdma_master_client_session(unsigned short port)
 	metadata.type = RDMA_SYNC_METADATA;
 	metadata.status = 0;
 	metadata.data_len = snapshot_len;
-	if (clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0)
-		goto cleanup;
 	if (rdma_send(&conn, &metadata, sizeof(metadata)) != 0 ||
 	    rdma_post_recv(&conn, &region, sizeof(region), &region_mr) != 0 ||
 	    rdma_wait_cq(conn.cq) != 0 || region.type != RDMA_SYNC_REGION ||
 	    region.data_len != snapshot_len ||
 	    rdma_write_temp_file(&conn, temp_path, snapshot_len, &region) != 0)
 		goto cleanup;
-	if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0)
-		goto cleanup;
-	log_sync_rate("RDMA", "master", snapshot_len,
-	              &transfer_start, &transfer_end);
 	if (rdma_send(&conn, &finished, sizeof(finished)) != 0 ||
 	    rdma_post_recv(&conn, &ack, sizeof(ack), &ack_mr) != 0 ||
 	    rdma_wait_cq(conn.cq) != 0 || ack.type != RDMA_SYNC_ACK ||
@@ -1187,8 +1179,6 @@ static int rdma_slave_server_session(unsigned short port)
 		goto cleanup;
 	if (metadata.data_len > UINT32_MAX)
 		goto cleanup;
-	if (clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0)
-		goto cleanup;
 	if (metadata.data_len != 0) {
 		snapshot = mem_alloc((size_t)metadata.data_len);
 		if (snapshot == NULL)
@@ -1204,6 +1194,7 @@ static int rdma_slave_server_session(unsigned short port)
 	region.remote_rkey = snapshot_mr == NULL ? 0 : snapshot_mr->rkey;
 	if (rdma_send(&conn, &region, sizeof(region)) != 0 ||
 	    rdma_post_recv(&conn, &result, sizeof(result), &result_mr) != 0 ||
+	    clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0 ||
 	    rdma_wait_cq(conn.cq) != 0 || result.type != RDMA_SYNC_FINISHED ||
 	    result.status != 0)
 		goto cleanup;
