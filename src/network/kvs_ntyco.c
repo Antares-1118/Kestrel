@@ -26,7 +26,7 @@
 #define REPL_TCP_PORT 2003
 #define CLIENT_READ_BUFFER_SIZE 8192
 #define CLIENT_ARG_CACHE_SIZE 8
-#define RDMA_READ_CHUNK_SIZE (1024U * 1024U)
+#define RDMA_WRITE_CHUNK_SIZE (1024U * 1024U)
 
 static double elapsed_seconds(const struct timespec *start,
 			      const struct timespec *end)
@@ -62,28 +62,56 @@ typedef struct {
 
 static msg_alloc_handler kvs_handler;
 
+static int tcp_recv_all(int fd, void *buffer, size_t length);
+static int connect_tcp_port(const char *ip, int port);
+
 int slave_fd = -1;
 
 //==========================================首次同步/RDMA接口↓================================================
-// 主节点通过 RDMA CM private_data 交换快照元数据，真正的快照内容由从节点 RDMA READ
+// RDMA 控制消息类型。
+enum {
+	RDMA_SYNC_REQUEST = 1,
+	RDMA_SYNC_METADATA = 2,
+	RDMA_SYNC_REGION = 3,
+	RDMA_SYNC_FINISHED = 4,
+	RDMA_SYNC_ACK = 5
+};
+
+// 从节点发给主节点的同步请求。
 typedef struct {
+	uint32_t type;
+	uint32_t reserved;
+} rdma_sync_request_t;
+
+// 主节点发给从节点的临时文件元数据。
+typedef struct {
+	uint32_t type;
+	uint32_t status;
+	uint64_t data_len;
+} rdma_sync_metadata_t;
+
+// 从节点发给主节点的远程写入区域描述。
+typedef struct {
+	uint32_t type;
+	uint32_t data_len;
 	uint64_t remote_addr;
 	uint32_t remote_rkey;
-	uint32_t data_len;
-} snapshot_info_t;
+	uint32_t reserved;
+} rdma_sync_region_t;
+
+// 主节点通知从节点数据已全部写入，或从节点返回最终状态。
+typedef struct {
+	uint32_t type;
+	uint32_t status;
+} rdma_sync_result_t;
+
+// RDMA 连接上下文，保存建立 QP 所需的资源。
 
 typedef struct {
-	uint32_t ok;
-} snapshot_ack_t;
-
-//RDMA 连接上下文
-//还需要在这个结构中加入内存注册(MR)/发送/接收缓冲区以及 CQ, 这里先只保存建立 QP 所必须的三个对象。后续真正发送快照时， 轮询线程。
-
-typedef struct {
-	struct rdma_event_channel *ec;	//事件通道
-	struct rdma_cm_id *id;			//连接管理器id
-	struct ibv_pd *pd;				//保护域
-	struct ibv_cq *cq;				//完成队列
+	struct rdma_event_channel *ec;	// 事件通道
+	struct rdma_cm_id *id;			// 连接管理器标识
+	struct ibv_pd *pd;				// 保护域
+	struct ibv_cq *cq;				// 完成队列
 } rdma_conn_t;
 
 
@@ -517,9 +545,8 @@ static int start_daemon_forwarder(const char *slave_ip,
 	snprintf(address.sun_path, sizeof(address.sun_path), "%s%d.sock",
 	         REPL_IPC_SOCKET_PREFIX, getpid());
 	snprintf(target.ip, sizeof(target.ip), "%s", slave_ip);
-	/* eBPF loading/verifier work happens before repl_forwarder creates its
-	 * socket.  Give the daemon enough time to finish that work instead of
-	 * failing the RDMA handshake after the old three-second window. */
+	/* eBPF 加载和校验发生在 repl_forwarder 创建套接字之前，因此为守护
+	 * 进程预留足够的启动时间，避免固定三秒等待导致 RDMA 握手失败。 */
 	for (int retry = 0; retry < 300; retry++) {
 		forwarder->forward_fd = socket(AF_UNIX, SOCK_STREAM, 0);
 		if (forwarder->forward_fd >= 0 &&
@@ -796,7 +823,7 @@ void server(void *arg) {
 		close(fd);
 		return;
 	}
-	//printf("listen port : %d\n", port);
+	//printf("监听端口: %d\n", port);
 
 
 	while (1) {
@@ -879,334 +906,352 @@ void replication_server(void *arg)
 //===================================从节点增量同步监听服务↑=======================================
 
 //=====================================主节点 RDMA 服务↓===========================================
-void m_sync_server(void *arg)
+static int rdma_create_temp_snapshot(char *path, size_t path_size,
+	                                   size_t *snapshot_len)
 {
-	unsigned short port = *(unsigned short *)arg;
-	struct rdma_event_channel *ec = NULL;
-	struct rdma_cm_id *listen_id = NULL;
-	struct rdma_cm_event *event = NULL;
-	rdma_conn_t conn = {0};
-	struct sockaddr_in addr = {0};
-	struct rdma_conn_param param = {0};
-
-	// 首次同步相关资源。现在 snapshot_info_t 不再通过 IBV_WR_SEND 发送，而是作为 rdma_accept() 的 private_data 随连接建立过程交给从节点
-	snapshot_ack_t ack = {0};
-	struct ibv_mr *ack_mr = NULL;
 	void *inst = NULL;
+	FILE *file = NULL;
 	char *snapshot = NULL;
-	size_t snapshot_len = 0;
-	struct ibv_mr *snapshot_mr = NULL;
-	snapshot_info_t info = {0};
-	repl_forwarder_t forwarder = {.forward_fd = -1};
-	int forwarder_started = 0;
 
-	ec = rdma_create_event_channel();//创建 RDMA 连接管理事件通道
-	if (ec == NULL) { perror("rdma_create_event_channel"); return; }
-	if (rdma_create_id(ec, &listen_id, NULL, RDMA_PS_TCP) != 0) {//创建连接管理器,分配listen_id
-		perror("rdma_create_id");
-		goto cleanup;
-	}
-
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons(port);
-	addr.sin_addr.s_addr = htonl(INADDR_ANY);
-	if (rdma_bind_addr(listen_id, (struct sockaddr *)&addr) != 0) {//绑定地址
-		perror("rdma_bind_addr");
-		goto cleanup;
-	}
-	if (rdma_listen(listen_id, 8) != 0) {//监听rdma链接
-		perror("rdma_listen");
-		goto cleanup;
-	}
-	//printf("主节点 RDMA 监听端口: %u\n", port);
-
-	//阻塞等待从节点发来的连接请求,event->id 是新连接专用 id，listen_id 仍然只是监听器，两者不能混用。
-	if (rdma_get_cm_event(ec, &event) != 0) {
-		perror("rdma_get_cm_event");
-		goto cleanup;
-	}
-	if (event->event != RDMA_CM_EVENT_CONNECT_REQUEST) {
-		fprintf(stderr, "RDMA 事件错误: %s\n", rdma_event_str(event->event));
-		goto cleanup;
-	}
-
-	conn.ec = ec;
-	conn.id = event->id;
-	if (rdma_setup_qp(&conn) != 0)//创建PD保护域,创建完成队列CQ,绑定队列对(SQ,RQ)
-		goto cleanup;
-
-	/* 在生成快照之前开始捕获。RDMA 同步完成前不发送，写命令只会
-	 * 积压在 repl_queue 中，收到从节点 ACK 后再按原顺序转发。 */
-	{
-		struct sockaddr *peer = rdma_get_peer_addr(conn.id);
-		char slave_ip[INET_ADDRSTRLEN];
-
-		if (peer == NULL || peer->sa_family != AF_INET ||
-		    inet_ntop(AF_INET, &((struct sockaddr_in *)peer)->sin_addr,
-		              slave_ip, sizeof(slave_ip)) == NULL ||
-		    start_repl_forwarder(slave_ip, &forwarder) != 0) {
-			fprintf(stderr, "主节点: 增量捕获启动失败\n");
-			goto sync_cleanup;
-		}
-		forwarder_started = 1;
-	}
-
-	//private_data 必须在 rdma_accept() 时就准备好，所以主节点要先生成快照、注册 MR，得到 remote_addr/rkey/data_len。真正的快照数据仍不通过 SEND 发送。
+	if (path == NULL || snapshot_len == NULL)
+		return -1;
+	if (snprintf(path, path_size, "%s.tmp", g_config.file_path) >=
+	    (int)path_size)
+		return -1;
 	if (strcmp(g_config.ENGINE, "ARRAY") == 0) inst = &global_array;
 	else if (strcmp(g_config.ENGINE, "RBTREE") == 0) inst = &global_rbtree;
 	else if (strcmp(g_config.ENGINE, "HASH") == 0) inst = &global_hash;
 	else if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) inst = &global_skiptable;
-
-	if (inst == NULL || kvs_rdma_rdb_create(inst, &snapshot, &snapshot_len) != 0 ||
-	    snapshot_len > UINT32_MAX)
-		goto sync_cleanup;
-
-	//空数据库没有内容可读，data_len=0 时不注册 0 字节 MR。
-	if (snapshot_len != 0) {
-		snapshot_mr = ibv_reg_mr(conn.pd, snapshot, snapshot_len,
-				IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ);
-		if (snapshot_mr == NULL)
-			goto sync_cleanup;
+	if (inst == NULL || kvs_rdma_rdb_create(inst, &snapshot, snapshot_len) != 0)
+		return -1;
+	file = fopen(path, "wb");
+	if (file == NULL || (*snapshot_len != 0 &&
+	    fwrite(snapshot, 1, *snapshot_len, file) != *snapshot_len) ||
+	    fflush(file) != 0 || fsync(fileno(file)) != 0) {
+		if (file != NULL) fclose(file);
+		mem_free(snapshot);
+		return -1;
 	}
+	fclose(file);
+	mem_free(snapshot);
+	return 0;
+}
 
-	info.remote_addr = snapshot_mr == NULL ? 0 : (uint64_t)snapshot_mr->addr;
-	info.remote_rkey = snapshot_mr == NULL ? 0 : snapshot_mr->rkey;
-	info.data_len = (uint32_t)snapshot_len;
+static int rdma_write_temp_file(rdma_conn_t *conn, const char *path,
+	                              size_t snapshot_len,
+	                              const rdma_sync_region_t *region)
+{
+	FILE *file = NULL;
+	char *chunk = NULL;
+	struct ibv_mr *mr = NULL;
 
-	//从节点拿到 private_data 后可能立刻 RDMA READ 并 SEND ACK，因此在 accept 之前先把 ACK 的 RECV 挂到 RQ。
-	if (rdma_post_recv(&conn, &ack, sizeof(ack), &ack_mr) != 0)
-		goto snapshot_cleanup;
+	if (snapshot_len == 0)
+		return 0;
+	file = fopen(path, "rb");
+	if (file == NULL)
+		return -1;
+	chunk = mem_alloc(RDMA_WRITE_CHUNK_SIZE);
+	if (chunk == NULL) {
+		fclose(file);
+		return -1;
+	}
+	mr = ibv_reg_mr(conn->pd, chunk, RDMA_WRITE_CHUNK_SIZE,
+	                IBV_ACCESS_LOCAL_WRITE);
+	if (mr == NULL) {
+		mem_free(chunk);
+		fclose(file);
+		return -1;
+	}
+	for (size_t offset = 0; offset < snapshot_len;) {
+		size_t left = snapshot_len - offset;
+		uint32_t length = left > RDMA_WRITE_CHUNK_SIZE
+			? RDMA_WRITE_CHUNK_SIZE : (uint32_t)left;
+		struct ibv_sge sge = {
+			.addr = (uintptr_t)chunk, .length = length, .lkey = mr->lkey
+		};
+		struct ibv_send_wr wr = {0}, *bad = NULL;
+		if (fread(chunk, 1, length, file) != length) {
+			ibv_dereg_mr(mr);
+			mem_free(chunk);
+			fclose(file);
+			return -1;
+		}
+		wr.wr_id = (uintptr_t)chunk;
+		wr.opcode = IBV_WR_RDMA_WRITE;
+		wr.send_flags = IBV_SEND_SIGNALED;
+		wr.sg_list = &sge;
+		wr.num_sge = 1;
+		wr.wr.rdma.remote_addr = region->remote_addr + offset;
+		wr.wr.rdma.rkey = region->remote_rkey;
+		if (ibv_post_send(conn->id->qp, &wr, &bad) != 0 ||
+		    rdma_wait_cq(conn->cq) != 0) {
+			ibv_dereg_mr(mr);
+			mem_free(chunk);
+			fclose(file);
+			return -1;
+		}
+		offset += length;
+	}
+	ibv_dereg_mr(mr);
+	mem_free(chunk);
+	fclose(file);
+	return 0;
+}
 
-	param.initiator_depth = 1;      //允许从节点发起一个 RDMA Read
-	param.responder_resources = 1;  //为对端 RDMA Read 保留一个资源
+static int rdma_master_client_session(unsigned short port)
+{
+	int control_listen_fd = -1;
+	int control_fd = -1;
+	struct sockaddr_in control_addr = {0};
+	struct sockaddr_in slave_addr = {0};
+	socklen_t slave_addr_len = sizeof(slave_addr);
+	struct rdma_cm_event *event = NULL;
+	rdma_conn_t conn = {0};
+	struct rdma_conn_param param = {0};
+	rdma_sync_request_t request = {0};
+	rdma_sync_metadata_t metadata = {0};
+	rdma_sync_region_t region = {0};
+	rdma_sync_result_t finished = {.type = RDMA_SYNC_FINISHED};
+	rdma_sync_result_t ack = {0};
+	struct ibv_mr *region_mr = NULL;
+	struct ibv_mr *ack_mr = NULL;
+	char temp_path[PATH_MAX] = {0};
+	size_t snapshot_len = 0;
+	struct timespec transfer_start = {0};
+	struct timespec transfer_end = {0};
+	repl_forwarder_t forwarder = {.forward_fd = -1};
+	int forwarder_started = 0;
+	int temp_created = 0;
+	int ret = -1;
+
+	control_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (control_listen_fd < 0)
+		goto cleanup;
+	{
+		int reuse = 1;
+		setsockopt(control_listen_fd, SOL_SOCKET, SO_REUSEADDR,
+		           &reuse, sizeof(reuse));
+	}
+	control_addr.sin_family = AF_INET;
+	control_addr.sin_port = htons(port);
+	control_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	if (bind(control_listen_fd, (struct sockaddr *)&control_addr,
+	         sizeof(control_addr)) != 0 || listen(control_listen_fd, 8) != 0)
+		goto cleanup;
+	control_fd = accept(control_listen_fd, (struct sockaddr *)&slave_addr,
+	                    &slave_addr_len);
+	if (control_fd < 0 ||
+	    tcp_recv_all(control_fd, &request, sizeof(request)) != 0 ||
+	    request.type != RDMA_SYNC_REQUEST)
+		goto cleanup;
+	close(control_fd);
+	control_fd = -1;
+	close(control_listen_fd);
+	control_listen_fd = -1;
+
+	conn.ec = rdma_create_event_channel();
+	if (conn.ec == NULL ||
+	    rdma_create_id(conn.ec, &conn.id, NULL, RDMA_PS_TCP) != 0)
+		goto cleanup;
+	slave_addr.sin_port = htons(port);
+	if (rdma_resolve_addr(conn.id, NULL, (struct sockaddr *)&slave_addr, 3000) != 0 ||
+	    rdma_next_event(&conn, RDMA_CM_EVENT_ADDR_RESOLVED) != 0 ||
+	    rdma_resolve_route(conn.id, 3000) != 0 ||
+	    rdma_next_event(&conn, RDMA_CM_EVENT_ROUTE_RESOLVED) != 0 ||
+	    rdma_setup_qp(&conn) != 0)
+		goto cleanup;
+	param.initiator_depth = 1;
+	param.responder_resources = 1;
 	param.retry_count = 7;
 	param.rnr_retry_count = 7;
-	param.private_data = &info;
-	param.private_data_len = sizeof(info);
-
-	// 接受连接时把 addr/rkey/len 一并交给从节点，不再额外 rdma_send(info)
-	if (rdma_accept(conn.id, &param) != 0) {
-		perror("rdma_accept");
-		goto snapshot_cleanup;
-	}
-
-	// CONNECT_REQUEST 事件直到 rdma_accept() 返回后才能确认
+	if (rdma_connect(conn.id, &param) != 0 ||
+	    rdma_get_cm_event(conn.ec, &event) != 0 ||
+	    event->event != RDMA_CM_EVENT_ESTABLISHED)
+		goto cleanup;
 	rdma_ack_cm_event(event);
 	event = NULL;
-
-	if (rdma_next_event(&conn, RDMA_CM_EVENT_ESTABLISHED) != 0)
-		goto snapshot_cleanup;
-	//printf("主节点: RDMA QP 已连接, 快照元数据已通过 CM private_data 交给从节点\n");
-
-	if (rdma_wait_cq(conn.cq) != 0 || ack.ok != 1) {//轮询完成队列, 仅提交过接收从节点ack的请求
-	//此时主节点不再 SEND 快照元数据, 也不 SEND 快照本体, 从节点使用 private_data 中的 addr/rkey/len 直接执行 RDMA READ
-		fprintf(stderr, "主节点: 从节点首次同步失败\n");
-		goto snapshot_cleanup;
+	{
+		char slave_ip[INET_ADDRSTRLEN];
+		if (inet_ntop(AF_INET, &slave_addr.sin_addr, slave_ip,
+		              sizeof(slave_ip)) == NULL ||
+		    start_repl_forwarder(slave_ip, &forwarder) != 0)
+			goto cleanup;
+		forwarder_started = 1;
 	}
-	//首次同步完成，现在开始发送同步期间缓存的命令，随后持续实时转发。
+	if (rdma_create_temp_snapshot(temp_path, sizeof(temp_path),
+	                              &snapshot_len) != 0 ||
+	    snapshot_len > UINT32_MAX)
+		goto cleanup;
+	temp_created = 1;
+	metadata.type = RDMA_SYNC_METADATA;
+	metadata.status = 0;
+	metadata.data_len = snapshot_len;
+	if (clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0)
+		goto cleanup;
+	if (rdma_send(&conn, &metadata, sizeof(metadata)) != 0 ||
+	    rdma_post_recv(&conn, &region, sizeof(region), &region_mr) != 0 ||
+	    rdma_wait_cq(conn.cq) != 0 || region.type != RDMA_SYNC_REGION ||
+	    region.data_len != snapshot_len ||
+	    rdma_write_temp_file(&conn, temp_path, snapshot_len, &region) != 0)
+		goto cleanup;
+	if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0)
+		goto cleanup;
+	log_sync_rate("RDMA", "master", snapshot_len,
+	              &transfer_start, &transfer_end);
+	if (rdma_send(&conn, &finished, sizeof(finished)) != 0 ||
+	    rdma_post_recv(&conn, &ack, sizeof(ack), &ack_mr) != 0 ||
+	    rdma_wait_cq(conn.cq) != 0 || ack.type != RDMA_SYNC_ACK ||
+	    ack.status != 0)
+		goto cleanup;
 	run_repl_forwarder(&forwarder);
-	stop_repl_forwarder(&forwarder);
-	forwarder_started = 0;
-
-snapshot_cleanup:
-	if (snapshot_mr != NULL) {
-		ibv_dereg_mr(snapshot_mr);
-		snapshot_mr = NULL;
-	}
-sync_cleanup:
-	if (forwarder_started) {
-		stop_repl_forwarder(&forwarder);
-		repl_queue_clear();
-		forwarder_started = 0;
-	}
-	if (snapshot != NULL) {
-		mem_free(snapshot);
-		snapshot = NULL;
-	}
-	if (ack_mr != NULL) {
-		ibv_dereg_mr(ack_mr);
-		ack_mr = NULL;
-	}
-
+	ret = 0;
 cleanup:
-	/* event 中的 private_data/连接参数由 CM 管理，ack event 后才释放。 */
-	if (event != NULL) {
-		rdma_ack_cm_event(event);
-		event = NULL;
+	if (event != NULL) rdma_ack_cm_event(event);
+	if (region_mr != NULL) ibv_dereg_mr(region_mr);
+	if (ack_mr != NULL) ibv_dereg_mr(ack_mr);
+	if (forwarder_started) stop_repl_forwarder(&forwarder);
+	repl_queue_clear();
+	if (temp_created) unlink(temp_path);
+	if (control_fd >= 0) close(control_fd);
+	if (control_listen_fd >= 0) close(control_listen_fd);
+	rdma_conn_cleanup(&conn);
+	return ret;
+}
+
+void m_sync_client(void *arg)
+{
+	unsigned short port = *(unsigned short *)arg;
+	for (;;) {
+		rdma_master_client_session(port);
+		sleep(1);
 	}
-	/* conn 和监听器共用 ec，所以这里手工释放，避免重复释放 ec。 */
+}
+
+//======================================从节点 RDMA 服务===============================================
+static int rdma_slave_server_session(unsigned short port)
+{
+	int control_fd = -1;
+	struct rdma_event_channel *ec = NULL;
+	struct rdma_cm_id *listen_id = NULL;
+	rdma_conn_t conn = {0};
+	struct sockaddr_in addr = {0};
+	struct rdma_conn_param param = {0};
+	struct rdma_cm_event *event = NULL;
+	rdma_sync_request_t request = {.type = RDMA_SYNC_REQUEST};
+	rdma_sync_metadata_t metadata = {0};
+	rdma_sync_region_t region = {0};
+	rdma_sync_result_t result = {0};
+	struct ibv_mr *metadata_mr = NULL;
+	struct ibv_mr *result_mr = NULL;
+	char *snapshot = NULL;
+	struct ibv_mr *snapshot_mr = NULL;
+	void *inst = NULL;
+	struct timespec transfer_start = {0};
+	struct timespec transfer_end = {0};
+	int ret = -1;
+
+	ec = rdma_create_event_channel();
+	if (ec == NULL || rdma_create_id(ec, &listen_id, NULL, RDMA_PS_TCP) != 0)
+		goto cleanup;
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(port);
+	addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	if (rdma_bind_addr(listen_id, (struct sockaddr *)&addr) != 0 ||
+	    rdma_listen(listen_id, 8) != 0)
+		goto cleanup;
+	control_fd = connect_tcp_port(g_config.server_ip, port);
+	if (control_fd < 0 ||
+	    send_all(control_fd, (const char *)&request, sizeof(request)) != 0)
+		goto cleanup;
+	close(control_fd);
+	control_fd = -1;
+	if (rdma_get_cm_event(ec, &event) != 0 ||
+	    event->event != RDMA_CM_EVENT_CONNECT_REQUEST)
+		goto cleanup;
+	conn.ec = ec;
+	conn.id = event->id;
+	if (rdma_setup_qp(&conn) != 0 ||
+	    rdma_post_recv(&conn, &metadata, sizeof(metadata), &metadata_mr) != 0)
+		goto cleanup;
+	param.initiator_depth = 1;
+	param.responder_resources = 1;
+	param.retry_count = 7;
+	param.rnr_retry_count = 7;
+	if (rdma_accept(conn.id, &param) != 0)
+		goto cleanup;
+	rdma_ack_cm_event(event);
+	event = NULL;
+	if (rdma_next_event(&conn, RDMA_CM_EVENT_ESTABLISHED) != 0 ||
+	    rdma_wait_cq(conn.cq) != 0 || metadata.type != RDMA_SYNC_METADATA ||
+	    metadata.status != 0 || metadata.data_len > SIZE_MAX)
+		goto cleanup;
+	if (metadata.data_len > UINT32_MAX)
+		goto cleanup;
+	if (clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0)
+		goto cleanup;
+	if (metadata.data_len != 0) {
+		snapshot = mem_alloc((size_t)metadata.data_len);
+		if (snapshot == NULL)
+			goto cleanup;
+		snapshot_mr = ibv_reg_mr(conn.pd, snapshot, (size_t)metadata.data_len,
+		                          IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+		if (snapshot_mr == NULL)
+			goto cleanup;
+	}
+	region.type = RDMA_SYNC_REGION;
+	region.data_len = (uint32_t)metadata.data_len;
+	region.remote_addr = snapshot_mr == NULL ? 0 : (uint64_t)snapshot_mr->addr;
+	region.remote_rkey = snapshot_mr == NULL ? 0 : snapshot_mr->rkey;
+	if (rdma_send(&conn, &region, sizeof(region)) != 0 ||
+	    rdma_post_recv(&conn, &result, sizeof(result), &result_mr) != 0 ||
+	    rdma_wait_cq(conn.cq) != 0 || result.type != RDMA_SYNC_FINISHED ||
+	    result.status != 0)
+		goto cleanup;
+	if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0)
+		goto cleanup;
+	log_sync_rate("RDMA", "slave", (size_t)metadata.data_len,
+	              &transfer_start, &transfer_end);
+	if (strcmp(g_config.ENGINE, "ARRAY") == 0) inst = &global_array;
+	else if (strcmp(g_config.ENGINE, "RBTREE") == 0) inst = &global_rbtree;
+	else if (strcmp(g_config.ENGINE, "HASH") == 0) inst = &global_hash;
+	else if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) inst = &global_skiptable;
+	if (inst == NULL)
+		goto cleanup;
+	if (metadata.data_len != 0 &&
+	    kvs_rdma_rdb_load(inst, snapshot, (size_t)metadata.data_len) != 0)
+		goto cleanup;
+	result.type = RDMA_SYNC_ACK;
+	result.status = 0;
+	if (rdma_send(&conn, &result, sizeof(result)) != 0)
+		goto cleanup;
+	ret = 0;
+cleanup:
+	if (event != NULL) rdma_ack_cm_event(event);
+	if (conn.id != NULL && conn.id->qp != NULL)
+		rdma_destroy_qp(conn.id);
+	if (metadata_mr != NULL) ibv_dereg_mr(metadata_mr);
+	if (result_mr != NULL) ibv_dereg_mr(result_mr);
+	if (snapshot_mr != NULL) ibv_dereg_mr(snapshot_mr);
+	if (snapshot != NULL) mem_free(snapshot);
+	if (control_fd >= 0) close(control_fd);
 	if (conn.id != NULL) {
-		if (conn.id->qp != NULL) rdma_destroy_qp(conn.id);
 		rdma_destroy_id(conn.id);
 	}
 	if (conn.cq != NULL) ibv_destroy_cq(conn.cq);
 	if (conn.pd != NULL) ibv_dealloc_pd(conn.pd);
 	if (listen_id != NULL) rdma_destroy_id(listen_id);
 	if (ec != NULL) rdma_destroy_event_channel(ec);
+	return ret;
 }
 
-//======================================从节点 RDMA 服务===============================================
 void s_sync_server(void *arg)
 {
 	unsigned short port = *(unsigned short *)arg;
-	rdma_conn_t conn = {0};
-	struct sockaddr_in dst = {0};
-	struct rdma_conn_param param = {0};
-	struct rdma_cm_event *event = NULL;
-	snapshot_info_t info = {0};
-
-	conn.ec = rdma_create_event_channel();
-	if (conn.ec == NULL) { perror("rdma_create_event_channel"); return; }
-	if (rdma_create_id(conn.ec, &conn.id, NULL, RDMA_PS_TCP) != 0) {
-		perror("rdma_create_id");
-		rdma_conn_cleanup(&conn);
-		return;
+	for (;;) {
+		if (rdma_slave_server_session(port) == 0)
+			return;
+		sleep(1);
 	}
-
-	dst.sin_family = AF_INET;
-	dst.sin_port = htons(port);
-	dst.sin_addr.s_addr = htonl(INADDR_ANY);
-	if (inet_pton(AF_INET, g_config.server_ip, &dst.sin_addr) != 1) {
-		fprintf(stderr, "主节点 IP 地址无效: %s\n", g_config.server_ip);
-		rdma_conn_cleanup(&conn);
-		return;
-	}
-
-	if (rdma_resolve_addr(conn.id, NULL, (struct sockaddr *)&dst, 3000) != 0 ||
-	    rdma_next_event(&conn, RDMA_CM_EVENT_ADDR_RESOLVED) != 0) {
-		perror("rdma_resolve_addr");
-		rdma_conn_cleanup(&conn);
-		return;
-	}
-	if (rdma_resolve_route(conn.id, 3000) != 0 ||
-	    rdma_next_event(&conn, RDMA_CM_EVENT_ROUTE_RESOLVED) != 0) {
-		perror("rdma_resolve_route");
-		rdma_conn_cleanup(&conn);
-		return;
-	}
-
-	//必须等路由解析完成后再创建 QP,此时 id->verbs 才可靠
-	if (rdma_setup_qp(&conn) != 0) {
-		rdma_conn_cleanup(&conn);
-		return;
-	}
-
-	param.initiator_depth = 1;
-	param.responder_resources = 1;
-	param.retry_count = 7;
-	param.rnr_retry_count = 7;
-	if (rdma_connect(conn.id, &param) != 0) {
-		perror("rdma_connect");
-		goto cleanup;
-	}
-
-	// 不能再用 rdma_next_event() 等 ESTABLISHED, 因为它会立即 ack event, 而 private_data 的生命周期只到 rdma_ack_cm_event() 为止
-	// 所以这里手工取事件, 先 memcpy 出 snapshot_info_t，再 ack
-	if (rdma_get_cm_event(conn.ec, &event) != 0) {
-		perror("rdma_get_cm_event");
-		goto cleanup;
-	}
-	if (event->event != RDMA_CM_EVENT_ESTABLISHED) {
-		fprintf(stderr, "RDMA 事件错误: got %s, expected ESTABLISHED\n",
-		        rdma_event_str(event->event));
-		goto cleanup;
-	}
-	if (event->param.conn.private_data == NULL ||
-	    event->param.conn.private_data_len < sizeof(info)) {
-		fprintf(stderr, "从节点: ESTABLISHED 事件没有有效的 snapshot_info private_data\n");
-		goto cleanup;
-	}
-	memcpy(&info, event->param.conn.private_data, sizeof(info));
-	rdma_ack_cm_event(event);
-	event = NULL;
-	//printf("从节点: 已连接主节点，快照大小=%u 字节\n", info.data_len);
-
-	if (info.data_len > 0) {
-		char *snapshot = mem_alloc(info.data_len);
-		struct ibv_mr *local_mr = NULL;
-		void *inst = NULL;
-		struct timespec transfer_start, transfer_end;
-
-		if (info.remote_addr == 0 || info.remote_rkey == 0) {
-			fprintf(stderr, "从节点: 快照元数据无效\n");
-			goto cleanup;
-		}
-		if (snapshot == NULL)
-			goto cleanup;
-
-		local_mr = ibv_reg_mr(conn.pd, snapshot, info.data_len, IBV_ACCESS_LOCAL_WRITE);
-		if (local_mr == NULL) {
-			mem_free(snapshot);
-			goto cleanup;
-		}
-
-		clock_gettime(CLOCK_MONOTONIC, &transfer_start);
-		for (size_t offset = 0; offset < info.data_len;) {
-			size_t remaining = (size_t)info.data_len - offset;
-			uint32_t chunk_len = remaining > RDMA_READ_CHUNK_SIZE
-				? RDMA_READ_CHUNK_SIZE : (uint32_t)remaining;
-			struct ibv_sge sge = {
-				.addr = (uintptr_t)(snapshot + offset),
-				.length = chunk_len,
-				.lkey = local_mr->lkey,
-			};
-			struct ibv_send_wr wr = {
-				.wr_id = (uintptr_t)(snapshot + offset),
-				.opcode = IBV_WR_RDMA_READ,
-				.send_flags = IBV_SEND_SIGNALED,
-				.sg_list = &sge,
-				.num_sge = 1,
-				.wr.rdma = {
-					.remote_addr = info.remote_addr + offset,
-					.rkey = info.remote_rkey,
-				},
-			};
-			struct ibv_send_wr *bad = NULL;
-
-			if (ibv_post_send(conn.id->qp, &wr, &bad) != 0 ||
-			    rdma_wait_cq(conn.cq) != 0) {
-				ibv_dereg_mr(local_mr);
-				mem_free(snapshot);
-				goto cleanup;
-			}
-			offset += chunk_len;
-		}
-		clock_gettime(CLOCK_MONOTONIC, &transfer_end);
-		log_sync_rate("RDMA", "slave", info.data_len,
-		              &transfer_start, &transfer_end);
-
-		/* RDMA READ 完成后，快照内存才是完整的，才能交给解析器。 */
-		if (strcmp(g_config.ENGINE, "ARRAY") == 0) inst = &global_array;
-		else if (strcmp(g_config.ENGINE, "RBTREE") == 0) inst = &global_rbtree;
-		else if (strcmp(g_config.ENGINE, "HASH") == 0) inst = &global_hash;
-		else if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) inst = &global_skiptable;
-
-		int load_ret = inst == NULL ? -2 : kvs_rdma_rdb_load(inst, snapshot, info.data_len);
-		if (load_ret != 0) {
-			fprintf(stderr, "从节点: 快照解析失败 engine=%s len=%u inst=%p ret=%d\n",
-			        g_config.ENGINE, info.data_len, inst, load_ret);
-			ibv_dereg_mr(local_mr);
-			mem_free(snapshot);
-			goto cleanup;
-		}
-
-		ibv_dereg_mr(local_mr);
-		mem_free(snapshot);
-	}
-	/* 仍保留应用层 ACK：告诉主节点 RDMA READ + 本地快照加载已经完成。
-	 * 主节点没有发送快照数据；这个 SEND 方向是从节点 -> 主节点。 */
-	{
-		snapshot_ack_t ack = {.ok = 1};
-		if (rdma_send(&conn, &ack, sizeof(ack)) != 0)
-			fprintf(stderr, "从节点: 首次同步 ACK 发送失败\n");
-	}
-
-cleanup:
-	if (event != NULL) {
-		rdma_ack_cm_event(event);
-		event = NULL;
-	}
-	rdma_conn_cleanup(&conn);
 }
 
 /*
@@ -1247,7 +1292,7 @@ static void *rdma_thread_main(void *arg)
 		fprintf(stderr, "无效的 FULL_SYNC_MODE: %s，必须是 RDMA 或 SENDFILE\n",
 		        g_config.FULL_SYNC_MODE);
 	} else if (is_master) {
-		m_sync_server(&port);
+		m_sync_client(&port);
 	} else {
 		s_sync_server(&port);
 	}
