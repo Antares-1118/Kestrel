@@ -75,9 +75,6 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
         if(strcmp(key, "m2s_port") == 0){
             config->m2s_port = (int)strtol(value, NULL, 10);
         }
-        if(strcmp(key, "full_sync_port") == 0){
-            config->full_sync_port = (int)strtol(value, NULL, 10);
-        }
         if(strcmp(key, "log_level") == 0){
             snprintf(config->log_level, sizeof(config->log_level), "%s", value);
         }
@@ -115,8 +112,7 @@ void config_init(AppConfig *config){
 
     strcpy(config->server_ip, "127.0.0.1");
     config->port = 2000;
-    config->m2s_port = 2001;
-    config->full_sync_port = 2004;
+    config->m2s_port = 2003;
     strcpy(config->log_level, "WARN");
     strcpy(config->file_path, "kvs_file");
     strcpy(config->ROLE, "ROLE_MASTER");

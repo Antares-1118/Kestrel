@@ -1380,7 +1380,7 @@ static int sendfile_sync_master(void)
 	int reuse = 1;
 	setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 	address.sin_family = AF_INET;
-	address.sin_port = htons((unsigned short)g_config.full_sync_port);
+	address.sin_port = htons((unsigned short)g_config.m2s_port);
 	address.sin_addr.s_addr = htonl(INADDR_ANY);
 	if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
 	    listen(listen_fd, 1) != 0) goto cleanup;
@@ -1441,7 +1441,7 @@ cleanup:
 
 static int sendfile_sync_slave(void)
 {
-	int fd = connect_tcp_port(g_config.server_ip, g_config.full_sync_port);
+	int fd = connect_tcp_port(g_config.server_ip, g_config.m2s_port);
 	uint64_t net_len, snapshot_len;
 	struct timespec transfer_start, transfer_end;
 	char *snapshot = NULL;
