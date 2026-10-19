@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <stdarg.h>
 #include "kvstore.h"
+#include "replication/kvs_replication.h"
 #include "RESP2/kvs_resp.h"
 #include "kvs_wal.h"
 #include <sys/socket.h>

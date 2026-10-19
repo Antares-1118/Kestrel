@@ -361,14 +361,18 @@ static int handle_control(forward_state_t *state, int enabled_fd)
 static int serve_client(struct ring_buffer *ring, forward_state_t *state,
                         int enabled_fd, int stats_fd)
 {
-    struct pollfd fds[2] = {
+    struct pollfd fds[3] = {
         {.fd = ring_buffer__epoll_fd(ring), .events = POLLIN},
         {.fd = client_fd, .events = POLLIN},
+        {.fd = -1, .events = POLLIN},
     };
     int result = -1;
 
     while (running) {
-        int ready = poll(fds, 2, 1000);
+        int ready;
+
+        fds[2].fd = replica_fd;
+        ready = poll(fds, 3, 1000);
 
         if (ready < 0) {
             if (errno == EINTR)
@@ -386,6 +390,18 @@ static int serve_client(struct ring_buffer *ring, forward_state_t *state,
         }
         if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))
             break;
+        if (fds[2].revents & (POLLERR | POLLHUP | POLLNVAL))
+            break;
+        if (fds[2].revents & POLLIN) {
+            char byte;
+            ssize_t received = recv(replica_fd, &byte, sizeof(byte),
+                                    MSG_PEEK | MSG_DONTWAIT);
+
+            if (received == 0 ||
+                (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                 errno != EINTR))
+                break;
+        }
     }
     if (!running)
         result = 0;
@@ -526,10 +542,28 @@ int main(int argc, char **argv)
 
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
-    client_fd = accept(listen_fd, NULL, NULL);
-    if (client_fd < 0)
-        goto cleanup;
-    result = serve_client(ring, &state, enabled_fd, stats_fd) == 0 ? 0 : 1;
+    while (running) {
+        client_fd = accept(listen_fd, NULL, NULL);
+        if (client_fd < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        (void)serve_client(ring, &state, enabled_fd, stats_fd);
+        queue_clear(&state);
+        memset(&state, 0, sizeof(state));
+        if (replica_fd >= 0) {
+            close(replica_fd);
+            replica_fd = -1;
+        }
+        close(client_fd);
+        client_fd = -1;
+        /* 丢弃禁用捕获前已经进入 ring buffer 的旧会话事件。 */
+        (void)ring_buffer__consume(ring);
+        queue_clear(&state);
+    }
+    if (!running)
+        result = 0;
 
 cleanup:
     queue_clear(&state);

@@ -49,8 +49,6 @@ typedef int (*msg_alloc_handler)(resp_request_t *request,
 
 extern int reactor_start(unsigned short port, msg_handler handler);
 extern int ntyco_start(int port_1, int port_2, msg_alloc_handler handler);
-/* NETWORK 模式在 execute_request() 入口识别写请求并加入复制队列。 */
-extern void repl_capture_request(resp_request_t *request);
 int kvs_identify_command(const char *name, size_t length);
 extern int proactor_start(int port, msg_handler handler);
 

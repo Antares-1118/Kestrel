@@ -20,7 +20,7 @@ else
 $(error Unsupported MEMORY=$(MEMORY))
 endif
 
-SRCS =   ./src/kvs_sync.c ./src/persist/kvs_pers.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c  ./src/network/kvs_ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c
+SRCS =   ./src/kvs_sync.c ./src/persist/kvs_pers.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c ./src/network/kvs_ntyco.c ./src/replication/kvs_replication.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c
 CLI_SRCS = src/client/kvs_client.c src/RESP2/kvs_resp.c src/kvs_mempool.c
 INC = -I NtyCo/core -I./src -I./src/RESP2
 CFLAGS += $(MEM_CFLAGS) -g -O3 -march=native -flto -DNDEBUG
