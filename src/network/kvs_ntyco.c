@@ -26,6 +26,8 @@
 #define CLIENT_READ_BUFFER_SIZE 8192
 #define CLIENT_ARG_CACHE_SIZE 8
 #define RDMA_WRITE_CHUNK_SIZE (1024U * 1024U)
+#define RDMA_WRITE_WR_LIST_DEPTH \
+	(QP_DEPTH < CQ_DEPTH ? QP_DEPTH : CQ_DEPTH)
 
 static double elapsed_seconds(const struct timespec *start,
 			      const struct timespec *end)
@@ -208,6 +210,29 @@ static int rdma_wait_cq(struct ibv_cq *cq)
 		n = ibv_poll_cq(cq, 1, &wc);//轮询完成队列,获取已完成的rdma工作请求
 	} while (n == 0);
 	return (n < 0 || wc.status != IBV_WC_SUCCESS) ? -1 : 0;//判断n合法且wc完成状态
+}
+
+static int rdma_wait_cq_count(struct ibv_cq *cq, unsigned int expected)
+{
+	struct ibv_wc wc[CQ_DEPTH];
+	unsigned int completed = 0;
+
+	while (completed < expected) {
+		unsigned int remaining = expected - completed;
+		int batch = remaining > CQ_DEPTH ? CQ_DEPTH : (int)remaining;
+		int n = ibv_poll_cq(cq, batch, wc);
+
+		if (n < 0)
+			return -1;
+		if (n == 0)
+			continue;
+		for (int i = 0; i < n; ++i) {
+			if (wc[i].status != IBV_WC_SUCCESS)
+				return -1;
+		}
+		completed += (unsigned int)n;
+	}
+	return 0;
 }
 
 static int rdma_post_recv(rdma_conn_t *conn, void *buf, size_t len,//注册接收缓冲区内存,填充 sge 与 recv WR,投递到QP,投递失败则注销 mr,成功返回 mr
@@ -934,26 +959,47 @@ static int rdma_write_snapshot(rdma_conn_t *conn, const char *snapshot,
 	if (mr == NULL)
 		return -1;
 	for (size_t offset = 0; offset < snapshot_len;) {
-		size_t left = snapshot_len - offset;
-		uint32_t length = left > RDMA_WRITE_CHUNK_SIZE
-			? RDMA_WRITE_CHUNK_SIZE : (uint32_t)left;
-		struct ibv_sge sge = {
-			.addr = (uintptr_t)(snapshot + offset),
-			.length = length,
-			.lkey = mr->lkey
-		};
-		struct ibv_send_wr wr = {0}, *bad = NULL;
-		wr.wr_id = (uintptr_t)(snapshot + offset);
-		wr.opcode = IBV_WR_RDMA_WRITE;
-		wr.send_flags = IBV_SEND_SIGNALED;
-		wr.sg_list = &sge;
-		wr.num_sge = 1;
-		wr.wr.rdma.remote_addr = region->remote_addr + offset;
-		wr.wr.rdma.rkey = region->remote_rkey;
-		if (ibv_post_send(conn->id->qp, &wr, &bad) != 0 ||
-		    rdma_wait_cq(conn->cq) != 0)
+		struct ibv_sge sges[RDMA_WRITE_WR_LIST_DEPTH] = {0};
+		struct ibv_send_wr wrs[RDMA_WRITE_WR_LIST_DEPTH] = {0};
+		struct ibv_send_wr *bad = NULL;
+		unsigned int wr_count = 0;
+		int post_ret;
+
+		while (wr_count < RDMA_WRITE_WR_LIST_DEPTH &&
+		       offset < snapshot_len) {
+			size_t left = snapshot_len - offset;
+			uint32_t length = left > RDMA_WRITE_CHUNK_SIZE
+				? RDMA_WRITE_CHUNK_SIZE : (uint32_t)left;
+
+			sges[wr_count].addr = (uintptr_t)(snapshot + offset);
+			sges[wr_count].length = length;
+			sges[wr_count].lkey = mr->lkey;
+			wrs[wr_count].wr_id = (uintptr_t)(snapshot + offset);
+			wrs[wr_count].opcode = IBV_WR_RDMA_WRITE;
+			wrs[wr_count].send_flags = IBV_SEND_SIGNALED;
+			wrs[wr_count].sg_list = &sges[wr_count];
+			wrs[wr_count].num_sge = 1;
+			wrs[wr_count].wr.rdma.remote_addr =
+				region->remote_addr + offset;
+			wrs[wr_count].wr.rdma.rkey = region->remote_rkey;
+			if (wr_count != 0)
+				wrs[wr_count - 1].next = &wrs[wr_count];
+			offset += length;
+			wr_count++;
+		}
+
+		post_ret = ibv_post_send(conn->id->qp, &wrs[0], &bad);
+		if (post_ret != 0) {
+			unsigned int posted = 0;
+
+			while (posted < wr_count && &wrs[posted] != bad)
+				posted++;
+			if (posted != 0)
+				(void)rdma_wait_cq_count(conn->cq, posted);
 			goto cleanup;
-		offset += length;
+		}
+		if (rdma_wait_cq_count(conn->cq, wr_count) != 0)
+			goto cleanup;
 	}
 	ret = 0;
 cleanup:
