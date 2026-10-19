@@ -101,7 +101,7 @@ int emit_large_chunk(struct pt_regs *ctx)
 {
     struct repl_capture_state *state;
     struct repl_large_chunk_event *event;
-    struct repl_bpf_stats *stats;
+    struct repl_bpf_stats *stats = 0;
     __u32 verifier_remaining;
     __u32 remaining;
     __u32 chunk_len;
@@ -163,21 +163,31 @@ int capture_committed_resp(struct pt_regs *ctx)
 {
     const char *resp = (const char *)PT_REGS_PARM1(ctx);
     __u64 len = (__u64)PT_REGS_PARM2(ctx);
-    struct repl_bpf_stats *stats;
+    struct repl_bpf_stats *stats = 0;
     __u64 *counter;
     __u64 sequence;
     __u32 *enabled;
     __u32 key = 0;
 
     enabled = bpf_map_lookup_elem(&repl_enabled, &key);
-    if (enabled == 0 || *enabled == 0)
+    if (enabled == 0)
+        return 0;
+    if (*enabled & REPL_FLAG_DEBUG) {
+        stats = bpf_map_lookup_elem(&repl_stats, &key);
+        if (stats != 0) {
+            __sync_fetch_and_add(&stats->uprobe_hits, 1);
+            __sync_fetch_and_add(&stats->uprobe_bytes, len);
+        }
+    }
+    if (!(*enabled & REPL_FLAG_CAPTURE))
         return 0;
     if (resp == 0 || len == 0 || len > REPL_MAX_MESSAGE_SIZE) {
         record_drop();
         return 0;
     }
     counter = bpf_map_lookup_elem(&repl_sequence, &key);
-    stats = bpf_map_lookup_elem(&repl_stats, &key);
+    if (stats == 0)
+        stats = bpf_map_lookup_elem(&repl_stats, &key);
     if (counter == 0 || stats == 0)
         return 0;
     sequence = __sync_fetch_and_add(counter, 1) + 1;

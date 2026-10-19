@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "repl_common.h"
@@ -37,13 +38,131 @@ typedef struct {
     int live;
     int live_pending;
     int failed;
+    int capture_debug_enabled;
+    int capture_debug_active;
+    uint64_t capture_debug_commands;
+    uint64_t capture_debug_bytes;
+    struct timespec capture_debug_start;
 } forward_state_t;
+
+typedef struct {
+    int active;
+    uint64_t hits;
+    uint64_t bytes;
+    struct timespec start;
+} uprobe_debug_state_t;
 
 static volatile sig_atomic_t running = 1;
 static int listen_fd = -1;
 static int client_fd = -1;
 static int replica_fd = -1;
 static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+
+static double elapsed_seconds(const struct timespec *start,
+                              const struct timespec *end)
+{
+    return (double)(end->tv_sec - start->tv_sec) +
+           (double)(end->tv_nsec - start->tv_nsec) / 1000000000.0;
+}
+
+static void capture_debug_begin(forward_state_t *state)
+{
+    if (!state->capture_debug_enabled)
+        return;
+    state->capture_debug_commands = 0;
+    state->capture_debug_bytes = 0;
+    state->capture_debug_active =
+        clock_gettime(CLOCK_MONOTONIC, &state->capture_debug_start) == 0;
+}
+
+static void capture_debug_report(forward_state_t *state, int force)
+{
+    struct timespec now;
+    double seconds;
+
+    if (!state->capture_debug_active || state->capture_debug_commands == 0 ||
+        clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return;
+    seconds = elapsed_seconds(&state->capture_debug_start, &now);
+    if (!force && seconds < 1.0)
+        return;
+    fprintf(stderr,
+            "UPROBE_CAPTURE commands=%llu bytes=%llu elapsed_ms=%.3f "
+            "rate=%.2f ops/s bandwidth=%.2f MiB/s\n",
+            (unsigned long long)state->capture_debug_commands,
+            (unsigned long long)state->capture_debug_bytes,
+            seconds * 1000.0,
+            seconds > 0.0
+                ? (double)state->capture_debug_commands / seconds : 0.0,
+            seconds > 0.0
+                ? (double)state->capture_debug_bytes /
+                      (1024.0 * 1024.0) / seconds : 0.0);
+    state->capture_debug_commands = 0;
+    state->capture_debug_bytes = 0;
+    state->capture_debug_start = now;
+}
+
+static void capture_debug_record(forward_state_t *state, size_t len)
+{
+    if (!state->capture_debug_active)
+        return;
+    state->capture_debug_commands++;
+    state->capture_debug_bytes += len;
+    if ((state->capture_debug_commands & 1023U) == 0)
+        capture_debug_report(state, 0);
+}
+
+static int read_bpf_stats(int stats_fd, struct repl_bpf_stats *stats)
+{
+    uint32_t key = 0;
+
+    memset(stats, 0, sizeof(*stats));
+    return bpf_map_lookup_elem(stats_fd, &key, stats);
+}
+
+static void uprobe_debug_begin(int stats_fd, uprobe_debug_state_t *debug)
+{
+    struct repl_bpf_stats stats;
+
+    if (read_bpf_stats(stats_fd, &stats) != 0)
+        return;
+    debug->hits = stats.uprobe_hits;
+    debug->bytes = stats.uprobe_bytes;
+    debug->active = clock_gettime(CLOCK_MONOTONIC, &debug->start) == 0;
+}
+
+static void uprobe_debug_report(int stats_fd, uprobe_debug_state_t *debug,
+                                int force)
+{
+    struct repl_bpf_stats stats;
+    struct timespec now;
+    uint64_t hits;
+    uint64_t bytes;
+    double seconds;
+
+    if (!debug->active || clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return;
+    seconds = elapsed_seconds(&debug->start, &now);
+    if (!force && seconds < 1.0)
+        return;
+    if (read_bpf_stats(stats_fd, &stats) != 0)
+        return;
+    hits = stats.uprobe_hits - debug->hits;
+    bytes = stats.uprobe_bytes - debug->bytes;
+    if (hits != 0) {
+        fprintf(stderr,
+                "UPROBE_HIT hits=%llu bytes=%llu elapsed_ms=%.3f "
+                "rate=%.2f hits/s bandwidth=%.2f MiB/s\n",
+                (unsigned long long)hits, (unsigned long long)bytes,
+                seconds * 1000.0,
+                seconds > 0.0 ? (double)hits / seconds : 0.0,
+                seconds > 0.0
+                    ? (double)bytes / (1024.0 * 1024.0) / seconds : 0.0);
+    }
+    debug->hits = stats.uprobe_hits;
+    debug->bytes = stats.uprobe_bytes;
+    debug->start = now;
+}
 
 static void handle_signal(int signo)
 {
@@ -276,6 +395,7 @@ static int handle_chunk(void *context, void *data, size_t data_size)
     state->assembly = NULL;
     state->received = 0;
     state->total_len = 0;
+    capture_debug_record(state, event->total_len);
     if (deliver_complete(state, complete, event->total_len) != 0) {
         free(complete);
         state->failed = 1;
@@ -294,10 +414,10 @@ static int handle_chunk(void *context, void *data, size_t data_size)
     return 0;
 }
 
-static int set_capture_enabled(int enabled_fd, uint32_t value)
+static int set_capture_flags(int enabled_fd, uint32_t flags)
 {
     uint32_t key = 0;
-    return bpf_map_update_elem(enabled_fd, &key, &value, BPF_ANY);
+    return bpf_map_update_elem(enabled_fd, &key, &flags, BPF_ANY);
 }
 
 static int stats_are_clean(int stats_fd)
@@ -336,8 +456,13 @@ static int handle_control(forward_state_t *state, int enabled_fd)
         if (replica_fd >= 0)
             close(replica_fd);
         replica_fd = connect_replica(&target);
-        if (replica_fd >= 0 && set_capture_enabled(enabled_fd, 1) == 0)
+        uint32_t flags = REPL_FLAG_CAPTURE |
+                         (state->capture_debug_enabled ? REPL_FLAG_DEBUG : 0);
+
+        if (replica_fd >= 0 && set_capture_flags(enabled_fd, flags) == 0)
             status.status = 0;
+        if (status.status == 0)
+            capture_debug_begin(state);
         if (send_all(client_fd, &status, sizeof(status)) != 0 ||
             status.status != 0)
             return -1;
@@ -359,7 +484,8 @@ static int handle_control(forward_state_t *state, int enabled_fd)
 }
 
 static int serve_client(struct ring_buffer *ring, forward_state_t *state,
-                        int enabled_fd, int stats_fd)
+                        int enabled_fd, int stats_fd,
+                        uprobe_debug_state_t *uprobe_debug)
 {
     struct pollfd fds[3] = {
         {.fd = ring_buffer__epoll_fd(ring), .events = POLLIN},
@@ -379,6 +505,7 @@ static int serve_client(struct ring_buffer *ring, forward_state_t *state,
                 continue;
             break;
         }
+        uprobe_debug_report(stats_fd, uprobe_debug, 0);
         /* 先消费已提交的写操作，再处理 LIVE，保证 FIFO 顺序。 */
         if ((fds[0].revents & POLLIN) && ring_buffer__consume(ring) < 0)
             break;
@@ -405,7 +532,9 @@ static int serve_client(struct ring_buffer *ring, forward_state_t *state,
     }
     if (!running)
         result = 0;
-    (void)set_capture_enabled(enabled_fd, 0);
+    (void)set_capture_flags(enabled_fd,
+                            state->capture_debug_enabled
+                                ? REPL_FLAG_DEBUG : 0);
     return result;
 }
 
@@ -420,15 +549,17 @@ int main(int argc, char **argv)
     struct bpf_uprobe_opts options = {0};
     struct sockaddr_un address = {0};
     forward_state_t state = {0};
+    uprobe_debug_state_t uprobe_debug = {0};
     char exe_link[64];
     char exe_path[4096];
     ssize_t exe_len;
     long offset;
-    int events_fd;
-    int enabled_fd;
-    int stats_fd;
-    int programs_fd;
-    int chunk_program_fd;
+    int events_fd = -1;
+    int enabled_fd = -1;
+    int stats_fd = -1;
+    int programs_fd = -1;
+    int chunk_program_fd = -1;
+    int capture_debug_enabled;
     pid_t target_pid;
     int result = 1;
 
@@ -436,6 +567,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "用法: %s <kvstore-pid> [repl_bpf.o]\n", argv[0]);
         return 1;
     }
+    {
+        const char *value = getenv("KVS_REPL_CAPTURE_DEBUG");
+
+        capture_debug_enabled = value != NULL && value[0] != '\0' &&
+                                strcmp(value, "0") != 0;
+    }
+    state.capture_debug_enabled = capture_debug_enabled;
     target_pid = (pid_t)strtol(argv[1], NULL, 10);
     if (target_pid <= 0)
         return 1;
@@ -517,6 +655,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "挂载 kvs_repl_commit_raw uprobe 失败\n");
         goto cleanup;
     }
+    if (capture_debug_enabled) {
+        if (set_capture_flags(enabled_fd, REPL_FLAG_DEBUG) != 0) {
+            perror("启用 uprobe 调试统计");
+            goto cleanup;
+        }
+        uprobe_debug_begin(stats_fd, &uprobe_debug);
+    }
 
     snprintf(socket_path, sizeof(socket_path), "%s%d.sock",
              REPL_IPC_SOCKET_PREFIX, target_pid);
@@ -543,15 +688,31 @@ int main(int argc, char **argv)
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
     while (running) {
+        struct pollfd listener = {.fd = listen_fd, .events = POLLIN};
+        int ready = poll(&listener, 1, capture_debug_enabled ? 250 : -1);
+
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        uprobe_debug_report(stats_fd, &uprobe_debug, 0);
+        if (ready == 0)
+            continue;
+        if (listener.revents & (POLLERR | POLLHUP | POLLNVAL))
+            break;
         client_fd = accept(listen_fd, NULL, NULL);
         if (client_fd < 0) {
             if (errno == EINTR)
                 continue;
             break;
         }
-        (void)serve_client(ring, &state, enabled_fd, stats_fd);
+        (void)serve_client(ring, &state, enabled_fd, stats_fd,
+                           &uprobe_debug);
+        capture_debug_report(&state, 1);
         queue_clear(&state);
         memset(&state, 0, sizeof(state));
+        state.capture_debug_enabled = capture_debug_enabled;
         if (replica_fd >= 0) {
             close(replica_fd);
             replica_fd = -1;
@@ -566,6 +727,7 @@ int main(int argc, char **argv)
         result = 0;
 
 cleanup:
+    uprobe_debug_report(stats_fd, &uprobe_debug, 1);
     queue_clear(&state);
     if (replica_fd >= 0)
         close(replica_fd);
