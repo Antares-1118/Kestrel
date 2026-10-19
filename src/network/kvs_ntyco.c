@@ -12,6 +12,7 @@
 #include "../config.h"
 #include <infiniband/verbs.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <rdma/rdma_cma.h>
 #include <pthread.h>
 #include "kvs_sync.h"
@@ -414,6 +415,9 @@ static pthread_mutex_t repl_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t repl_queue_cond = PTHREAD_COND_INITIALIZER;
 static repl_message_t *repl_queue_head;
 static repl_message_t *repl_queue_tail;
+static pthread_mutex_t repl_disconnect_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t repl_disconnect_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t repl_disconnect_generation;
 
 typedef struct {
 	int forward_fd;
@@ -514,13 +518,54 @@ void repl_capture_request(resp_request_t *request)
 	}
 }
 
-static repl_message_t *repl_queue_pop(void)
+static int repl_peer_disconnected(int fd)
+{
+	struct pollfd pfd = {.fd = fd, .events = POLLIN};
+	char byte;
+	int ready = poll(&pfd, 1, 0);
+
+	if (ready < 0)
+		return errno != EINTR;
+	if (ready == 0)
+		return 0;
+	if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+		return 1;
+	if (pfd.revents & POLLIN) {
+		ssize_t received = recv(fd, &byte, sizeof(byte),
+		                        MSG_PEEK | MSG_DONTWAIT);
+		return received == 0 ||
+		       (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+		        errno != EINTR);
+	}
+	return 0;
+}
+
+static repl_message_t *repl_queue_pop(int forward_fd, int *disconnected)
 {
 	repl_message_t *message;
 
+	*disconnected = 0;
 	pthread_mutex_lock(&repl_queue_mutex);
-	while (repl_queue_head == NULL)
-		pthread_cond_wait(&repl_queue_cond, &repl_queue_mutex);
+	while (repl_queue_head == NULL) {
+		struct timespec deadline;
+
+		clock_gettime(CLOCK_REALTIME, &deadline);
+		deadline.tv_nsec += 100000000;
+		if (deadline.tv_nsec >= 1000000000) {
+			deadline.tv_sec++;
+			deadline.tv_nsec -= 1000000000;
+		}
+		(void)pthread_cond_timedwait(&repl_queue_cond, &repl_queue_mutex,
+		                             &deadline);
+		if (repl_queue_head == NULL) {
+			pthread_mutex_unlock(&repl_queue_mutex);
+			if (repl_peer_disconnected(forward_fd)) {
+				*disconnected = 1;
+				return NULL;
+			}
+			pthread_mutex_lock(&repl_queue_mutex);
+		}
+	}
 	message = repl_queue_head;
 	repl_queue_head = message->next;
 	if (repl_queue_head == NULL)
@@ -670,7 +715,15 @@ static void run_repl_forwarder(repl_forwarder_t *forwarder)
 	}
 
 	while (1) {
-		repl_message_t *message = repl_queue_pop();
+		int disconnected;
+		repl_message_t *message = repl_queue_pop(forwarder->forward_fd,
+		                                        &disconnected);
+
+		if (message == NULL) {
+			if (disconnected)
+				break;
+			continue;
+		}
 		if (send_all(forwarder->forward_fd,
 		             message->data, message->len) != 0) {
 			mem_free(message->data);
@@ -681,6 +734,24 @@ static void run_repl_forwarder(repl_forwarder_t *forwarder)
 		mem_free(message->data);
 		mem_free(message);
 	}
+}
+
+static uint64_t repl_disconnect_snapshot(void)
+{
+	uint64_t generation;
+
+	pthread_mutex_lock(&repl_disconnect_mutex);
+	generation = repl_disconnect_generation;
+	pthread_mutex_unlock(&repl_disconnect_mutex);
+	return generation;
+}
+
+static void wait_for_repl_disconnect(uint64_t generation)
+{
+	pthread_mutex_lock(&repl_disconnect_mutex);
+	while (repl_disconnect_generation == generation)
+		pthread_cond_wait(&repl_disconnect_cond, &repl_disconnect_mutex);
+	pthread_mutex_unlock(&repl_disconnect_mutex);
 }
 
 static int is_read_command(resp_request_t *request)
@@ -824,6 +895,12 @@ void server_reader(void *arg) {
 	}
 
 	close(fd);
+	if (is_replication) {
+		pthread_mutex_lock(&repl_disconnect_mutex);
+		repl_disconnect_generation++;
+		pthread_cond_broadcast(&repl_disconnect_cond);
+		pthread_mutex_unlock(&repl_disconnect_mutex);
+	}
 	if (response.data != NULL)
 		mem_free(response.data);
 	recv_buf_free(&recv_buf);
@@ -1245,8 +1322,10 @@ void s_sync_server(void *arg)
 {
 	unsigned short port = *(unsigned short *)arg;
 	for (;;) {
+		uint64_t generation = repl_disconnect_snapshot();
+
 		if (rdma_slave_server_session(port) == 0)
-			return;
+			wait_for_repl_disconnect(generation);
 		sleep(1);
 	}
 }
@@ -1280,10 +1359,21 @@ static void *rdma_thread_main(void *arg)
 	mem_free(thread_arg);
 	if (strcmp(g_config.FULL_SYNC_MODE, "SENDFILE") == 0) {
 		if (is_master) {
-			if (sendfile_sync_master() != 0)
-				fprintf(stderr, "主节点 sendfile 首次同步失败\n");
-		} else if (sendfile_sync_slave() != 0) {
-			fprintf(stderr, "从节点 sendfile 首次同步失败\n");
+			for (;;) {
+				if (sendfile_sync_master() != 0)
+					fprintf(stderr, "主节点 sendfile 首次同步失败\n");
+				sleep(1);
+			}
+		} else {
+			for (;;) {
+				uint64_t generation = repl_disconnect_snapshot();
+
+				if (sendfile_sync_slave() == 0)
+					wait_for_repl_disconnect(generation);
+				else
+					fprintf(stderr, "从节点 sendfile 首次同步失败\n");
+				sleep(1);
+			}
 		}
 	} else if (strcmp(g_config.FULL_SYNC_MODE, "RDMA") != 0) {
 		fprintf(stderr, "无效的 FULL_SYNC_MODE: %s，必须是 RDMA 或 SENDFILE\n",
@@ -1374,7 +1464,6 @@ static int sendfile_sync_master(void)
 	int listen_fd = -1, client_fd = -1, file_fd = -1, result = -1;
 	struct sockaddr_in address = {0}, peer = {0};
 	socklen_t peer_len = sizeof(peer);
-	struct timespec transfer_start, transfer_end;
 	char *snapshot = NULL;
 	size_t snapshot_len = 0;
 	void *inst = sync_engine_instance();
@@ -1412,8 +1501,6 @@ static int sendfile_sync_master(void)
 		}
 		file_fd = dup(fileno(tmp));
 		fclose(tmp);
-		if (clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0)
-			goto cleanup;
 		if (file_fd < 0 || send_all(client_fd, (const char *)&net_len,
 		                            sizeof(net_len)) != 0) goto cleanup;
 		while ((size_t)offset < snapshot_len) {
@@ -1421,18 +1508,11 @@ static int sendfile_sync_master(void)
 			ssize_t sent = sendfile(client_fd, file_fd, &offset, left);
 			if (sent <= 0) goto cleanup;
 		}
-		if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0)
-			goto cleanup;
-		log_sync_rate("SENDFILE", "master", snapshot_len,
-		              &transfer_start, &transfer_end);
 	}
 	{
 		char ack;
 		if (tcp_recv_all(client_fd, &ack, 1) != 0 || ack != 1) goto cleanup;
 	}
-	fprintf(stderr,
-	        "FULL_SYNC mode=SENDFILE side=master stage=complete bytes=%zu\n",
-	        snapshot_len);
 	run_repl_forwarder(&forwarder);
 	result = 0;
 cleanup:
@@ -1458,19 +1538,15 @@ static int sendfile_sync_slave(void)
 	snapshot_len = net_to_host64(net_len);
 	if (snapshot_len > SIZE_MAX) goto fail;
 	if (clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0) goto fail;
-	fprintf(stderr,
-	        "FULL_SYNC mode=SENDFILE side=slave stage=receive_start bytes=%zu\n",
-	        (size_t)snapshot_len);
 	if (snapshot_len != 0) {
 		snapshot = mem_alloc((size_t)snapshot_len);
 		if (snapshot == NULL || tcp_recv_all(fd, snapshot, (size_t)snapshot_len) != 0)
 			goto fail;
-		if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0) goto fail;
-		log_sync_rate("SENDFILE", "slave", (size_t)snapshot_len,
-		              &transfer_start, &transfer_end);
-		fprintf(stderr,
-		        "FULL_SYNC mode=SENDFILE side=slave stage=load_start bytes=%zu\n",
-		        (size_t)snapshot_len);
+	}
+	if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0) goto fail;
+	log_sync_rate("SENDFILE", "slave", (size_t)snapshot_len,
+	              &transfer_start, &transfer_end);
+	if (snapshot_len != 0) {
 		if (kvs_rdma_rdb_load(inst, snapshot, (size_t)snapshot_len) != 0) {
 			fprintf(stderr, "从节点: sendfile 快照解析失败 engine=%s len=%zu\n",
 			        g_config.ENGINE, (size_t)snapshot_len);
@@ -1478,9 +1554,6 @@ static int sendfile_sync_slave(void)
 		}
 	}
 	if (send_all(fd, &ack, 1) != 0) goto fail;
-	fprintf(stderr,
-	        "FULL_SYNC mode=SENDFILE side=slave stage=complete bytes=%zu\n",
-	        (size_t)snapshot_len);
 	if (snapshot != NULL) mem_free(snapshot);
 	close(fd);
 	return 0;
