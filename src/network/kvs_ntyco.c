@@ -6,7 +6,6 @@
 #include "../kvstore.h"
 #include <arpa/inet.h>
 #include <errno.h>
-#include <limits.h>
 #include <stdlib.h>
 #include "../kvstore.h"
 #include "../RESP2/kvs_resp.h"
@@ -906,77 +905,45 @@ void replication_server(void *arg)
 //===================================从节点增量同步监听服务↑=======================================
 
 //=====================================主节点 RDMA 服务↓===========================================
-static int rdma_create_temp_snapshot(char *path, size_t path_size,
-	                                   size_t *snapshot_len)
+static int rdma_create_snapshot(char **snapshot, size_t *snapshot_len)
 {
 	void *inst = NULL;
-	FILE *file = NULL;
-	char *snapshot = NULL;
 
-	if (path == NULL || snapshot_len == NULL)
-		return -1;
-	if (snprintf(path, path_size, "%s.tmp", g_config.file_path) >=
-	    (int)path_size)
+	if (snapshot == NULL || snapshot_len == NULL)
 		return -1;
 	if (strcmp(g_config.ENGINE, "ARRAY") == 0) inst = &global_array;
 	else if (strcmp(g_config.ENGINE, "RBTREE") == 0) inst = &global_rbtree;
 	else if (strcmp(g_config.ENGINE, "HASH") == 0) inst = &global_hash;
 	else if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) inst = &global_skiptable;
-	if (inst == NULL || kvs_rdma_rdb_create(inst, &snapshot, snapshot_len) != 0)
-		return -1;
-	file = fopen(path, "wb");
-	if (file == NULL || (*snapshot_len != 0 &&
-	    fwrite(snapshot, 1, *snapshot_len, file) != *snapshot_len) ||
-	    fflush(file) != 0 || fsync(fileno(file)) != 0) {
-		if (file != NULL) fclose(file);
-		mem_free(snapshot);
-		return -1;
-	}
-	fclose(file);
-	mem_free(snapshot);
-	return 0;
+	return inst == NULL ? -1
+		: kvs_rdma_rdb_create(inst, snapshot, snapshot_len);
 }
 
-static int rdma_write_temp_file(rdma_conn_t *conn, const char *path,
-	                              size_t snapshot_len,
-	                              const rdma_sync_region_t *region)
+static int rdma_write_snapshot(rdma_conn_t *conn, const char *snapshot,
+	                           size_t snapshot_len,
+	                           const rdma_sync_region_t *region)
 {
-	FILE *file = NULL;
-	char *chunk = NULL;
 	struct ibv_mr *mr = NULL;
+	int ret = -1;
 
 	if (snapshot_len == 0)
 		return 0;
-	file = fopen(path, "rb");
-	if (file == NULL)
+	if (conn == NULL || snapshot == NULL || region == NULL)
 		return -1;
-	chunk = mem_alloc(RDMA_WRITE_CHUNK_SIZE);
-	if (chunk == NULL) {
-		fclose(file);
+	mr = ibv_reg_mr(conn->pd, (void *)snapshot, snapshot_len, 0);
+	if (mr == NULL)
 		return -1;
-	}
-	mr = ibv_reg_mr(conn->pd, chunk, RDMA_WRITE_CHUNK_SIZE,
-	                IBV_ACCESS_LOCAL_WRITE);
-	if (mr == NULL) {
-		mem_free(chunk);
-		fclose(file);
-		return -1;
-	}
 	for (size_t offset = 0; offset < snapshot_len;) {
 		size_t left = snapshot_len - offset;
 		uint32_t length = left > RDMA_WRITE_CHUNK_SIZE
 			? RDMA_WRITE_CHUNK_SIZE : (uint32_t)left;
 		struct ibv_sge sge = {
-			.addr = (uintptr_t)chunk, .length = length, .lkey = mr->lkey
+			.addr = (uintptr_t)(snapshot + offset),
+			.length = length,
+			.lkey = mr->lkey
 		};
 		struct ibv_send_wr wr = {0}, *bad = NULL;
-		if (fread(chunk, 1, length, file) != length) {
-			ibv_dereg_mr(mr);
-			mem_free(chunk);
-			fclose(file);
-			return -1;
-		}
-		wr.wr_id = (uintptr_t)chunk;
+		wr.wr_id = (uintptr_t)(snapshot + offset);
 		wr.opcode = IBV_WR_RDMA_WRITE;
 		wr.send_flags = IBV_SEND_SIGNALED;
 		wr.sg_list = &sge;
@@ -984,18 +951,14 @@ static int rdma_write_temp_file(rdma_conn_t *conn, const char *path,
 		wr.wr.rdma.remote_addr = region->remote_addr + offset;
 		wr.wr.rdma.rkey = region->remote_rkey;
 		if (ibv_post_send(conn->id->qp, &wr, &bad) != 0 ||
-		    rdma_wait_cq(conn->cq) != 0) {
-			ibv_dereg_mr(mr);
-			mem_free(chunk);
-			fclose(file);
-			return -1;
-		}
+		    rdma_wait_cq(conn->cq) != 0)
+			goto cleanup;
 		offset += length;
 	}
+	ret = 0;
+cleanup:
 	ibv_dereg_mr(mr);
-	mem_free(chunk);
-	fclose(file);
-	return 0;
+	return ret;
 }
 
 static int rdma_master_client_session(unsigned short port)
@@ -1015,11 +978,10 @@ static int rdma_master_client_session(unsigned short port)
 	rdma_sync_result_t ack = {0};
 	struct ibv_mr *region_mr = NULL;
 	struct ibv_mr *ack_mr = NULL;
-	char temp_path[PATH_MAX] = {0};
+	char *snapshot = NULL;
 	size_t snapshot_len = 0;
 	repl_forwarder_t forwarder = {.forward_fd = -1};
 	int forwarder_started = 0;
-	int temp_created = 0;
 	int ret = -1;
 
 	control_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1076,11 +1038,9 @@ static int rdma_master_client_session(unsigned short port)
 			goto cleanup;
 		forwarder_started = 1;
 	}
-	if (rdma_create_temp_snapshot(temp_path, sizeof(temp_path),
-	                              &snapshot_len) != 0 ||
+	if (rdma_create_snapshot(&snapshot, &snapshot_len) != 0 ||
 	    snapshot_len > UINT32_MAX)
 		goto cleanup;
-	temp_created = 1;
 	metadata.type = RDMA_SYNC_METADATA;
 	metadata.status = 0;
 	metadata.data_len = snapshot_len;
@@ -1088,7 +1048,7 @@ static int rdma_master_client_session(unsigned short port)
 	    rdma_post_recv(&conn, &region, sizeof(region), &region_mr) != 0 ||
 	    rdma_wait_cq(conn.cq) != 0 || region.type != RDMA_SYNC_REGION ||
 	    region.data_len != snapshot_len ||
-	    rdma_write_temp_file(&conn, temp_path, snapshot_len, &region) != 0)
+	    rdma_write_snapshot(&conn, snapshot, snapshot_len, &region) != 0)
 		goto cleanup;
 	if (rdma_send(&conn, &finished, sizeof(finished)) != 0 ||
 	    rdma_post_recv(&conn, &ack, sizeof(ack), &ack_mr) != 0 ||
@@ -1103,7 +1063,7 @@ cleanup:
 	if (ack_mr != NULL) ibv_dereg_mr(ack_mr);
 	if (forwarder_started) stop_repl_forwarder(&forwarder);
 	repl_queue_clear();
-	if (temp_created) unlink(temp_path);
+	if (snapshot != NULL) mem_free(snapshot);
 	if (control_fd >= 0) close(control_fd);
 	if (control_listen_fd >= 0) close(control_listen_fd);
 	rdma_conn_cleanup(&conn);
