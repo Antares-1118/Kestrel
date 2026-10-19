@@ -79,7 +79,7 @@ static __always_inline int function_name(const char *resp, __u32 len,       \
         bpf_ringbuf_discard(event, 0);                                       \
         return -2;                                                           \
     }                                                                        \
-    bpf_ringbuf_submit(event, 0);                                            \
+    bpf_ringbuf_submit(event, BPF_RB_NO_WAKEUP);                             \
     return 0;                                                                \
 }
 
@@ -146,7 +146,7 @@ int emit_large_chunk(struct pt_regs *ctx)
         __sync_fetch_and_add(&stats->read_errors, 1);
         return 0;
     }
-    bpf_ringbuf_submit(event, 0);
+    bpf_ringbuf_submit(event, BPF_RB_NO_WAKEUP);
 
     next_offset = state->offset + chunk_len;
     if (next_offset < state->total_len) {

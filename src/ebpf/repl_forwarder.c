@@ -22,6 +22,8 @@
 #include "repl_common.h"
 #include "repl_ipc.h"
 
+#define REPL_RING_POLL_TIMEOUT_MS 1
+
 typedef struct repl_message {
     char *data;
     size_t len;
@@ -498,7 +500,7 @@ static int serve_client(struct ring_buffer *ring, forward_state_t *state,
         int ready;
 
         fds[2].fd = replica_fd;
-        ready = poll(fds, 3, 1000);
+        ready = poll(fds, 3, REPL_RING_POLL_TIMEOUT_MS);
 
         if (ready < 0) {
             if (errno == EINTR)
@@ -506,8 +508,8 @@ static int serve_client(struct ring_buffer *ring, forward_state_t *state,
             break;
         }
         uprobe_debug_report(stats_fd, uprobe_debug, 0);
-        /* 先消费已提交的写操作，再处理 LIVE，保证 FIFO 顺序。 */
-        if ((fds[0].revents & POLLIN) && ring_buffer__consume(ring) < 0)
+        /* NO_WAKEUP 模式下按周期批量消费，避免每条写命令唤醒一次。 */
+        if (ring_buffer__consume(ring) < 0)
             break;
         if (state->failed || !stats_are_clean(stats_fd))
             break;
