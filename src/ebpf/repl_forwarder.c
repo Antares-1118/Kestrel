@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,6 +24,8 @@
 #include "repl_ipc.h"
 
 #define REPL_RING_POLL_TIMEOUT_MS 1
+#define REPL_LIVE_BATCH_BYTES (256U * 1024U)
+#define REPL_LIVE_BATCH_IOV 64U
 
 typedef struct repl_message {
     char *data;
@@ -45,6 +48,10 @@ typedef struct {
     uint64_t capture_debug_commands;
     uint64_t capture_debug_bytes;
     struct timespec capture_debug_start;
+    char live_batch[REPL_LIVE_BATCH_BYTES];
+    struct iovec live_iov[REPL_LIVE_BATCH_IOV];
+    size_t live_batch_bytes;
+    size_t live_iov_count;
 } forward_state_t;
 
 typedef struct {
@@ -337,11 +344,80 @@ static int queue_flush(forward_state_t *state)
     return 0;
 }
 
-static int deliver_complete(forward_state_t *state, char *data, size_t len)
+static int flush_live_batch(forward_state_t *state)
 {
-    if (state->live)
-        return replica_fd >= 0 ? send_all(replica_fd, data, len) : -1;
-    return queue_push(state, data, len);
+    struct msghdr message = {
+        .msg_iov = state->live_iov,
+        .msg_iovlen = state->live_iov_count,
+    };
+
+    while (message.msg_iovlen != 0) {
+        ssize_t sent = sendmsg(replica_fd, &message, MSG_NOSIGNAL);
+
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent <= 0)
+            return -1;
+        while (message.msg_iovlen != 0 &&
+               (size_t)sent >= message.msg_iov[0].iov_len) {
+            sent -= (ssize_t)message.msg_iov[0].iov_len;
+            message.msg_iov++;
+            message.msg_iovlen--;
+        }
+        if (message.msg_iovlen != 0 && sent != 0) {
+            message.msg_iov[0].iov_base =
+                (char *)message.msg_iov[0].iov_base + sent;
+            message.msg_iov[0].iov_len -= (size_t)sent;
+        }
+    }
+    state->live_batch_bytes = 0;
+    state->live_iov_count = 0;
+    return 0;
+}
+
+static int append_live_batch(forward_state_t *state, const char *data,
+                             size_t len)
+{
+    struct iovec *iov;
+
+    if (len > sizeof(state->live_batch))
+        return -1;
+    if (state->live_iov_count == REPL_LIVE_BATCH_IOV ||
+        len > sizeof(state->live_batch) - state->live_batch_bytes) {
+        if (flush_live_batch(state) != 0)
+            return -1;
+    }
+    memcpy(state->live_batch + state->live_batch_bytes, data, len);
+    iov = &state->live_iov[state->live_iov_count++];
+    iov->iov_base = state->live_batch + state->live_batch_bytes;
+    iov->iov_len = len;
+    state->live_batch_bytes += len;
+    return 0;
+}
+
+static int forward_live_chunk(forward_state_t *state,
+                              const struct repl_chunk_header *event,
+                              const char *payload)
+{
+    if (state->received == 0) {
+        if (event->offset != 0)
+            return -1;
+        state->sequence = event->sequence;
+        state->total_len = event->total_len;
+    }
+    if (event->sequence != state->sequence ||
+        event->total_len != state->total_len ||
+        event->offset != state->received || replica_fd < 0 ||
+        append_live_batch(state, payload, event->chunk_len) != 0)
+        return -1;
+
+    state->received += event->chunk_len;
+    if (state->received == state->total_len) {
+        capture_debug_record(state, state->total_len);
+        state->received = 0;
+        state->total_len = 0;
+    }
+    return 0;
 }
 
 static int handle_chunk(void *context, void *data, size_t data_size)
@@ -367,6 +443,13 @@ static int handle_chunk(void *context, void *data, size_t data_size)
         event->chunk_len > event->total_len - event->offset) {
         state->failed = 1;
         return -1;
+    }
+    if (state->live) {
+        if (forward_live_chunk(state, event, payload) != 0) {
+            state->failed = 1;
+            return -1;
+        }
+        return 0;
     }
     if (state->assembly == NULL) {
         if (event->offset != 0) {
@@ -398,13 +481,11 @@ static int handle_chunk(void *context, void *data, size_t data_size)
     state->received = 0;
     state->total_len = 0;
     capture_debug_record(state, event->total_len);
-    if (deliver_complete(state, complete, event->total_len) != 0) {
+    if (queue_push(state, complete, event->total_len) != 0) {
         free(complete);
         state->failed = 1;
         return -1;
     }
-    if (state->live)
-        free(complete);
     if (state->live_pending) {
         if (queue_flush(state) != 0) {
             state->failed = 1;
@@ -511,6 +592,10 @@ static int serve_client(struct ring_buffer *ring, forward_state_t *state,
         /* NO_WAKEUP 模式下按周期批量消费，避免每条写命令唤醒一次。 */
         if (ring_buffer__consume(ring) < 0)
             break;
+        if (state->live_iov_count != 0 && flush_live_batch(state) != 0) {
+            state->failed = 1;
+            break;
+        }
         if (state->failed || !stats_are_clean(stats_fd))
             break;
         if (fds[1].revents & POLLIN) {
