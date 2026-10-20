@@ -513,8 +513,9 @@ static int start_daemon_forwarder(const char *slave_ip,
 		forwarder->forward_fd = -1;
 		usleep(100000);
 	}
-	if (forwarder->forward_fd < 0) {
-		fprintf(stderr, "连接 repl_forwarder 失败: %s (%s)\n",
+		if (forwarder->forward_fd < 0) {
+			fprintf(stderr, "EBPF 转发器连接失败: %s\n", strerror(last_errno));
+			fprintf(stderr, "连接 repl_forwarder 失败: %s (%s)\n",
 		        address.sun_path, strerror(last_errno));
 		return -1;
 	}
@@ -552,8 +553,11 @@ static int start_network_forwarder(const char *slave_ip,
 		forwarder->forward_fd = -1;
 		usleep(100000);
 	}
-	if (forwarder->forward_fd < 0)
-		return -1;
+	if (forwarder->forward_fd < 0) {
+		fprintf(stderr, "NETWORK 增量同步连接从节点失败: %s:%d: %s\n",
+		        slave_ip, g_config.m2s_port, strerror(errno));
+			return -1;
+	}
 	atomic_store_explicit(&repl_network_capture_enabled, 1,
 	                      memory_order_release);
 	return 0;
@@ -1121,8 +1125,15 @@ static int sendfile_sync_master(void)
 	address.sin_family = AF_INET;
 	address.sin_port = htons((unsigned short)g_config.m2s_port);
 	address.sin_addr.s_addr = htonl(INADDR_ANY);
-	if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
-	    listen(listen_fd, 1) != 0) goto cleanup;
+	if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+		fprintf(stderr, "主节点 sendfile bind %d 失败: %s\n",
+		        g_config.m2s_port, strerror(errno));
+		goto cleanup;
+	}
+	if (listen(listen_fd, 1) != 0) {
+		fprintf(stderr, "主节点 sendfile listen 失败: %s\n", strerror(errno));
+		goto cleanup;
+	}
 	client_fd = accept(listen_fd, (struct sockaddr *)&peer, &peer_len);
 	if (client_fd < 0) goto cleanup;
 	{
@@ -1177,7 +1188,13 @@ static int sendfile_sync_slave(void)
 	char *snapshot = NULL;
 	void *inst = sync_engine_instance();
 	char ack = 1;
-	if (fd < 0 || inst == NULL) return -1;
+	if (fd < 0 || inst == NULL) {
+		fprintf(stderr, "从节点 sendfile connect %s:%d 失败或引擎无效: %s\n",
+		        g_config.server_ip, g_config.m2s_port,
+		        fd < 0 ? strerror(errno) : g_config.ENGINE);
+		if (fd >= 0) close(fd);
+		return -1;
+	}
 	if (tcp_recv_all(fd, &net_len, sizeof(net_len)) != 0) goto fail;
 	snapshot_len = net_to_host64(net_len);
 	if (snapshot_len > SIZE_MAX) goto fail;
@@ -1206,4 +1223,3 @@ fail:
 	close(fd);
 	return -1;
 }
-
