@@ -139,12 +139,13 @@ typedef struct hashnode_s {
 	char key[MAX_KEY_LEN];
 	char value[MAX_VALUE_LEN];
 #endif	
-	struct hashnode_s *next;
 	uint64_t hash;
 	uint32_t key_len;
 	uint32_t value_len;
 	
 } hashnode_t;
+
+#define KVS_HASH_TOMBSTONE ((hashnode_t *)(uintptr_t)1)
 
 
 typedef struct hashtable_s {
@@ -153,6 +154,7 @@ typedef struct hashtable_s {
 
 	int max_slots;
 	int count;
+	int used;
 
 
 } hashtable_t;

@@ -57,12 +57,12 @@ int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len)
     } else if (strcmp(g_config.ENGINE, "HASH") == 0) {
         kvs_hash_t *hash = inst;
         for (int i = 0; i < hash->max_slots; ++i) {
-            for (hashnode_t *node = hash->nodes[i]; node != NULL;
-                 node = node->next) {
-                if (snapshot_append(&rdb_buf, &offset, node->key,
-                                    node->value) != 0)
-                    goto fail;
-            }
+            hashnode_t *node = hash->nodes[i];
+            if (node == NULL || node == KVS_HASH_TOMBSTONE)
+                continue;
+            if (snapshot_append(&rdb_buf, &offset, node->key,
+                                node->value) != 0)
+                goto fail;
         }
     } else if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) {
         kvs_skiptable_t *table = inst;

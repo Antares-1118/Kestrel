@@ -74,29 +74,55 @@ static int hash_node_matches(const hashnode_t *node, const char *key,
 static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
 {
 	if (hash == NULL || hash->nodes == NULL ||
-	    new_slots < MAX_TABLE_SIZE || new_slots == hash->max_slots)
+	    new_slots < MAX_TABLE_SIZE)
 		return -1;
 
 	hashnode_t **new_nodes = mem_calloc((size_t)new_slots, sizeof(*new_nodes));
 	if (new_nodes == NULL)
 		return -1;
 
-	/* 仅重新挂接节点，不复制 key 和 value。 */
+	/* 重新探测槽位，不复制 key 和 value。 */
 	for (int i = 0; i < hash->max_slots; i++) {
 		hashnode_t *node = hash->nodes[i];
-		while (node != NULL) {
-			hashnode_t *next = node->next;
-			int idx = hash_index(node->hash, new_slots);
-			node->next = new_nodes[idx];
-			new_nodes[idx] = node;
-			node = next;
-		}
+		if (node == NULL || node == KVS_HASH_TOMBSTONE)
+			continue;
+		int idx = hash_index(node->hash, new_slots);
+		while (new_nodes[idx] != NULL)
+			idx = (idx + 1) & (new_slots - 1);
+		new_nodes[idx] = node;
 	}
 
 	mem_free(hash->nodes);
 	hash->nodes = new_nodes;
 	hash->max_slots = new_slots;
+	hash->used = hash->count;
 	return 0;
+}
+
+static int hash_find_slot(const kvs_hash_t *hash, const char *key,
+			  uint32_t key_len, uint64_t key_hash, int *found)
+{
+	int idx = hash_index(key_hash, hash->max_slots);
+	int first_tombstone = -1;
+
+	for (int probes = 0; probes < hash->max_slots; probes++) {
+		hashnode_t *node = hash->nodes[idx];
+		if (node == NULL) {
+			*found = 0;
+			return first_tombstone >= 0 ? first_tombstone : idx;
+		}
+		if (node == KVS_HASH_TOMBSTONE) {
+			if (first_tombstone < 0)
+				first_tombstone = idx;
+		} else if (hash_node_matches(node, key, key_len, key_hash)) {
+			*found = 1;
+			return idx;
+		}
+		idx = (idx + 1) & (hash->max_slots - 1);
+	}
+
+	*found = 0;
+	return first_tombstone;
 }
 
 static void kvs_hash_maybe_shrink(kvs_hash_t *hash)
@@ -114,6 +140,9 @@ static void kvs_hash_maybe_shrink(kvs_hash_t *hash)
 
 	if (target_slots != hash->max_slots)
 		(void)kvs_hash_resize(hash, target_slots);
+	else if (hash->used > hash->count * 2 &&
+		 hash->used > hash->max_slots / 4)
+		(void)kvs_hash_resize(hash, hash->max_slots);
 }
 
 static hashnode_t *_create_node(const char *key, uint32_t key_len,
@@ -135,7 +164,6 @@ static hashnode_t *_create_node(const char *key, uint32_t key_len,
 	node->key[key_len] = '\0';
 	memcpy(node->value, value, value_len);
 	node->value[value_len] = '\0';
-	node->next = NULL;
 	node->hash = hash;
 	node->key_len = key_len;
 	node->value_len = value_len;
@@ -153,7 +181,8 @@ int kvs_hash_create(kvs_hash_t *hash, const char *file_path) {
 	if (!hash->nodes) return -1;
 
 	hash->max_slots = MAX_TABLE_SIZE;
-	hash->count = 0; 
+	hash->count = 0;
+	hash->used = 0;
 
 	if(access(file_path, F_OK) == 0)
 		return kvs_hash_load(hash, file_path);
@@ -173,16 +202,8 @@ void kvs_hash_destroy(kvs_hash_t *hash) {
 	int i = 0;
 	for (i = 0;i < hash->max_slots;i ++) {
 		hashnode_t *node = hash->nodes[i];
-
-		while (node != NULL) { // error
-
-			hashnode_t *tmp = node;
-			node = node->next;
-			hash->nodes[i] = node;
-			
-				mem_free(tmp);
-			
-		}
+		if (node != NULL && node != KVS_HASH_TOMBSTONE)
+			mem_free(node);
 	}
 
 	mem_free(hash->nodes);
@@ -200,33 +221,29 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 	if (key_size > UINT32_MAX) return -1;
 	uint32_t key_len = (uint32_t)key_size;
 	uint64_t key_hash = hash_key(key, key_len);
-	int idx = hash_index(key_hash, hash->max_slots);
+	int found;
+	int idx = hash_find_slot(hash, key, key_len, key_hash, &found);
+	if (found)
+		return 1;
 
-
-	hashnode_t *node = hash->nodes[idx];
-#if 1
-	while (node != NULL) {
-		if (hash_node_matches(node, key, key_len, key_hash)) { // exist
-			return 1;
-		}
-		node = node->next;
-	}
-#endif
-	/* 负载因子超过 0.75 前扩容，降低桶链表的平均长度。 */
-	if ((size_t)(hash->count + 1) * 4U >
-	    (size_t)hash->max_slots * 3U) {
+	/* 开放寻址在槽位占用率达到约 70% 前扩容。 */
+	if ((size_t)(hash->used + 1) * 10U >
+	    (size_t)hash->max_slots * 7U) {
 		if (hash->max_slots > INT32_MAX / 2 ||
 		    kvs_hash_resize(hash, hash->max_slots * 2) != 0)
 			return -1;
-		idx = hash_index(key_hash, hash->max_slots);
+		idx = hash_find_slot(hash, key, key_len, key_hash, &found);
 	}
+	if (idx < 0)
+		return -1;
 
 	size_t value_size = strlen(value);
 	if (value_size > UINT32_MAX) return -1;
 	hashnode_t *new_node = _create_node(key, key_len, value,
 	                                        (uint32_t)value_size, key_hash);
 	if(new_node == NULL) return -1;
-	new_node->next = hash->nodes[idx];
+	if (hash->nodes[idx] == NULL)
+		hash->used++;
 	hash->nodes[idx] = new_node;
 	
 	hash->count ++;
@@ -243,20 +260,9 @@ char * kvs_hash_get(kvs_hash_t *hash, char *key) {
 	if (key_size > UINT32_MAX) return NULL;
 	uint32_t key_len = (uint32_t)key_size;
 	uint64_t key_hash = hash_key(key, key_len);
-	int idx = hash_index(key_hash, hash->max_slots);
-
-	hashnode_t *node = hash->nodes[idx];
-
-	while (node != NULL) {
-
-		if (hash_node_matches(node, key, key_len, key_hash)) {
-			return node->value;
-		}
-
-		node = node->next;
-	}
-
-	return NULL;
+	int found;
+	int idx = hash_find_slot(hash, key, key_len, key_hash, &found);
+	return found && idx >= 0 ? hash->nodes[idx]->value : NULL;
 
 }
 
@@ -272,17 +278,13 @@ int kvs_hash_delete(kvs_hash_t *hash, char *key) {
 	if (key_size > UINT32_MAX) return -2;
 	uint32_t key_len = (uint32_t)key_size;
 	uint64_t key_hash = hash_key(key, key_len);
-	int idx = hash_index(key_hash, hash->max_slots);
-
-	hashnode_t **link = &hash->nodes[idx];
-	while (*link != NULL &&
-	       !hash_node_matches(*link, key, key_len, key_hash))
-		link = &(*link)->next;
-	if (*link == NULL)
+	int found;
+	int idx = hash_find_slot(hash, key, key_len, key_hash, &found);
+	if (!found || idx < 0)
 		return -1;
 
-	hashnode_t *node = *link;
-	*link = node->next;
+	hashnode_t *node = hash->nodes[idx];
+	hash->nodes[idx] = KVS_HASH_TOMBSTONE;
 	mem_free(node);
 	hash->count--;
 	kvs_hash_maybe_shrink(hash);
@@ -311,23 +313,18 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value){
 	if (key_size > UINT32_MAX) return -1;
 	uint32_t key_len = (uint32_t)key_size;
 	uint64_t key_hash = hash_key(key, key_len);
-	int idx = hash_index(key_hash, hash->max_slots);
+	int found;
+	int idx = hash_find_slot(hash, key, key_len, key_hash, &found);
+	if (!found || idx < 0) return 1;
 
-	hashnode_t **link = &hash->nodes[idx];
-	while (*link != NULL &&
-	       !hash_node_matches(*link, key, key_len, key_hash))
-		link = &(*link)->next;
-	if(*link == NULL) return 1;
-
-	hashnode_t *old_node = *link;
+	hashnode_t *old_node = hash->nodes[idx];
 	size_t value_size = strlen(value);
 	if (value_size > UINT32_MAX) return -1;
 	hashnode_t *new_node = _create_node(old_node->key, old_node->key_len,
 	                                        value, (uint32_t)value_size,
 	                                        old_node->hash);
 	if(new_node == NULL) return -2;
-	new_node->next = old_node->next;
-	*link = new_node;
+	hash->nodes[idx] = new_node;
 	mem_free(old_node);
 
 	return 0;
@@ -467,8 +464,9 @@ static int hash_rdb_save(kvs_hash_t *hash, const char *path)
 	if(fd < 0) return -1;
 	if(io_uring_queue_init(KVS_PERSIST_QUEUE_DEPTH, &ring, 0) != 0){ close(fd); return -1; }
 	for(int i = 0; i < hash->max_slots; i++){
-		for(hashnode_t *node = hash->nodes[i]; node != NULL; node = node->next){
-			rdb_write_req_t *req = build_record(node->key, node->value, offset);
+			hashnode_t *node = hash->nodes[i];
+			if (node != NULL && node != KVS_HASH_TOMBSTONE) {
+				rdb_write_req_t *req = build_record(node->key, node->value, offset);
 			if(req == NULL || submit_write(fd, &ring, req) != 0){
 				if(req != NULL){ mem_free(req->buf); mem_free(req); }
 				goto cleanup;
