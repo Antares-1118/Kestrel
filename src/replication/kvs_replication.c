@@ -1012,17 +1012,16 @@ static void *rdma_thread_main(void *arg)
 					fprintf(stderr, "主节点 sendfile 首次同步失败\n");
 				sleep(1);
 			}
-		} else {
-			for (;;) {
+			} else {
 				uint64_t generation = repl_disconnect_snapshot();
-
-				if (sendfile_sync_slave() == 0)
-					wait_for_repl_disconnect(generation);
-				else
+				if (sendfile_sync_slave() != 0) {
 					fprintf(stderr, "从节点 sendfile 首次同步失败\n");
-				sleep(1);
+					return NULL;
+				}
+				/* 首次快照完成后不再重复执行首同步；主节点断开只报告一次。 */
+				wait_for_repl_disconnect(generation);
+				fprintf(stderr, "从节点: 主节点连接已断开，停止 sendfile 重试\n");
 			}
-		}
 	} else if (strcmp(g_config.FULL_SYNC_MODE, "RDMA") != 0) {
 		fprintf(stderr, "无效的 FULL_SYNC_MODE: %s，必须是 RDMA 或 SENDFILE\n",
 		        g_config.FULL_SYNC_MODE);
