@@ -15,9 +15,6 @@ insert_data: insert_data.c $(COMMON_SRCS)
 save_qps: save_qps.c insert_data.c $(COMMON_SRCS)
 	$(CC) $(CFLAGS) $(INCLUDES) $< $(COMMON_SRCS) -o $@
 
-insert_100k_batch: insert_100k_batch.c $(COMMON_SRCS)
-	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@ -pthread
-
 long_command_test: long_command_test.c
 	$(CC) $(CFLAGS) $^ -o $@
 

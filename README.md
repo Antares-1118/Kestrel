@@ -8,10 +8,10 @@
 - 网络服务: 基于协程(Ntyco)开发的网络服务, 实现异步网络io.
 - 全量持久化: 通过SAVE操作触发, 并将内存中数据全量落盘到二进制快照文件中, 加载数据时解析二进制文件.
 - 增量持久化: 向日志文件中追加用户对数据库的修改操作, 加载数据时解析并回放日志.
-- 分级页式空闲链表内存池: 对 8 B 至 4KB 的对象采用分级(9级)页内分配, 对更大的对象采用页对齐的连续空间分配, 并通过空闲链表实现回收与相邻块合并.
+- 分级页式空闲链表内存池: 对 8 B 至 4KB 的对象采用分级页内分配, 对更大的对象采用页对齐的连续空间分配, 并通过空闲链表实现回收与相邻块合并.
 - RESP2: 支持Redis序列化协议
 - 支持多指令/不限消息长度: 客户端发送RESP2编码后拼接的多命令/超长字节流, 服务端通过双缓冲区机制, 持续将recv到的临时缓冲区的内容搬运到消息缓冲区并动态扩容, 同时解析并消费消息缓冲区中的完整消息.
-- 主从同步: 采用「首次同步」+「增量同步」机制, 
+- 主从同步: 采用「首次同步」+「增量同步」机制
 
 ## 快速开始
 
@@ -19,55 +19,40 @@
 ```
 git submodule update --init
 ```
-遇到网络问题可配置代理:
+加载时遇到网络问题可配置代理:
 ```
 git config --global http.proxy http://x.x.x.1:<port>
 git config --global https.proxy http://x.x.x.1:<port>
 ```
 ### 创建并把软件RDMA实例(rxe0)绑定到底层物理网卡
 ```
-rdma link add rxe0 type rxe netdev <device>
+sudo rdma link add rxe0 type rxe netdev <device>
 ```
-### 编译
+### 编译(存储服务,客户端,转发程序)
 ```
 cd kvstore      #进入项目目录
 make            #编译kvstore程序/客户端程序
 ```
-编译时提供三种内存池(custom, system, jemalloc), 可以通过替换MEMORY的值实现, 其中custom表示使用自定义内存池, system表示使用libc提供的内存池, jemalloc表示使用jemalloc
+编译时提供三种内存池(custom, system, jemalloc), 可以通过替换Makefile中MEMORY的值实现, 其中custom表示使用自定义内存池, system表示使用libc提供的内存池, jemalloc表示使用jemalloc
 
 ### 启动主节点
-修改 /kvsotre/config/config.ini 中的**ROLE**的值为**MASTER**
+修改 /kvsotre/config/config.ini 中的 ROLE 的值为 MASTER
 ```
 sudo ./kvstore
 ```
-当 `REPLICATION_MODE = EBPF` 时，在主节点启动后、从节点启动前运行独立转发转发进程：
+当 `REPLICATION_MODE = EBPF` 时，在主节点启动后、从节点启动前, 应在运行主节点的机器运行独立转发转发进程：
 ```
 sudo ./repl_forwarder $(pgrep -n -x kvstore)
 ```
-转发进程将 uprobe 挂载到主进程的 `kvs_repl_commit_raw()` 通知点。写命令成功后，eBPF 将原始 RESP 写入 ring buffer；普通命令按实际长度选择 256 B、1 KiB 或 4 KiB 紧凑事件，大命令按 128 KiB 分块。转发进程重组完整命令、缓存首次同步期间的增量，并在首次同步完成后通过 TCP 按 FIFO 顺序转发。`REPLICATION_MODE = NETWORK` 时不需要启动该转发进程。
 
 ### 启动从节点
-修改 /kvsotre/config/config.ini 中的**ROLE**的值为**SLAVE**
+修改 /kvsotre/config/config.ini 中的 ROLE 的值为 SLAVE
 ```
 sudo ./kvstore
 ```
 
-首次同步方式由 `FULL_SYNC_MODE` 控制：
-
-```ini
-FULL_SYNC_MODE = RDMA       ; 默认, RDMA READ 全量同步
-FULL_SYNC_MODE = SENDFILE   ; TCP sendfile 传输快照并加载到从节点
-```
-
-`SENDFILE` 使用 `full_sync_port`，默认 `2004`；增量复制仍使用 `m2s_port`。网络基准测试请独立运行系统 `iperf3`，不要修改 `FULL_SYNC_MODE`。
-
-```bash
-sudo apt install iperf3
-iperf3 -s -p 2004                 # 从节点
-iperf3 -c <从节点IP> -p 2004 -t 10 # 主节点
-```
 ### 节点属性配置
-通过修改 /kvsotre/config/config.ini 修改节点属性, 包括**主节点ip, 开放端口, 持久化文件路径, 节点角色, 持久化方式, 存储引擎**。`FULL_SYNC_MODE` 控制首次同步方式：`RDMA` 使用 RDMA READ，`SENDFILE` 使用 TCP sendfile。`REPLICATION_MODE` 控制增量捕获方式：`EBPF` 使用 uprobe 捕获，`NETWORK` 在应用层直接将写命令加入 TCP 转发队列。
+通过修改 /kvsotre/config/config.ini 修改节点属性, 包括**主节点ip, 开放端口, 持久化文件路径, 节点角色, 持久化方式, 同步方式, 存储引擎, 校验模式**
 
 ### 客户端操作
 ```
@@ -77,12 +62,13 @@ SET "key" "value"        #设置键值对
 GET "key"                #查找Key
 MOD "key"  "value"       #修改键值对
 DEL "key"                #删除key所在的键值对
+ECHO                     #原样返回传入的字符串
 SAVE                     #全量持久化
 ```
 ## 性能测试
 所有性能测试均在以下配置完成: 
 CPU: 4核心4线程(3.5 GHz)
-MEM: 3200 MT/s
+MEM: 8GB 3200 MT/s
 SSD: KIOXIA-EXCERIA G2 1TB
 
 ### 编译测试文件
@@ -90,47 +76,86 @@ SSD: KIOXIA-EXCERIA G2 1TB
 cd kvstore/test
 make
 ```
-建议以管理员模式运行以下测试脚本
-
 #### 1.对比不同引擎下的qps(多次测试取平均值)
 
 ##### 测试方案
-将10w条连续数值每条由原始命令进行编码→完整发送, 发送完成后, 校验数据一致性, 记录set操作qps\get操作qps到kvstore/test/10w_qps_result.log中
+使用redis-benchmark测试, 切换不同引擎, 插入10w条随机数据并校验
 ```
-cd kvstore/test
-bash run_10w_qps_test.sh
+redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q  -t set,get
 ```
 ##### 测试结果
-|method|ARRAY|RBTREE|HASH|SKIPTABLE|
+|method|HASH|ARRAY|RBTREE|SKIPTABLE|
 |---|---|---|---|---|
-|set_qps|3470|25043|16313|16946|
-|get_qps|4730|27624|16342|16725|
-
+|set_qps|33361|8550|28319|24591|
+|get_qps|33091|6708|29459|23995|
 
 #### 2.全量持久化测试
 
-##### 测试方案
-将10w条连续数值作为kv插入主节点后保存快照, 主节点宕机后, 重新启动并加载快照, 随后校验一致性
+##### 2.1 功能测试
+###### 测试方案
+将10w条数值作为kv插入主节点后保存快照, 主节点宕机后, 重新启动并加载快照, 随后校验一致性
 ```
-cd kvstore/test
-bash run_rdb_test.sh
+以RDB持久化模式启动主节点:
+./kvstore
+
+启动脚本插入10w条数据:
+./test/insert_data <ip> <port> <start> <count>
+
+校验数据:
+./test/get_data <ip> <port>
 ```
+##### 2.2 SAVE指令对性能的测试
+###### 测试方案
+将10w条数值作为kv插入主节点后保存快照, 计算快照保存的qps
+```
+启动主节点:
+./kvstore
+
+启动脚本插入数据并记录不同数据规模下SAVE的qps:
+./test/save_qps <ip> <port> <record-count>
+```
+###### 测试结果
+|Data|time|qps|
+|---|---|---|
+|100w|14.4|69471|
+|10w|1.45s|69087|
+|1w|0.16|63797|
+|1k|0.03|32182|
+
 
 #### 3.增量持久化测试
 
+##### 3.1 功能测试
 ##### 测试方案
-将10w条连续数值作为kv插入主节点, 主节点宕机后, 重新启动并加载操作日志, 随后校验一致性
+将10w条数值作为kv插入主节点, 主节点宕机后, 重新启动并加载操作日志, 随后校验一致性
 ```
-cd kvstore/test
-bash run_aof_test.sh
+以AOF持久化模式启动主节点:
+./kvstore
 
+启动脚本插入10w条数据:
+./test/insert_data <ip> <port> <start> <count>
+
+校验数据:
+./test/get_data <ip> <port>
 ```
+##### 3.2 性能测试
+##### 测试方案
+对比echo/AOF开启/关闭状态下的插入qps
+```
+以AOF持久化模式启动主节点:
+./kvstore
+
+使用redis-benchmark进行echo
+redis-benchmark -h <ip> -p <port> -n 100000 -q echo hello
+
+使用redis-benchmark进行插入10w条数据:
+redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -t set
+```
+##### 测试结果
 |method|echo|AOF关闭|AOF开启|
 |---|---|---|---|
-|kvstore|40436|25310|19245|
-|redis|45306|39277|38284|
-
-当接收缓冲区大小设置为1024时,kvstore
+|kvstore|40290|32483|30809|
+|redis|37743|30340|13000|
 
 #### 4.不同内存方案对比
 
@@ -162,100 +187,93 @@ bash run_mem_test.sh
 |删除后重新插入10w条,第n轮|-|16348|16348|-|59748|59800|59748|
 |删除后重新插入10w条,第10轮|8200|16348|16348|9544|59748|59800|59748|
 
-内存池结束状态物理内存没降: jemalloc会主动把空闲物理内存归还给操作系统, 而自定义内存池没有调用madvise主动归还空闲内存, 被分配的内存仍然属于进程地址空间, 留在进程内复用, 因此RSS不会降低
-
-开始状态custom比malloc多: 内存池初始化时, 空闲链表等元数据被分配了额外的物理内存.
-
-峰值状态custom比malloc多: 发现一处内存泄漏问题, 现已修复.
-
-内存稳定性: 首次插入后, VmRSS 稳定, 后续删除、重新插入操作未导致 RSS 继续增长
-
-虚拟内存: 首次插入后, VmSize 稳定, 后续删除、重新插入操作未导致 VmSize 继续增长
-
-内存泄漏情况: 在本次测试的9次删除后重新插入中, 未观察到持续性内存增长, 但仅凭这些指标不能完全排除内存泄漏
-
-
 #### 5.主从同步测试
 
-##### 测试方案
+##### 5.1功能测试
+###### 测试方案
 分两次插入共计10w条连续数据, 首先启动主节点并插入前5w条数据, 从节点连接主节点进行首次同步, 随后向主节点插入后5w条数据(增量同步), 随后向从节点发送GET请求, 校验数据一致性
 ```
-cd kvstore/test
-bash run_ms_sync_test.sh
+启动主节点:
+./kvstore
+
+启动转发程序:
+sudo ./repl_forwarder $(pgrep -n -x kvstore)
+
+启动脚本插入前5w条数据:
+./test/insert_data <ip> <port> 1 50000
+
+启动从节点:
+./kvstore                      #config中ROLE的值修改为SLAVE
+
+启动脚本插入后5w条数据:
+./test/insert_data <ip> <port> 50001 50000
+
+校验数据:
+./test/get_data <ip> <port>
 ```
+
+##### 5.2已有数据同步性能测试
+##### 测试方案
+对比iperf3网络基准, ib_write_bw带宽, 与已有数据实际传输速度
+```
+iperf3 -s           #主节点所在机器运行
+iperf3 -c <ip>      #从节点所在机器运行
+
+```
+##### 测试结果
+|Method|rate|
+|---|---|
+|iperf3|573 MiB/s|
+|sendfile|358.10 MiB/s|
+|rdma|29 MiB/s|
+
+##### 5.3增量同步性能测试
+##### 测试方案
+对比ebpf转发和network转发的qps
+```
+启动主节点:
+./kvstore
+
+启动转发程序:
+sudo ./repl_forwarder $(pgrep -n -x kvstore)
+
+启动从节点:
+./kvstore                      #config中ROLE的值修改为SLAVE
+
+使用redis-benchmark向主节点插入10w条数据:
+redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -t set
+```
+##### 测试结果
+|Method|qps|
+|---|---|
+|ebpf|27496|
+|network|32970|
+
+
 
 #### 6.批量指令/超长指令测试
 
-##### 批量指令-测试方案
-测试程序主线程每批次编码1/10/20/40/80/160条SET命令, 拼入缓冲区一次性send;随后接收并校验本批全部RESP应答, 再发送下一批, 统计QPS(从处理第一批SET命令到收到最后一批RESP应答)
-复用校验程序, 仅用来校验数据一致性, 暂时维持逐条而不是批量发送GET命令
+##### 6.1批量指令-测试方案
+测试插入10w条数据时, 不同batch(1/10/20/40/80/160S)的SET命令qps
 ```
-./test/insert_100k_batch <master-ip> <master-port> <start> <count> <batch-size>
+启动主节点:
+./kvstore
+
+使用redis-benchmark向主节点插入10w条数据:
+redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -p <batch-size> -t set
 ```
 ##### 多命令拼接-测试结果
 |method|1|10|20|40|80|160|
 |---|---|---|---|---|---|---|
-|kvstore|19131|90009|89525|87032|94876|103626|
-|redis|44306|236189|238153|253164|270379|293255|
+|kvstore|32232|258732|462972|819672|1265822|1852487|
+|redis|30340|246305|404858|606060|819672|990196|
 
-当接收缓冲区大小设置为1024时,kvstore的qps维持在3.3w左右, 增大接收缓冲区至8192能够解决这一问题
-
-##### 超长指令-测试方案
+##### 6.2超长指令-测试方案
 构造`*1\r\n$N\r\n[N个X]\r\n`超大单元素 RESP 请求; 按 4096 字节分片发送, 每片休眠 1ms; 最后一片和 EXIST 命令合并一次 send 制造粘包; 阻塞依次读取两行 RESP 响应, 校验两条返回是否匹配预期
 ```
 cd kvstore/test
 bash run_long_command_test.sh
 ```
-
-#### 7.SAVE指令对性能的影响
-
-##### 测试方案
-对比不同数据量下save指令耗时
-##### 测试结果
-|Data|time|qps|
-|---|---|---|
-|100w(内存池)|26.4|37788|
-|100w(malloc)|14.6|68012|
-|10w|1.24s|80364|
-|1w|0.16|61185|
-|1k|0.03|31612|
-
-##### 结果分析
-100w条记录测试性能发生退化, 主要受内存池free策略影响. 当前free策略会从第一个尺寸档开始遍历所有页面寻找指针归属, 因此每次释放都会扫描大量页面(时间复杂度O(N²)), 使用glibc的内存方案时则没有大幅退化, 进一步验证了这一分析.
-1k条记录测试性能低, 推测主要原因是save操作固定开销(文件的打开与关闭, ring初始化等)占比较大无法被充分分摊.
-
-#### 8.主从同步性能的影响
-
-##### 8.1增量数据同步性能测试方案
-对比开启ebpf转发和网络转发情况下插入10w条数据的qps
-
-##### 测试结果
-|Method|qps|
-|---|---|
-|ebpf|14283|
-|network|12318|
-
-##### 结果分析
-100w条记录测试性能发生退化, 主要受内存池free策略影响. 当前free策略会从第一个尺寸档开始遍历所有页面寻找指针归属, 因此每次释放都会扫描大量页面(时间复杂度O(N²)), 使用glibc的内存方案时则没有大幅退化, 进一步验证了这一分析.
-1k条记录测试性能低, 推测主要原因是save操作固定开销(文件的打开与关闭, ring初始化等)占比较大无法被充分分摊.
-
-##### 8.2已有数据(首次)同步性能测试方案
-RDMA、sendfile 的同步速率可通过程序输出的 `FULL_SYNC` 日志对比；网络基准吞吐请单独运行 `iperf3`。
-
-##### 测试结果
-|Method|rate(2.8MB)|rate(14MB)|
-|---|---|---|
-|iperf3|1.12 MiB/s|1.12 MiB/s|
-|sendfile|1.02 MiB/s|1.03 MiB/s|
-|rdma(整块传输)|36 MiB/s|2.53 MiB/s|
-|rdma(分块传输, 1MiB/块)|46.58 MiB/s|43.40 MiB/s|
-
-
-##### 结果分析
-iperf3/sendfile: 文件从 2.8MB 增至 14MB 后速率基本不变(约 1 MiB/s), 说明传统 TCP 路径性能稳定但上限较低
-
-RDMA 整块传输: 小文件可达 36 MiB/s, 但大文件骤降至 2.53 MiB/s, 整块传输存在明显的大数据量性能退化, 推测原因是RDMA一次性处理较大的 MR 时占用更多发送/接收资源，产生拥塞
-
 
 ## 核心功能实现
 

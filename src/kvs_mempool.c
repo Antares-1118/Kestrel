@@ -11,7 +11,7 @@
 #include <jemalloc/jemalloc.h>
 #endif
 
-#define MEM_POOL_SIZE   4096*1024*10
+#define MEM_POOL_SIZE   4096*1024*10*10
 #define PAGE_SIZE       4096
 #define MEM_POOL_PAGE_COUNT (MEM_POOL_SIZE / PAGE_SIZE)
 
