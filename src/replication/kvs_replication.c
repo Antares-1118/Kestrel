@@ -24,9 +24,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define QP_DEPTH 16
-#define CQ_DEPTH 16
-#define RDMA_WRITE_CHUNK_SIZE (1024U * 1024U)
+#define QP_DEPTH 64
+#define CQ_DEPTH 64
+#define RDMA_WRITE_CHUNK_SIZE (64U * 1024U)
 #define RDMA_WRITE_WR_LIST_DEPTH \
 	(QP_DEPTH < CQ_DEPTH ? QP_DEPTH : CQ_DEPTH)
 
@@ -701,7 +701,7 @@ static int rdma_write_snapshot(rdma_conn_t *conn, const char *snapshot,
 			sges[wr_count].lkey = mr->lkey;
 			wrs[wr_count].wr_id = (uintptr_t)(snapshot + offset);
 			wrs[wr_count].opcode = IBV_WR_RDMA_WRITE;
-			wrs[wr_count].send_flags = IBV_SEND_SIGNALED;
+				wrs[wr_count].send_flags = IBV_SEND_SIGNALED;
 			wrs[wr_count].sg_list = &sges[wr_count];
 			wrs[wr_count].num_sge = 1;
 			wrs[wr_count].wr.rdma.remote_addr =
@@ -710,20 +710,20 @@ static int rdma_write_snapshot(rdma_conn_t *conn, const char *snapshot,
 			if (wr_count != 0)
 				wrs[wr_count - 1].next = &wrs[wr_count];
 			offset += length;
-			wr_count++;
-		}
+				wr_count++;
+			}
 
 		post_ret = ibv_post_send(conn->id->qp, &wrs[0], &bad);
-		if (post_ret != 0) {
-			unsigned int posted = 0;
+			if (post_ret != 0) {
+				unsigned int posted = 0;
 
-			while (posted < wr_count && &wrs[posted] != bad)
-				posted++;
-			if (posted != 0)
-				(void)rdma_wait_cq_count(conn->cq, posted);
-			goto cleanup;
-		}
-		if (rdma_wait_cq_count(conn->cq, wr_count) != 0)
+				while (posted < wr_count && &wrs[posted] != bad)
+					posted++;
+				if (posted != 0)
+					(void)rdma_wait_cq_count(conn->cq, posted);
+				goto cleanup;
+			}
+			if (rdma_wait_cq_count(conn->cq, wr_count) != 0)
 			goto cleanup;
 	}
 	ret = 0;
