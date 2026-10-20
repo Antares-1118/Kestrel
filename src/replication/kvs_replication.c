@@ -737,8 +737,10 @@ static int rdma_master_client_session(unsigned short port)
 	int control_listen_fd = -1;
 	int control_fd = -1;
 	struct sockaddr_in control_addr = {0};
+	struct sockaddr_in local_addr = {0};
 	struct sockaddr_in slave_addr = {0};
 	socklen_t slave_addr_len = sizeof(slave_addr);
+	socklen_t local_addr_len = sizeof(local_addr);
 	struct rdma_cm_event *event = NULL;
 	rdma_conn_t conn = {0};
 	struct rdma_conn_param param = {0};
@@ -775,6 +777,9 @@ static int rdma_master_client_session(unsigned short port)
 	    tcp_recv_all(control_fd, &request, sizeof(request)) != 0 ||
 	    request.type != RDMA_SYNC_REQUEST)
 		goto cleanup;
+	if (getsockname(control_fd, (struct sockaddr *)&local_addr,
+	                &local_addr_len) != 0)
+		goto cleanup;
 	close(control_fd);
 	control_fd = -1;
 	close(control_listen_fd);
@@ -784,8 +789,16 @@ static int rdma_master_client_session(unsigned short port)
 	if (conn.ec == NULL ||
 	    rdma_create_id(conn.ec, &conn.id, NULL, RDMA_PS_TCP) != 0)
 		goto cleanup;
+	/* Soft-RoCE 多网卡环境下禁止 CM 自动选择错误的源接口。 */
+	local_addr.sin_port = 0;
+	if (rdma_bind_addr(conn.id, (struct sockaddr *)&local_addr) != 0) {
+		fprintf(stderr, "RDMA CM bind local address %s 失败: %s\n",
+		        inet_ntoa(local_addr.sin_addr), strerror(errno));
+		goto cleanup;
+	}
 	slave_addr.sin_port = htons(port);
-	if (rdma_resolve_addr(conn.id, NULL, (struct sockaddr *)&slave_addr, 3000) != 0 ||
+	if (rdma_resolve_addr(conn.id, (struct sockaddr *)&local_addr,
+	                      (struct sockaddr *)&slave_addr, 3000) != 0 ||
 	    rdma_next_event(&conn, RDMA_CM_EVENT_ADDR_RESOLVED) != 0 ||
 	    rdma_resolve_route(conn.id, 3000) != 0 ||
 	    rdma_next_event(&conn, RDMA_CM_EVENT_ROUTE_RESOLVED) != 0 ||
