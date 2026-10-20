@@ -160,7 +160,7 @@ static int resp_insert(int connfd, recv_buffer_t *buffer, const char *command)
     return 0;
 }
 
-#ifndef INSERT_100K_NO_MAIN
+#ifndef INSERT_DATA_NO_MAIN
 static int resp_echo(int connfd, recv_buffer_t *buffer, const char *payload)
 {
     resp_request_t request = {0};
@@ -219,7 +219,7 @@ static int parse_uint64(const char *text, uint64_t *value)
     return 0;
 }
 
-#ifndef INSERT_100K_NO_MAIN
+#ifndef INSERT_DATA_NO_MAIN
 static int insert_testcase(int connfd, recv_buffer_t *buffer,
                            uint64_t start, uint64_t count)
 {

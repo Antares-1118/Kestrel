@@ -1,5 +1,5 @@
-#define INSERT_100K_NO_MAIN
-#include "insert_100k.c"
+#define INSERT_DATA_NO_MAIN
+#include "insert_data.c"
 
 #define TIME_SUB_US(tv1, tv2) \
     (((tv1).tv_sec - (tv2).tv_sec) * 1000000L + \
@@ -76,6 +76,8 @@ int main(int argc, char *argv[])
 
     printf("records=%" PRIu64 ", save time=%ld us, save_qps=%" PRIu64 "\n",
            record_count, save_time_us, save_qps);
+
+    remove("../kvs_file");
     ret = 0;
 
 out_socket:

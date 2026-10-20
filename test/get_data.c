@@ -176,7 +176,7 @@ static int resp_get(int connfd, recv_buffer_t *buffer,
     return check_get_response(connfd, buffer, expected);
 }
 
-static int get_100k_testcase(int connfd)
+static int get_data_testcase(int connfd)
 {
     char command[32];
     char expected[32];
@@ -236,7 +236,7 @@ int main(int argc, char *argv[])
         return -1;
     }
 
-    ret = get_100k_testcase(connfd);
+    ret = get_data_testcase(connfd);
     close(connfd);
     mem_destroy();
 
