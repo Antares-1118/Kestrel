@@ -27,6 +27,7 @@
 #define QP_DEPTH 256
 #define CQ_DEPTH 256
 #define RDMA_WRITE_CHUNK_SIZE (256U * 1024U)
+#define RDMA_WRITE_SIGNAL_INTERVAL 16U
 #define RDMA_WRITE_WR_LIST_DEPTH \
 	(QP_DEPTH < CQ_DEPTH ? QP_DEPTH : CQ_DEPTH)
 
@@ -674,6 +675,13 @@ static int rdma_write_snapshot(rdma_conn_t *conn, const char *snapshot,
 	                           const rdma_sync_region_t *region)
 {
 	struct ibv_mr *mr = NULL;
+	struct ibv_sge sges[RDMA_WRITE_WR_LIST_DEPTH] = {0};
+	struct ibv_send_wr wrs[RDMA_WRITE_WR_LIST_DEPTH] = {0};
+	unsigned int group_counts[RDMA_WRITE_WR_LIST_DEPTH] = {0};
+	unsigned int group_head = 0, group_tail = 0, group_count = 0;
+	unsigned int slot_tail = 0, outstanding = 0;
+	size_t next_offset = 0;
+	int qp_needs_destroy = 0;
 	int ret = -1;
 
 	if (snapshot_len == 0)
@@ -683,45 +691,74 @@ static int rdma_write_snapshot(rdma_conn_t *conn, const char *snapshot,
 	mr = ibv_reg_mr(conn->pd, (void *)snapshot, snapshot_len, 0);
 	if (mr == NULL)
 		return -1;
-	for (size_t offset = 0; offset < snapshot_len;) {
-		struct ibv_sge sges[RDMA_WRITE_WR_LIST_DEPTH] = {0};
-		struct ibv_send_wr wrs[RDMA_WRITE_WR_LIST_DEPTH] = {0};
-		struct ibv_send_wr *bad = NULL;
-		unsigned int wr_count = 0;
-		int post_ret;
+	while (next_offset < snapshot_len || group_count != 0) {
+		/* 填满可用窗口；每组最后一个 WR 产生一个 CQE。 */
+		while (next_offset < snapshot_len &&
+		       outstanding < RDMA_WRITE_WR_LIST_DEPTH) {
+			struct ibv_send_wr *bad = NULL;
+			unsigned int start = slot_tail;
+			unsigned int wr_count = 0;
 
-		while (wr_count < RDMA_WRITE_WR_LIST_DEPTH &&
-		       offset < snapshot_len) {
-			size_t left = snapshot_len - offset;
-			uint32_t length = left > RDMA_WRITE_CHUNK_SIZE
-				? RDMA_WRITE_CHUNK_SIZE : (uint32_t)left;
+			while (wr_count < RDMA_WRITE_SIGNAL_INTERVAL &&
+			       wr_count < RDMA_WRITE_WR_LIST_DEPTH - outstanding &&
+			       next_offset < snapshot_len) {
+				size_t left = snapshot_len - next_offset;
+				uint32_t length = left > RDMA_WRITE_CHUNK_SIZE
+					? RDMA_WRITE_CHUNK_SIZE : (uint32_t)left;
+				unsigned int slot = (slot_tail + wr_count) %
+					RDMA_WRITE_WR_LIST_DEPTH;
 
-			sges[wr_count].addr = (uintptr_t)(snapshot + offset);
-			sges[wr_count].length = length;
-			sges[wr_count].lkey = mr->lkey;
-			wrs[wr_count].wr_id = (uintptr_t)(snapshot + offset);
-			wrs[wr_count].opcode = IBV_WR_RDMA_WRITE;
-			wrs[wr_count].sg_list = &sges[wr_count];
-			wrs[wr_count].num_sge = 1;
-			wrs[wr_count].wr.rdma.remote_addr =
-				region->remote_addr + offset;
-			wrs[wr_count].wr.rdma.rkey = region->remote_rkey;
-			if (wr_count != 0)
-				wrs[wr_count - 1].next = &wrs[wr_count];
-			offset += length;
-			wr_count++;
+				sges[slot].addr = (uintptr_t)(snapshot + next_offset);
+				sges[slot].length = length;
+				sges[slot].lkey = mr->lkey;
+				wrs[slot] = (struct ibv_send_wr){0};
+				wrs[slot].wr_id = (uintptr_t)(snapshot + next_offset);
+				wrs[slot].opcode = IBV_WR_RDMA_WRITE;
+				wrs[slot].sg_list = &sges[slot];
+				wrs[slot].num_sge = 1;
+				wrs[slot].wr.rdma.remote_addr =
+					region->remote_addr + next_offset;
+				wrs[slot].wr.rdma.rkey = region->remote_rkey;
+				if (wr_count != 0)
+					wrs[(slot_tail + wr_count - 1) %
+						RDMA_WRITE_WR_LIST_DEPTH].next = &wrs[slot];
+				next_offset += length;
+				wr_count++;
+			}
+			wrs[(slot_tail + wr_count - 1) % RDMA_WRITE_WR_LIST_DEPTH]
+				.send_flags = IBV_SEND_SIGNALED;
+			if (ibv_post_send(conn->id->qp, &wrs[start], &bad) != 0) {
+				qp_needs_destroy = 1;
+				goto cleanup;
+			}
+			group_counts[group_tail] = wr_count;
+			group_tail = (group_tail + 1) % RDMA_WRITE_WR_LIST_DEPTH;
+			group_count++;
+			slot_tail = (slot_tail + wr_count) % RDMA_WRITE_WR_LIST_DEPTH;
+			outstanding += wr_count;
 		}
-		/* RC QP 按序完成；等待批次末尾的 CQE 即可确认此前 WR 均已完成。 */
-		wrs[wr_count - 1].send_flags = IBV_SEND_SIGNALED;
 
-		post_ret = ibv_post_send(conn->id->qp, &wrs[0], &bad);
-		if (post_ret != 0)
-			goto cleanup;
-		if (rdma_wait_cq_count(conn->cq, 1) != 0)
-			goto cleanup;
+		if (group_count != 0) {
+			struct ibv_wc wc;
+			int n;
+			do {
+				n = ibv_poll_cq(conn->cq, 1, &wc);
+			} while (n == 0);
+			if (n < 0 || wc.status != IBV_WC_SUCCESS) {
+				qp_needs_destroy = 1;
+				goto cleanup;
+			}
+			/* signal WR 按 RC 顺序完成，释放该组占用的槽位。 */
+			outstanding -= group_counts[group_head];
+			group_head = (group_head + 1) % RDMA_WRITE_WR_LIST_DEPTH;
+			group_count--;
+		}
 	}
 	ret = 0;
 cleanup:
+	/* 提交部分成功时，先销毁 QP，避免注销仍被在途 WR 引用的 MR。 */
+	if (qp_needs_destroy && conn->id->qp != NULL)
+		rdma_destroy_qp(conn->id);
 	ibv_dereg_mr(mr);
 	return ret;
 }
