@@ -162,30 +162,30 @@ redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -t set
 ##### 测试方案
 保持其他参数不变, 对比自定义内存池/libc内存方案/jemalloc在连续插入删除10w条连续数据时, 节点的虚拟内存/物理内存的起始值/峰值/终止值和
 ```
-cd kvstore/test
-bash run_mem_test.sh
+./mem_test $(pgrep -n -x kvstore) <ip> <port> <start> <count>
 ```
 ##### 测试结果
 |custome|Start VmRSS|Peak VmRSS|End VmRSS|Start VmSize|Peak VmSize|End VmSize|
 |---|---|---|---|---|---|---|
-|首次插入10w条|2356|19548|19548|132660|132844|132792|
-|删除后重新插入10w条,第一轮|19548|19548|19548|132792|132844|132792|
-|删除后重新插入10w条,第n轮|19548|19548|19548|132792|132844|132792|
-|删除后重新插入10w条,第10轮|19548|19548|19548|132792|132844|132792|
+|首次插入10w条并删除|1528|11188|2880|65616|65632|65616|
+|删除后重新插入10w条,第2轮|2880|11188|2880|65616|65632|65616|
+|删除后重新插入10w条,第n轮|2880|11188|2880|65616|65632|65616|
+|删除后重新插入10w条,第5轮|2880|11188|2880|65616|65632|65616|
 
 |malloc|Start VmRSS|Peak VmRSS|End VmRSS|Start VmSize|Peak VmSize|End VmSize|
 |---|---|---|---|---|---|---|
-|首次插入10w条|2264|19428|19428|91692|107320|107268|
-|删除后重新插入10w条,第一轮|19428|19428|19428|107268|107320|107268|
-|删除后重新插入10w条,第n轮|19428|19428|19428|107268|107320|107268|
-|删除后重新插入10w条,第10轮|19428|19428|19428|107268|107320|107268|
+|首次插入10w条并删除|1476|10932|8880|9010|98404|96336|
+|删除后重新插入10w条,第2轮|8880|11424|9504|96336|98944|96880|
+|删除后重新插入10w条,第n轮|9504|11424|9504|96880|98944|96880|
+|删除后重新插入10w条,第5轮|9504|11424|9504|96880|98944|96880|
 
 |jemalloc|Start VmRSS|Peak VmRSS|End VmRSS|Start VmSize|Peak VmSize|End VmSize|
 |---|---|---|---|---|---|---|
-|首次插入10w条|5728|16360|16360|8992|50532|59800|59748|
-|删除后重新插入10w条,第一轮|8992|16348|16348|8148|59748|59800|59748|
-|删除后重新插入10w条,第n轮|-|16348|16348|-|59748|59800|59748|
-|删除后重新插入10w条,第10轮|8200|16348|16348|9544|59748|59800|59748|
+|首次插入10w条并删除|4716|15052|10056|44844|54076|54060|
+|删除后重新插入10w条,第2轮|10056|15492|9140|54060|54076|58156|
+|删除后重新插入10w条,第3轮|9140|15248|9880|58156|58172|58156|
+|删除后重新插入10w条,第4轮|9880|14522|8796|58156|58172|58156|
+|删除后重新插入10w条,第5轮|8796|14522|8444|58156|58172|58156|
 
 #### 5.主从同步测试
 
@@ -226,7 +226,7 @@ iperf3 -c <ip>                          #从节点所在机器运行
 |---|---|
 |iperf3|573 MiB/s|
 |sendfile|358.10 MiB/s|
-|rdma|101 MiB/s|
+|rdma|188 MiB/s|
 
 ##### 5.3增量同步性能测试
 ##### 测试方案
@@ -281,169 +281,173 @@ bash run_long_command_test.sh
 <details>
 <summary>存储引擎的实现</summary>
 
-**功能解决的问题:** 解决最基础的kv数据操作问题
+**功能解决的问题:** 提供 KV 数据的写入、查询、修改、删除和存在性检查，并允许按配置切换底层数据结构。
 
-**功能入口:** 由kvs_filter_protocol()调用的kvs_engine_opnd()
+**功能入口:** `init_kvengine()` 根据 `config/config.ini` 中的 `ENGINE` 初始化 `ARRAY`、`RBTREE`、`HASH` 或 `SKIPTABLE`；`kvs_filter_protocol()` 根据当前引擎分发 `SET/GET/MOD/DEL/EXIST/SAVE`。
 
-**输入数据:** 用户输入数据, 全局引擎数据结构
+**核心步骤:** 网络层识别并缓存命令类型，协议层检查参数数量，再调用当前引擎对应的操作函数。服务退出时由 `dest_kvengine()` 销毁引擎并释放资源。
 
-**核心步骤:** 见各引擎实现
-
-**关键代码:** `kvsotre/src/kvengine`
+**关键代码:** `src/kvstore.c`、`src/kvengine/`
 
 </details>
 
 <details>
 <summary>全量持久化的实现</summary>
 
-**功能解决的问题:** 解决内存数据掉电丢失、日志重放慢的问题
+**功能解决的问题:** 将当前内存数据保存为二进制快照，并在下次启动时恢复。
 
-**功能入口:** 配置文件选择RDB持久化模式时:
+**功能入口:** 配置 `PERSISTENCE_MODE = RDB` 时：
 
-1. 数据保存:由SAVE操作触发kvs_engine_save()
-2. 数据加载:调用链init_kvengine()->kvs_engine_create()->kvs_engine_load()
-
-**输入数据:** 持久化文件路径, 全局引擎数据结构
+1. `SAVE` 命令调用当前引擎的 `kvs_*_save()`。
+2. 启动时 `init_kvengine()` 调用当前引擎的 `kvs_*_create()`，文件存在时继续调用 `kvs_*_load()`。
 
 **核心步骤:**
 
-1. **数据保存:** 打开持久化文件->创建io_uring的SQ和CQ->遍历内存引擎数据结构逐条处理数据->对每条KV数据构造rdb_write_req_t结构体(二进制数据部分=keylen,key,vallen,value,crc32,逗号为结构性说明,实际不保存)->将结构体中的二进制数据提交到写请求->累计多个写请求提交一次
+1. **保存快照:** 以截断方式打开快照文件，初始化 `io_uring`，遍历当前引擎的数据并构造 `key_len + key + value_len + value` 记录，按队列深度批量提交异步写请求，完成后执行 `fsync()`。
 
-2. **数据加载:** 打开持久化文件并记录文件长度->使用mmap(只读)映射磁盘文件内容到进程虚拟内存, 并返回指针->循环读二进制文件,加载kv数据并校验crc32
+2. **校验模式:** `CHECK_MODE = single` 时每条记录末尾保存一个 CRC32；`CHECK_MODE = all` 时不保存逐条 CRC，而是在文件末尾保存整个数据区的 CRC32。
 
-**关键代码:** `kvsotre/src/kvs_engine_rdb_save`, `kvsotre/src/kvs_engine_rdb_load`
+3. **加载快照:** 使用只读 `mmap()` 映射快照，按记录边界解析并校验 CRC32，再写入所选存储引擎；格式错误或校验失败时返回错误。
+
+**关键代码:** `src/persist/kvs_pers.c`、`src/kvengine/kvs_array.c`、`src/kvengine/kvs_rbtree.c`、`src/kvengine/kvs_hash.c`、`src/kvengine/kvs_skiptable.c`
 
 </details>
 
 <details>
 <summary>增量持久化的实现</summary>
 
-**功能解决的问题:** 不用每次全量备份, 弥补全量快照两次快照间丢数据的缺陷
+**功能解决的问题:** 将成功的写命令持续追加到 WAL，启动时通过重放命令恢复数据。
 
-**功能入口:** 配置文件选择AOF持久化模式时:
-
-1. 操作保存:kvstore.c: persist_request()
-2. 数据加载:调用链init_kvengine()->kvs_engine_create()->kvs_engine_load()
-
-**输入数据:** 持久化文件路径, 全局引擎数据结构
+**功能入口:** 配置 `PERSISTENCE_MODE = AOF` 时，`init_kvengine()` 加载并重放日志，然后调用 `wal_init()` 启动后台刷盘线程。
 
 **核心步骤:**
 
-1. **数据保存:** kvs_filter_protocol()过滤到写操作时, 如果操作成功执行->persist_request()将RESP编码后的命令写入缓冲区->wal_write()读取,并落盘命令
+1. **追加日志:** `SET/MOD/DEL` 执行成功后调用 `persist_request()`。网络请求优先复用接收缓冲区中的原始 RESP；没有原始字节流时，使用 `resp_encode_stream()` 重新编码。
 
-2. **数据加载:** kvs_engine_load()->engine_replay_log()->mmap()将日志文件映射到进程虚拟内存->循环读取文件.解码并重放日志命令
+2. **记录格式:** 每条 WAL 记录由完整 RESP 命令和该命令的 CRC32 组成。
 
-**关键代码:** `kvsotre/src/kvs_engine_aof_save`, `kvsotre/src/kvs_engine_aof_load/`
+3. **批量刷盘:** `wal_write()` 将记录加入内存批次；达到 128 条或等待约 10 ms 后，后台线程使用 `pwrite()` 写入。服务销毁 WAL 时会刷出剩余数据并执行 `fsync()`。
+
+4. **日志重放:** 各引擎使用只读 `mmap()` 遍历 WAL，逐条解析 RESP、校验 CRC32，并重放写命令。
+
+**关键代码:** `src/kvstore.c`、`src/kvs_wal.c`、`src/kvengine/`
 
 </details>
 
 <details>
 <summary>内存池的实现</summary>
 
-**功能解决的问题:** 频繁 malloc/free 的系统调用开销; 避免内存泄漏风险
+**功能解决的问题:** 复用固定大小页面和对象块，减少业务对象频繁分配、释放带来的开销。
 
-**功能入口:** mem_init()初始化内存池 mem_init()销毁内存池 mem_alloc()分配内存 mem_free()释放内存
+**功能入口:** `mem_init()` 初始化，`mem_destroy()` 销毁，`mem_alloc()/mem_calloc()/mem_realloc()/mem_free()` 提供统一分配接口。编译时可通过 `MEMORY=custom|system|jemalloc` 选择后端。
 
-**核心结构:**
+**自定义后端核心结构:**
 
-**多级分配:**
+1. 启动时通过 `aligned_alloc()` 保留约 400 MiB、按 4 KiB 对齐的底层地址空间，并由有序空闲链表管理连续区间。
 
-- **小对象(<=4096B):** 首次分配时, 根据申请大小归入 16B～4096B 共 9 个规格之一, 并从底层内存池申请一个 4096B Page；Page 按对应规格划分为若干等大小 block, 页内通过空闲链表管理 block. 相同规格的小对象优先从该规格已有且存在空闲 block 的 Page 中分配; 当已有 Page 均满时创建新 Page; 当某 Page 中所有 block 均被释放时.将整个 Page 回收到底层空闲链表。
+2. **小对象（不超过 4096 B）:** 向上归入 16、32、64、128、256、512、1024、2048、4096 B 九种规格。每个 4 KiB Page 按规格切分为 block，并通过页内空闲链表复用。
 
-- **大对象(>4096B):** 将申请大小向上对齐到 4096B 的整数倍, 直接从底层内存池分配连续空间, 并通过大块链表 large_list 记录该大对象的地址和实际分配大小; 释放时根据该记录将整块空间归还到底层空闲链表.
+3. **大对象（超过 4096 B）:** 将大小向上对齐到 4 KiB，从底层空闲链表取得连续空间，并在 `large_list` 中记录地址和实际容量。
 
-**关键代码:** `kvsotre/src/kvs_mempool.c`
+4. Page 完全空闲或大对象释放后，空间会合并回底层空闲链表，并通过 `madvise(MADV_DONTNEED)` 归还对应物理页，同时保留虚拟地址供后续复用。
+
+5. 自定义后端使用互斥锁保护分配器状态；`mem_realloc()` 在规格不变时直接复用，否则分配新空间、复制数据并释放旧空间。
+
+**关键代码:** `src/kvs_mempool.c`
 
 </details>
 
 <details>
 <summary>RESP2协议的实现</summary>
 
-**功能解决的问题:** 解决了TCP字节流没有消息边界的问题, 二进制安全(按给定长度读取原始字节,只对 " 转义), 支持批量指令
+**功能解决的问题:** 使用 RESP2 数组和 Bulk String 为 TCP 字节流提供明确的命令边界，并支持半包、粘包和批量命令。
 
 **核心逻辑:**
 
 |请求|请求结构体|实际内容|请求字节流|
 |---|---|---|---|
-|SET "key" "value"|typedef struct resp_request {<br> int argc;                 //参数量<br> char **argv;              //指向参数内容的指针<br>size_t *argv_len;         //参数长度<br> } resp_request_t;           //请求结构体<br> |argc = 3 <br>argv = ["SET", "key", "value"] <br>argv_len = {3, 3, 5}<br>|*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n
+|SET "key" "value"|`resp_request_t`：`argc`、`argv`、`argv_len`、原始 RESP 位置和命令编号|`argc = 3`，`argv = ["SET", "key", "value"]`，`argv_len = {3, 3, 5}`|`*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n`|
 
-- `resp_encode_request()`:将用户输入命令解析为请求结构体
-- `resp_encode_stream()`:将请求结构体编码为RESP2协议格式的字节流
-- `resp_decode_request()`:将字节流解析为请求结构体
+- `resp_encode_request()`：解析客户端文本命令，支持带空格的双引号参数和 `\"` 转义。
+- `resp_encode_stream()`：将请求结构体编码为 RESP2 字节流。
+- `resp_decode_request_inplace_cached()`：按 RESP 长度字段原地解析网络缓冲区。最多 8 个参数时复用连接内缓存，更多参数时动态分配参数索引。
+- 服务端限制为最多 1024 个参数、单个 Bulk String 最大 1 MiB、单条 RESP 消息最大 4 MiB。
 
-**关键代码:** `kvsotre/src/RESP2/kvs_resp.c`
+**关键代码:** `src/RESP2/kvs_resp.c`、`src/RESP2/kvs_resp.h`
 
 </details>
 
 <details>
 <summary>批量指令多指令识别的实现</summary>
 
-**功能解决的问题:** 单指令并发时, 网络层多次执行send()触发系统调用, cpu频繁切换开销大, 因而实现支持多指令拼接一次性发送和接收
+**功能解决的问题:** 正确处理一次 `recv()` 中的多条命令以及跨多次 `recv()` 的长命令，并合并当前接收批次的响应发送。
 
 **核心步骤:**
 
-1. **客户端实现多指令拼接:** 为了让输入更加直观, 客户端要求逐行输入命令, 输入空行+回车时, 逐行编码用户命令为resp2格式命令并拼接至发送缓冲区, 随后执行一次send.
+1. **客户端拼接:** `kvs_client` 逐行读取命令，遇到空行后将多条命令分别编码为 RESP2，并拼接后发送。
 
-2. **服务端实现多指令帧分隔:** 服务端server_reader()协程循环将对应fd的数据recv到buf1, 随后执行recv_buf_append()扩容函数动态扩容buf2, 并将buf1复制到buf2尾部, 当buf2长度不为0时(存在命令), 循环执行resp_decode_request()解码buf中的命令并返回命令完整度, 解码到完整命令则消费该命令, 消费缓冲区并执行下一轮解码, 解码到不完整命令则退出到上层循环继续接收命令.(命令执行速度瓶颈在resp_decode_request()解码命令)
+2. **接收缓冲区:** `server_reader()` 先为动态接收缓冲区预留空间，再直接将 `recv()` 数据写到尾部；空间不足时按倍数扩容，已消费的前缀可先通过 `memmove()` 回收。
 
-**关键代码:** `kvsotre/src/network/kvs_ntyco.c`, `kvsotre/src/RESP2/kvs_resp.c`
+3. **循环解帧:** 原地解析器返回 `RESP_COMPLETE` 时执行并消费一条命令，然后继续解析剩余数据；返回 `RESP_INCOMPLETE` 时保留数据等待下一次接收；返回 `RESP_INVALID` 时返回协议错误并关闭连接。
+
+4. **合并响应:** 当前接收批次内产生的普通客户端响应先追加到响应缓冲区，命令处理完成后通过 `send_all()` 一次性发送。复制连接只负责单向回放，不返回命令响应。
+
+**关键代码:** `src/network/kvs_ntyco.c`、`src/RESP2/kvs_resp.c`
 
 </details>
 
 <details>
 <summary>主从同步->首次同步的实现</summary>
 
-**功能解决的问题:** 解决从节点首次连接主节点时的数据同步问题, 从节点通过CM与主节点连接,并用 RDMA Read 拉取主库内存里的全量数据,CPU 不参与数据拷贝
+**功能解决的问题:** 从节点首次连接主节点时，先获取当前全量快照，再进入增量命令同步阶段。
 
-**功能入口:** m_sync_server(), s_sync_server()
+**功能入口:** `kvs_replication_start()` 在独立 pthread 中根据 `FULL_SYNC_MODE` 选择 `RDMA` 或 `SENDFILE`，避免阻塞 NtyCo 调度线程。
 
-**核心步骤:**
+**公共流程:** 主节点通过 `kvs_rdma_rdb_create()` 从当前引擎生成内存快照；从节点接收后调用 `kvs_rdma_rdb_load()` 解析到当前引擎。增量转发在生成快照前启动捕获，并在从节点确认快照加载完成后切换到实时发送。
 
-**首次同步逻辑:** 主节点启动客户端服务协程后, rdma线程在同步端口监听, rdma线程会开启主节点的同步服务m_sync_server()并等待从节点链接, 从节点启动 s_sync_server()服务与主节点链接, 主节点生成二进制快照并注册内存区域, 从节点rdma read完成同步.
+**RDMA 模式:**
 
-**m_sync_server()的rdma逻辑:**
+1. 从节点先通过 TCP 控制连接发送同步请求；随后从节点监听 RDMA CM 连接，主节点建立 4 条 RC QP。
+2. 主节点生成快照；从节点分配并注册接收缓冲区，将远端地址和 rkey 发给主节点。
+3. 主节点把快照分为 4 段，由 4 个工作线程使用 `IBV_WR_RDMA_WRITE` 并行写入从节点内存。每个 WR 最大 64 KiB，并按组产生完成事件。
+4. 主节点发送完成消息，从节点解析快照并返回 ACK；收到 ACK 后才进入实时增量转发。
 
-1. **等待连接事件:** 通过rdma_create_event_channel()建立连接管理事件通道->rdma_create_id()绑定监听fd->rdma_bind_addr()绑定地址->rdma_listen()启动监听->rdma_get_cm_event()阻塞等待来自从节点的连接事件->
+**SENDFILE 模式:**
 
-2. **事件到达:** rdma_setup_qp()创建PD保护域,创建完成队列CQ,绑定队列对(SQ,RQ)
+1. 主节点监听同步端口并接受从节点 TCP 连接，生成内存快照后写入匿名临时文件。
+2. 主节点先发送快照长度，再用 `sendfile()` 将临时文件传输到从节点。
+3. 从节点接收快照、解析到当前引擎并返回 ACK；主节点收到 ACK 后进入实时增量转发。
 
-3. **生成快照:** kvs_rdma_rdb_create()生成kv数据快照并使用ibv_reg_mr()注册内存区域, 填充快照信息(remote_addr/rkey/data_len), 提前提交接收从节点对快照的ACK的请求
-
-4. **建立连接:** rdma_accept()接收来自从节点的connect, 发送应答报文顺带返回快照元数据
-
-5. **等待同步成功:** rdma_wait_cq()
-
-**s_sync_server()的rdma逻辑:**
-
-1. **主动连接:** rdma_create_event_channel()->rdma_create_id()->rdma_setup_qp()->rdma_connect()
-
-2. **获取快照:** 客户端收到后主节点的应答报文后, 解析其捎带的param, 获取remote_addr/rkey/data_len, 包装读请求后, ibv_post_send()发送请求,rdma_wait_cq()等待读请求完成
-
-3. **解析快照:** kvs_rdma_rdb_load()
-
-**关键代码:** `kvsotre/src/network/kvs_ntyco.c`, `kvsotre/src/kvs_sync.c`
+**关键代码:** `src/replication/kvs_replication.c`、`src/kvs_sync.c`
 
 </details>
 
 <details>
 <summary>主从同步->增量同步的实现</summary>
 
-**功能解决的问题:** eBPF 用来捕获主库新增写操作,数据库源代码改动小, 低延迟拿到增量数据
+**功能解决的问题:** 在全量快照生成和传输期间缓存后续写命令，并在快照加载完成后按序发送到从节点。
 
-**功能入口:** m_sync_server(), replication_server()
+**功能入口:** `start_repl_forwarder()` 根据 `REPLICATION_MODE` 选择 `EBPF` 或 `NETWORK`；从节点由 `replication_server()` 在同步端口接收并单向回放 RESP 命令。
 
-**核心步骤:**
+**公共行为:**
 
-**整体逻辑:** 独立 `repl_forwarder` 转发进程加载 eBPF 并挂载主进程的成功写通知点。首次同步开始后捕获原始 RESP，RDMA 快照完成前缓存，完成后通过 TCP 转发给从节点的 `replication_server()` 增量服务。
+1. 从节点拒绝普通客户端的写命令，只允许 `GET/EXIST`；复制连接可以执行写命令，且不会再次触发复制，避免形成循环。
+2. 主节点在生成首次同步快照前连接增量通道。快照加载完成并收到 ACK 后，先发送同步期间缓存的命令，再实时转发新命令。
+3. 增量通道断开时会通知首次同步线程结束当前会话并清理队列。
 
-**主节点的ebpf逻辑:**
+**EBPF 模式:**
 
-1. **成功后通知:** 网络层保留当前命令的原始 RESP；`SET/MOD/DEL` 执行并持久化成功、返回 `+OK` 后调用 `kvs_repl_commit_raw(resp, len)`。从节点回放连接不会触发通知，避免复制循环。
+1. 独立 `repl_forwarder` 加载 BPF 程序，并在 kvstore 的 `kvs_repl_commit_raw()` 上挂载 uprobe。主进程通过 Unix socket 发送从节点地址及 `TARGET/LIVE` 控制消息。
+2. 普通客户端的 `SET/MOD/DEL` 执行成功且返回 `+OK` 后，网络层使用保留的原始 RESP 调用 `kvs_repl_commit_raw()`；复制连接不会触发该通知。
+3. BPF 事件根据长度使用 256 B、1 KiB、4 KiB 或 128 KiB 分块，单条命令最大 4 MiB。转发进程校验序号和偏移、重组完整 RESP，并通过 TCP 发送；ring buffer 丢失或读取失败时终止当前会话，避免发送残缺命令。
+4. 收到 `LIVE` 后，`repl_forwarder` 先发送首次同步期间缓存的 FIFO，再批量发送实时事件。
 
-2. **eBPF 分块捕获:** uprobe 挂载到 `kvs_repl_commit_raw()`，普通命令按长度使用 256 B、1 KiB 或 4 KiB 事件，较大的原始 RESP 按 128 KiB 分块，最大支持 4 MiB。每块携带命令序号、总长度和偏移；ring buffer 满或读取失败时转发进程停止当前复制会话，避免静默发送残缺命令。大块路径使用最多 32 次 tail call，每次程序只处理一块，避免 Linux 5.15 verifier 展开循环状态。
+**NETWORK 模式:**
 
-3. **转发进程重组转发:** `repl_forwarder` 校验序号和连续偏移后重组完整 RESP。收到主进程的 `TARGET` 控制消息才开启捕获；收到 RDMA ACK 对应的 `LIVE` 消息后先清空同步期间 FIFO，再实时发送后续命令。主进程不加载 libbpf、不查询 BPF map，也不为 EBPF 模式重新编码或逐条发送 IPC。
+1. 不需要启动外部 `repl_forwarder`。主进程直接连接从节点的增量同步端口，并启用应用层捕获。
+2. `execute_request()` 执行前，`repl_capture_request()` 识别 `SET/MOD/DEL`，将请求重新编码为 RESP 并加入内存队列。
+3. 首次同步收到 ACK 后，主节点从队列取出命令并通过 TCP 顺序发送；连接存活期间继续实时转发。
 
-**关键代码:** `kvsotre/src/network/kvs_ntyco.c`, `kvsotre/src/kvs_sync.c`
+**关键代码:** `src/network/kvs_ntyco.c`、`src/replication/kvs_replication.c`、`src/ebpf/repl_bpf.c`、`src/ebpf/repl_forwarder.c`
 
 </details>
