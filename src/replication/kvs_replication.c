@@ -24,10 +24,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define QP_DEPTH 256
-#define CQ_DEPTH 256
-#define RDMA_WRITE_CHUNK_SIZE (256U * 1024U)
-#define RDMA_WRITE_SIGNAL_INTERVAL 16U
+#define RDMA_DATA_QP_COUNT 4
+#define QP_DEPTH 128
+#define CQ_DEPTH 128
+#define RDMA_WRITE_CHUNK_SIZE (64U * 1024U)
+#define RDMA_WRITE_SIGNAL_INTERVAL 32U
 #define RDMA_WRITE_WR_LIST_DEPTH \
 	(QP_DEPTH < CQ_DEPTH ? QP_DEPTH : CQ_DEPTH)
 
@@ -116,6 +117,7 @@ typedef struct {
 	struct rdma_cm_id *id;			// 连接管理器标识
 	struct ibv_pd *pd;				// 保护域
 	struct ibv_cq *cq;				// 完成队列
+	int owns_pd;
 } rdma_conn_t;
 
 
@@ -126,16 +128,20 @@ static int rdma_setup_qp(rdma_conn_t *conn)//为连接管理器分配保护域,�
 	if (conn == NULL || conn->id == NULL || conn->id->verbs == NULL)
 		return -1;
 
-	conn->pd = ibv_alloc_pd(conn->id->verbs);//1.分配保护域,返回pd句柄
 	if (conn->pd == NULL) {
-		perror("ibv_alloc_pd");
-		return -1;
+		conn->pd = ibv_alloc_pd(conn->id->verbs);//1.分配保护域,返回pd句柄
+		if (conn->pd == NULL) {
+			perror("ibv_alloc_pd");
+			return -1;
+		}
+		conn->owns_pd = 1;
 	}
 
 	conn->cq = ibv_create_cq(conn->id->verbs, CQ_DEPTH, NULL, NULL, 0);//2.为连接管理器创建任务完成队列cq
 	if (conn->cq == NULL) {
 		perror("ibv_create_cq");
-		ibv_dealloc_pd(conn->pd);
+		if (conn->owns_pd)
+			ibv_dealloc_pd(conn->pd);
 		conn->pd = NULL;
 		return -1;
 	}
@@ -153,7 +159,8 @@ static int rdma_setup_qp(rdma_conn_t *conn)//为连接管理器分配保护域,�
 	if (rdma_create_qp(conn->id, conn->pd, &attr) != 0) {//4.根据attr为conn新建qp
 		perror("rdma_create_qp");
 		ibv_destroy_cq(conn->cq);
-		ibv_dealloc_pd(conn->pd);
+		if (conn->owns_pd)
+			ibv_dealloc_pd(conn->pd);
 		conn->cq = NULL;
 		conn->pd = NULL;
 		return -1;
@@ -176,7 +183,7 @@ static void rdma_conn_cleanup(rdma_conn_t *conn)//销毁qp,cq,pd,ec
 		ibv_destroy_cq(conn->cq);
 		conn->cq = NULL;
 	}
-	if (conn->pd != NULL) {
+	if (conn->pd != NULL && conn->owns_pd) {
 		ibv_dealloc_pd(conn->pd);
 		conn->pd = NULL;
 	}
@@ -670,30 +677,29 @@ static int rdma_create_snapshot(char **snapshot, size_t *snapshot_len)
 		: kvs_rdma_rdb_create(inst, snapshot, snapshot_len);
 }
 
-static int rdma_write_snapshot(rdma_conn_t *conn, const char *snapshot,
-	                           size_t snapshot_len,
-	                           const rdma_sync_region_t *region)
+static int rdma_write_segment(rdma_conn_t *conn, const struct ibv_mr *mr,
+	                          const char *snapshot, size_t segment_offset,
+	                          size_t segment_len, uint64_t remote_addr,
+	                          uint32_t remote_rkey)
 {
-	struct ibv_mr *mr = NULL;
 	struct ibv_sge sges[RDMA_WRITE_WR_LIST_DEPTH] = {0};
 	struct ibv_send_wr wrs[RDMA_WRITE_WR_LIST_DEPTH] = {0};
 	unsigned int group_counts[RDMA_WRITE_WR_LIST_DEPTH] = {0};
 	unsigned int group_head = 0, group_tail = 0, group_count = 0;
 	unsigned int slot_tail = 0, outstanding = 0;
-	size_t next_offset = 0;
+	size_t next_offset = segment_offset;
+	size_t segment_end = segment_offset + segment_len;
 	int qp_needs_destroy = 0;
 	int ret = -1;
 
-	if (snapshot_len == 0)
+	if (segment_len == 0)
 		return 0;
-	if (conn == NULL || snapshot == NULL || region == NULL)
+	if (conn == NULL || mr == NULL || snapshot == NULL ||
+	    segment_offset > SIZE_MAX - segment_len)
 		return -1;
-	mr = ibv_reg_mr(conn->pd, (void *)snapshot, snapshot_len, 0);
-	if (mr == NULL)
-		return -1;
-	while (next_offset < snapshot_len || group_count != 0) {
+	while (next_offset < segment_end || group_count != 0) {
 		/* 填满可用窗口；每组最后一个 WR 产生一个 CQE。 */
-		while (next_offset < snapshot_len &&
+		while (next_offset < segment_end &&
 		       outstanding < RDMA_WRITE_WR_LIST_DEPTH) {
 			struct ibv_send_wr *bad = NULL;
 			unsigned int start = slot_tail;
@@ -701,8 +707,8 @@ static int rdma_write_snapshot(rdma_conn_t *conn, const char *snapshot,
 
 			while (wr_count < RDMA_WRITE_SIGNAL_INTERVAL &&
 			       wr_count < RDMA_WRITE_WR_LIST_DEPTH - outstanding &&
-			       next_offset < snapshot_len) {
-				size_t left = snapshot_len - next_offset;
+			       next_offset < segment_end) {
+				size_t left = segment_end - next_offset;
 				uint32_t length = left > RDMA_WRITE_CHUNK_SIZE
 					? RDMA_WRITE_CHUNK_SIZE : (uint32_t)left;
 				unsigned int slot = (slot_tail + wr_count) %
@@ -716,9 +722,8 @@ static int rdma_write_snapshot(rdma_conn_t *conn, const char *snapshot,
 				wrs[slot].opcode = IBV_WR_RDMA_WRITE;
 				wrs[slot].sg_list = &sges[slot];
 				wrs[slot].num_sge = 1;
-				wrs[slot].wr.rdma.remote_addr =
-					region->remote_addr + next_offset;
-				wrs[slot].wr.rdma.rkey = region->remote_rkey;
+				wrs[slot].wr.rdma.remote_addr = remote_addr + next_offset;
+				wrs[slot].wr.rdma.rkey = remote_rkey;
 				if (wr_count != 0)
 					wrs[(slot_tail + wr_count - 1) %
 						RDMA_WRITE_WR_LIST_DEPTH].next = &wrs[slot];
@@ -759,6 +764,76 @@ cleanup:
 	/* 提交部分成功时，先销毁 QP，避免注销仍被在途 WR 引用的 MR。 */
 	if (qp_needs_destroy && conn->id->qp != NULL)
 		rdma_destroy_qp(conn->id);
+	return ret;
+}
+
+typedef struct {
+	rdma_conn_t *conn;
+	const struct ibv_mr *mr;
+	const char *snapshot;
+	size_t offset;
+	size_t length;
+	uint64_t remote_addr;
+	uint32_t remote_rkey;
+	int result;
+} rdma_write_task_t;
+
+static void *rdma_write_worker(void *arg)
+{
+	rdma_write_task_t *task = arg;
+
+	task->result = rdma_write_segment(task->conn, task->mr, task->snapshot,
+	                                  task->offset, task->length,
+	                                  task->remote_addr,
+	                                  task->remote_rkey);
+	return NULL;
+}
+
+static int rdma_write_snapshot(rdma_conn_t conns[RDMA_DATA_QP_COUNT],
+	                           const char *snapshot, size_t snapshot_len,
+	                           const rdma_sync_region_t *region)
+{
+	struct ibv_mr *mr;
+	rdma_write_task_t tasks[RDMA_DATA_QP_COUNT] = {0};
+	pthread_t workers[RDMA_DATA_QP_COUNT];
+	unsigned int started = 0;
+	size_t segment_size;
+	int ret = -1;
+
+	if (snapshot_len == 0)
+		return 0;
+	if (snapshot == NULL || region == NULL || conns[0].pd == NULL)
+		return -1;
+	mr = ibv_reg_mr(conns[0].pd, (void *)snapshot, snapshot_len, 0);
+	if (mr == NULL)
+		return -1;
+	segment_size = (snapshot_len + RDMA_DATA_QP_COUNT - 1) /
+		RDMA_DATA_QP_COUNT;
+	for (unsigned int i = 0; i < RDMA_DATA_QP_COUNT; ++i) {
+		size_t offset = i * segment_size;
+		size_t length = offset < snapshot_len ? snapshot_len - offset : 0;
+
+		if (length > segment_size)
+			length = segment_size;
+		tasks[i] = (rdma_write_task_t){
+			.conn = &conns[i], .mr = mr, .snapshot = snapshot,
+			.offset = offset, .length = length,
+			.remote_addr = region->remote_addr,
+			.remote_rkey = region->remote_rkey, .result = -1
+		};
+		if (pthread_create(&workers[i], NULL, rdma_write_worker,
+		                   &tasks[i]) != 0)
+			break;
+		started++;
+	}
+	for (unsigned int i = 0; i < started; ++i)
+		pthread_join(workers[i], NULL);
+	if (started == RDMA_DATA_QP_COUNT) {
+		ret = 0;
+		for (unsigned int i = 0; i < RDMA_DATA_QP_COUNT; ++i)
+			if (tasks[i].result != 0)
+				ret = -1;
+	}
 	ibv_dereg_mr(mr);
 	return ret;
 }
@@ -773,7 +848,7 @@ static int rdma_master_client_session(unsigned short port)
 	socklen_t slave_addr_len = sizeof(slave_addr);
 	socklen_t local_addr_len = sizeof(local_addr);
 	struct rdma_cm_event *event = NULL;
-	rdma_conn_t conn = {0};
+	rdma_conn_t conns[RDMA_DATA_QP_COUNT] = {0};
 	struct rdma_conn_param param = {0};
 	rdma_sync_request_t request = {0};
 	rdma_sync_metadata_t metadata = {0};
@@ -816,35 +891,34 @@ static int rdma_master_client_session(unsigned short port)
 	close(control_listen_fd);
 	control_listen_fd = -1;
 
-	conn.ec = rdma_create_event_channel();
-	if (conn.ec == NULL ||
-	    rdma_create_id(conn.ec, &conn.id, NULL, RDMA_PS_TCP) != 0)
-		goto cleanup;
-	/* Soft-RoCE 多网卡环境下禁止 CM 自动选择错误的源接口。 */
-	local_addr.sin_port = 0;
-	if (rdma_bind_addr(conn.id, (struct sockaddr *)&local_addr) != 0) {
-		fprintf(stderr, "RDMA CM bind local address %s 失败: %s\n",
-		        inet_ntoa(local_addr.sin_addr), strerror(errno));
-		goto cleanup;
-	}
 	slave_addr.sin_port = htons(port);
-	if (rdma_resolve_addr(conn.id, (struct sockaddr *)&local_addr,
-	                      (struct sockaddr *)&slave_addr, 3000) != 0 ||
-	    rdma_next_event(&conn, RDMA_CM_EVENT_ADDR_RESOLVED) != 0 ||
-	    rdma_resolve_route(conn.id, 3000) != 0 ||
-	    rdma_next_event(&conn, RDMA_CM_EVENT_ROUTE_RESOLVED) != 0 ||
-	    rdma_setup_qp(&conn) != 0)
-		goto cleanup;
+	local_addr.sin_port = 0;
 	param.initiator_depth = 1;
 	param.responder_resources = 1;
 	param.retry_count = 7;
 	param.rnr_retry_count = 7;
-	if (rdma_connect(conn.id, &param) != 0 ||
-	    rdma_get_cm_event(conn.ec, &event) != 0 ||
-	    event->event != RDMA_CM_EVENT_ESTABLISHED)
-		goto cleanup;
-	rdma_ack_cm_event(event);
-	event = NULL;
+	for (unsigned int i = 0; i < RDMA_DATA_QP_COUNT; ++i) {
+		conns[i].ec = rdma_create_event_channel();
+		if (conns[i].ec == NULL ||
+		    rdma_create_id(conns[i].ec, &conns[i].id, NULL, RDMA_PS_TCP) != 0 ||
+		    rdma_bind_addr(conns[i].id, (struct sockaddr *)&local_addr) != 0 ||
+		    rdma_resolve_addr(conns[i].id, (struct sockaddr *)&local_addr,
+		                      (struct sockaddr *)&slave_addr, 3000) != 0 ||
+		    rdma_next_event(&conns[i], RDMA_CM_EVENT_ADDR_RESOLVED) != 0 ||
+		    rdma_resolve_route(conns[i].id, 3000) != 0 ||
+		    rdma_next_event(&conns[i], RDMA_CM_EVENT_ROUTE_RESOLVED) != 0)
+			goto cleanup;
+		if (i != 0)
+			conns[i].pd = conns[0].pd;
+		if (rdma_setup_qp(&conns[i]) != 0 ||
+		    rdma_connect(conns[i].id, &param) != 0 ||
+		    rdma_get_cm_event(conns[i].ec, &event) != 0 ||
+		    event->event != RDMA_CM_EVENT_ESTABLISHED)
+			goto cleanup;
+		rdma_ack_cm_event(event);
+		event = NULL;
+	}
+	//fprintf(stderr, "RDMA multi-QP connected: qps=%u depth=%u chunk=%u signal=%u\n",RDMA_DATA_QP_COUNT, QP_DEPTH, RDMA_WRITE_CHUNK_SIZE,RDMA_WRITE_SIGNAL_INTERVAL);
 	{
 		char slave_ip[INET_ADDRSTRLEN];
 		if (inet_ntop(AF_INET, &slave_addr.sin_addr, slave_ip,
@@ -859,15 +933,15 @@ static int rdma_master_client_session(unsigned short port)
 	metadata.type = RDMA_SYNC_METADATA;
 	metadata.status = 0;
 	metadata.data_len = snapshot_len;
-	if (rdma_send(&conn, &metadata, sizeof(metadata)) != 0 ||
-	    rdma_post_recv(&conn, &region, sizeof(region), &region_mr) != 0 ||
-	    rdma_wait_cq(conn.cq) != 0 || region.type != RDMA_SYNC_REGION ||
+	if (rdma_send(&conns[0], &metadata, sizeof(metadata)) != 0 ||
+	    rdma_post_recv(&conns[0], &region, sizeof(region), &region_mr) != 0 ||
+	    rdma_wait_cq(conns[0].cq) != 0 || region.type != RDMA_SYNC_REGION ||
 	    region.data_len != snapshot_len ||
-	    rdma_write_snapshot(&conn, snapshot, snapshot_len, &region) != 0)
+	    rdma_write_snapshot(conns, snapshot, snapshot_len, &region) != 0)
 		goto cleanup;
-	if (rdma_send(&conn, &finished, sizeof(finished)) != 0 ||
-	    rdma_post_recv(&conn, &ack, sizeof(ack), &ack_mr) != 0 ||
-	    rdma_wait_cq(conn.cq) != 0 || ack.type != RDMA_SYNC_ACK ||
+	if (rdma_send(&conns[0], &finished, sizeof(finished)) != 0 ||
+	    rdma_post_recv(&conns[0], &ack, sizeof(ack), &ack_mr) != 0 ||
+	    rdma_wait_cq(conns[0].cq) != 0 || ack.type != RDMA_SYNC_ACK ||
 	    ack.status != 0)
 		goto cleanup;
 	run_repl_forwarder(&forwarder);
@@ -881,7 +955,8 @@ cleanup:
 	if (snapshot != NULL) mem_free(snapshot);
 	if (control_fd >= 0) close(control_fd);
 	if (control_listen_fd >= 0) close(control_listen_fd);
-	rdma_conn_cleanup(&conn);
+	for (int i = RDMA_DATA_QP_COUNT - 1; i >= 0; --i)
+		rdma_conn_cleanup(&conns[i]);
 	return ret;
 }
 
@@ -900,7 +975,7 @@ static int rdma_slave_server_session(unsigned short port)
 	int control_fd = -1;
 	struct rdma_event_channel *ec = NULL;
 	struct rdma_cm_id *listen_id = NULL;
-	rdma_conn_t conn = {0};
+	rdma_conn_t conns[RDMA_DATA_QP_COUNT] = {0};
 	struct sockaddr_in addr = {0};
 	struct rdma_conn_param param = {0};
 	struct rdma_cm_event *event = NULL;
@@ -932,24 +1007,30 @@ static int rdma_slave_server_session(unsigned short port)
 		goto cleanup;
 	close(control_fd);
 	control_fd = -1;
-	if (rdma_get_cm_event(ec, &event) != 0 ||
-	    event->event != RDMA_CM_EVENT_CONNECT_REQUEST)
-		goto cleanup;
-	conn.ec = ec;
-	conn.id = event->id;
-	if (rdma_setup_qp(&conn) != 0 ||
-	    rdma_post_recv(&conn, &metadata, sizeof(metadata), &metadata_mr) != 0)
-		goto cleanup;
 	param.initiator_depth = 1;
 	param.responder_resources = 1;
 	param.retry_count = 7;
 	param.rnr_retry_count = 7;
-	if (rdma_accept(conn.id, &param) != 0)
-		goto cleanup;
-	rdma_ack_cm_event(event);
-	event = NULL;
-	if (rdma_next_event(&conn, RDMA_CM_EVENT_ESTABLISHED) != 0 ||
-	    rdma_wait_cq(conn.cq) != 0 || metadata.type != RDMA_SYNC_METADATA ||
+	for (unsigned int i = 0; i < RDMA_DATA_QP_COUNT; ++i) {
+		if (rdma_get_cm_event(ec, &event) != 0 ||
+		    event->event != RDMA_CM_EVENT_CONNECT_REQUEST)
+			goto cleanup;
+		conns[i].id = event->id;
+		if (i != 0)
+			conns[i].pd = conns[0].pd;
+		if (rdma_setup_qp(&conns[i]) != 0 ||
+		    (i == 0 && rdma_post_recv(&conns[i], &metadata,
+		                              sizeof(metadata), &metadata_mr) != 0) ||
+		    rdma_accept(conns[i].id, &param) != 0)
+			goto cleanup;
+		rdma_ack_cm_event(event);
+		event = NULL;
+		conns[i].ec = ec;
+		if (rdma_next_event(&conns[i], RDMA_CM_EVENT_ESTABLISHED) != 0)
+			goto cleanup;
+		conns[i].ec = NULL;
+	}
+	if (rdma_wait_cq(conns[0].cq) != 0 || metadata.type != RDMA_SYNC_METADATA ||
 	    metadata.status != 0 || metadata.data_len > SIZE_MAX)
 		goto cleanup;
 	if (metadata.data_len > UINT32_MAX)
@@ -958,7 +1039,7 @@ static int rdma_slave_server_session(unsigned short port)
 		snapshot = mem_alloc((size_t)metadata.data_len);
 		if (snapshot == NULL)
 			goto cleanup;
-		snapshot_mr = ibv_reg_mr(conn.pd, snapshot, (size_t)metadata.data_len,
+		snapshot_mr = ibv_reg_mr(conns[0].pd, snapshot, (size_t)metadata.data_len,
 		                          IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
 		if (snapshot_mr == NULL)
 			goto cleanup;
@@ -967,10 +1048,10 @@ static int rdma_slave_server_session(unsigned short port)
 	region.data_len = (uint32_t)metadata.data_len;
 	region.remote_addr = snapshot_mr == NULL ? 0 : (uint64_t)snapshot_mr->addr;
 	region.remote_rkey = snapshot_mr == NULL ? 0 : snapshot_mr->rkey;
-	if (rdma_send(&conn, &region, sizeof(region)) != 0 ||
-	    rdma_post_recv(&conn, &result, sizeof(result), &result_mr) != 0 ||
+	if (rdma_send(&conns[0], &region, sizeof(region)) != 0 ||
+	    rdma_post_recv(&conns[0], &result, sizeof(result), &result_mr) != 0 ||
 	    clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0 ||
-	    rdma_wait_cq(conn.cq) != 0 || result.type != RDMA_SYNC_FINISHED ||
+	    rdma_wait_cq(conns[0].cq) != 0 || result.type != RDMA_SYNC_FINISHED ||
 	    result.status != 0)
 		goto cleanup;
 	if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0)
@@ -988,23 +1069,27 @@ static int rdma_slave_server_session(unsigned short port)
 		goto cleanup;
 	result.type = RDMA_SYNC_ACK;
 	result.status = 0;
-	if (rdma_send(&conn, &result, sizeof(result)) != 0)
+	if (rdma_send(&conns[0], &result, sizeof(result)) != 0)
 		goto cleanup;
 	ret = 0;
 cleanup:
 	if (event != NULL) rdma_ack_cm_event(event);
-	if (conn.id != NULL && conn.id->qp != NULL)
-		rdma_destroy_qp(conn.id);
+	for (int i = RDMA_DATA_QP_COUNT - 1; i >= 0; --i) {
+		if (conns[i].id != NULL && conns[i].id->qp != NULL)
+			rdma_destroy_qp(conns[i].id);
+	}
 	if (metadata_mr != NULL) ibv_dereg_mr(metadata_mr);
 	if (result_mr != NULL) ibv_dereg_mr(result_mr);
 	if (snapshot_mr != NULL) ibv_dereg_mr(snapshot_mr);
 	if (snapshot != NULL) mem_free(snapshot);
 	if (control_fd >= 0) close(control_fd);
-	if (conn.id != NULL) {
-		rdma_destroy_id(conn.id);
+	for (int i = RDMA_DATA_QP_COUNT - 1; i >= 0; --i) {
+		if (conns[i].id != NULL)
+			rdma_destroy_id(conns[i].id);
+		if (conns[i].cq != NULL)
+			ibv_destroy_cq(conns[i].cq);
 	}
-	if (conn.cq != NULL) ibv_destroy_cq(conn.cq);
-	if (conn.pd != NULL) ibv_dealloc_pd(conn.pd);
+	if (conns[0].pd != NULL) ibv_dealloc_pd(conns[0].pd);
 	if (listen_id != NULL) rdma_destroy_id(listen_id);
 	if (ec != NULL) rdma_destroy_event_channel(ec);
 	return ret;
