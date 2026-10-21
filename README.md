@@ -216,8 +216,9 @@ sudo ./repl_forwarder $(pgrep -n -x kvstore)
 ##### 测试方案
 对比iperf3网络基准, ib_write_bw带宽, 与已有数据实际传输速度
 ```
-iperf3 -s           #主节点所在机器运行
-iperf3 -c <ip>      #从节点所在机器运行
+sudo ip link set dev <ensxx> mtu 4200    #调整MTU以减少Soft-RoCEv2头部开销
+iperf3 -s                               #主节点所在机器运行
+iperf3 -c <ip>                          #从节点所在机器运行
 
 ```
 ##### 测试结果
@@ -225,7 +226,7 @@ iperf3 -c <ip>      #从节点所在机器运行
 |---|---|
 |iperf3|573 MiB/s|
 |sendfile|358.10 MiB/s|
-|rdma|29 MiB/s|
+|rdma|101 MiB/s|
 
 ##### 5.3增量同步性能测试
 ##### 测试方案
