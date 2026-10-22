@@ -7,6 +7,8 @@
 #include <zlib.h>
 #include "../config.h"
 #include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <liburing.h>
 
@@ -93,6 +95,7 @@ rdb_write_req_t *build_record(const char*key, const char*value, off_t offset){
     }else if(strcmp(g_config.CHECK_MODE, "all")==0){
         return build_record_av(key, value, offset);
     }
+    return NULL;
 }
 
 int submit_write(int fd, struct io_uring *ring, rdb_write_req_t *req){
@@ -139,4 +142,197 @@ int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe){
     else mem_free(req->buf);
     mem_free(req);
     return 0;
+}
+
+static int batch_submit(rdb_batch_writer_t *writer,
+                        rdb_batch_buffer_t *buffer)
+{
+    struct io_uring_sqe *sqe;
+
+    if (buffer->in_flight || buffer->written >= buffer->len)
+        return -1;
+    sqe = io_uring_get_sqe(&writer->ring);
+    if (sqe == NULL)
+        return -1;
+    io_uring_prep_write(sqe, writer->fd, buffer->data + buffer->written,
+                        buffer->len - buffer->written,
+                        buffer->file_offset + (off_t)buffer->written);
+    io_uring_sqe_set_data(sqe, buffer);
+    buffer->in_flight = 1;
+    return io_uring_submit(&writer->ring) == 1 ? 0 : -1;
+}
+
+static int batch_wait_one(rdb_batch_writer_t *writer)
+{
+    struct io_uring_cqe *cqe;
+    rdb_batch_buffer_t *buffer;
+    int result;
+
+    if (io_uring_wait_cqe(&writer->ring, &cqe) < 0)
+        return -1;
+    buffer = io_uring_cqe_get_data(cqe);
+    result = cqe->res;
+    io_uring_cqe_seen(&writer->ring, cqe);
+    if (buffer == NULL || result <= 0)
+        return -1;
+
+    buffer->in_flight = 0;
+    buffer->written += (size_t)result;
+    if (buffer->written < buffer->len)
+        return batch_submit(writer, buffer);
+    return 0;
+}
+
+static int batch_wait_buffer(rdb_batch_writer_t *writer,
+                             rdb_batch_buffer_t *buffer)
+{
+    while (buffer->in_flight) {
+        if (batch_wait_one(writer) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int batch_flush_current(rdb_batch_writer_t *writer)
+{
+    rdb_batch_buffer_t *buffer = &writer->buffers[writer->current];
+
+    if (buffer->len == 0)
+        return 0;
+    buffer->written = 0;
+    buffer->file_offset = writer->next_file_offset;
+    if ((off_t)buffer->len < 0 ||
+        writer->next_file_offset > (off_t)(LLONG_MAX - buffer->len))
+        return -1;
+    writer->next_file_offset += (off_t)buffer->len;
+    if (batch_submit(writer, buffer) != 0)
+        return -1;
+
+    writer->current ^= 1;
+    buffer = &writer->buffers[writer->current];
+    if (batch_wait_buffer(writer, buffer) != 0)
+        return -1;
+    buffer->len = 0;
+    buffer->written = 0;
+    return 0;
+}
+
+static int batch_append_bytes(rdb_batch_writer_t *writer,
+                              const void *data, size_t len, int checksum)
+{
+    const unsigned char *source = data;
+
+    if (checksum && writer->check_all && len > 0)
+        writer->total_crc = (uint32_t)crc32(writer->total_crc, source,
+                                            (uInt)len);
+    while (len > 0) {
+        rdb_batch_buffer_t *buffer = &writer->buffers[writer->current];
+        size_t available = writer->buffer_size - buffer->len;
+        size_t copied = len < available ? len : available;
+
+        memcpy(buffer->data + buffer->len, source, copied);
+        buffer->len += copied;
+        source += copied;
+        len -= copied;
+        if (buffer->len == writer->buffer_size &&
+            batch_flush_current(writer) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+int rdb_batch_writer_init(rdb_batch_writer_t *writer, int fd)
+{
+    if (writer == NULL || fd < 0)
+        return -1;
+    memset(writer, 0, sizeof(*writer));
+    writer->fd = fd;
+    writer->buffer_size = KVS_PERSIST_BUFFER_SIZE;
+    writer->check_single = strcmp(g_config.CHECK_MODE, "single") == 0;
+    writer->check_all = strcmp(g_config.CHECK_MODE, "all") == 0;
+    if (!writer->check_single && !writer->check_all)
+        return -1;
+
+    writer->buffers[0].data = malloc(writer->buffer_size);
+    writer->buffers[1].data = malloc(writer->buffer_size);
+    if (writer->buffers[0].data == NULL || writer->buffers[1].data == NULL)
+        goto fail;
+    if (io_uring_queue_init(2, &writer->ring, 0) != 0)
+        goto fail;
+    writer->ring_initialized = 1;
+    writer->total_crc = (uint32_t)crc32(0, Z_NULL, 0);
+    return 0;
+
+fail:
+    rdb_batch_writer_destroy(writer);
+    return -1;
+}
+
+int rdb_batch_writer_append(rdb_batch_writer_t *writer,
+                            const char *key, size_t key_len,
+                            const char *value, size_t value_len)
+{
+    uint32_t key_len32, value_len32, record_crc;
+    uLong crc;
+
+    if (writer == NULL || writer->failed || key == NULL || value == NULL ||
+        key_len > UINT32_MAX || value_len > UINT32_MAX)
+        return -1;
+    key_len32 = (uint32_t)key_len;
+    value_len32 = (uint32_t)value_len;
+
+    if (writer->check_single) {
+        crc = crc32(0, Z_NULL, 0);
+        crc = crc32(crc, (const Bytef *)&key_len32, sizeof(key_len32));
+        crc = crc32(crc, (const Bytef *)key, key_len32);
+        crc = crc32(crc, (const Bytef *)&value_len32, sizeof(value_len32));
+        crc = crc32(crc, (const Bytef *)value, value_len32);
+        record_crc = (uint32_t)crc;
+    }
+
+    if (batch_append_bytes(writer, &key_len32, sizeof(key_len32), 1) != 0 ||
+        batch_append_bytes(writer, key, key_len, 1) != 0 ||
+        batch_append_bytes(writer, &value_len32, sizeof(value_len32), 1) != 0 ||
+        batch_append_bytes(writer, value, value_len, 1) != 0 ||
+        (writer->check_single &&
+         batch_append_bytes(writer, &record_crc, sizeof(record_crc), 0) != 0)) {
+        writer->failed = 1;
+        return -1;
+    }
+    return 0;
+}
+
+int rdb_batch_writer_finish(rdb_batch_writer_t *writer)
+{
+    if (writer == NULL || writer->failed)
+        return -1;
+    if (writer->check_all &&
+        batch_append_bytes(writer, &writer->total_crc,
+                           sizeof(writer->total_crc), 0) != 0)
+        goto fail;
+    if (batch_flush_current(writer) != 0)
+        goto fail;
+    if (batch_wait_buffer(writer, &writer->buffers[0]) != 0 ||
+        batch_wait_buffer(writer, &writer->buffers[1]) != 0)
+        goto fail;
+    if (fdatasync(writer->fd) != 0)
+        goto fail;
+    return 0;
+
+fail:
+    writer->failed = 1;
+    return -1;
+}
+
+void rdb_batch_writer_destroy(rdb_batch_writer_t *writer)
+{
+    if (writer == NULL)
+        return;
+    if (writer->ring_initialized)
+        io_uring_queue_exit(&writer->ring);
+    free(writer->buffers[0].data);
+    free(writer->buffers[1].data);
+    writer->buffers[0].data = NULL;
+    writer->buffers[1].data = NULL;
+    writer->ring_initialized = 0;
 }

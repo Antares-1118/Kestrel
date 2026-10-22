@@ -546,104 +546,29 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
 
     if(inst==NULL||file_path==NULL) return -1;
     int result = -1;
-    //-----------------------打开文件----------------------------
+    rdb_batch_writer_t writer;
+    int writer_initialized = 0;
     int fd = open(file_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if(fd < 0){
         printf("list no exist\n");
         return -1;
     }
-    //--------创建oi_uring的ring----------------
-    struct io_uring ring;
-    int ret = io_uring_queue_init(KVS_PERSIST_QUEUE_DEPTH, &ring, 0);
-    if(ret != 0) {
-        close(fd);
-        return -1;
-    }
-    unsigned int pending = 0;
-    off_t offset = 0;
-    //遍历链表
+    if(rdb_batch_writer_init(&writer, fd) != 0)
+        goto save_cleanup;
+    writer_initialized = 1;
+
     for(kvs_st_node_t *node = inst->sentinel_node->next[0];
     node!=NULL;node=node->next[0]){
-        //1.对于每个kv数据,首先建立req结构体
-        rdb_write_req_t *req = build_record(node->key, node->value, offset);
-        if(req == NULL){
-            goto save_cleanup;
-        }
-        //2.将堆中的结构体保存的二进制数据准备到写请求,并将结构体指针存入sqe的user_data
-        if(submit_write(fd, &ring, req)!=0){
-            mem_free(req->buf);
-            mem_free(req);
-            goto save_cleanup;
-        }
-        offset += (off_t)req->len;
-        pending++;
-        //3.判断是否满足队列深度,如果满足,一次性提交队列深度数量的请求
-        if(pending == KVS_PERSIST_QUEUE_DEPTH){
-            if(io_uring_submit(&ring)<0){
-                goto save_cleanup;
-            }
-            while(pending>0){//循环取完成项
-                struct io_uring_cqe *cqe;
-                if(io_uring_wait_cqe(&ring,&cqe)<0){//取一个完成项
-                    goto save_cleanup;
-                }
-                int write_result = handle_write_cqe(fd, &ring, cqe);//判断是否真正完成,如果未完成,继续提交
-                if(write_result == 0){
-                    pending--;
-                }else if(write_result < 0){
-                    goto save_cleanup;
-                }
-            }
-        }
-    }
-    if(pending > 0){
-        if(io_uring_submit(&ring)<0){
-            goto save_cleanup;
-        }
-        while(pending>0){
-            struct io_uring_cqe *cqe;
-            if(io_uring_wait_cqe(&ring,&cqe)<0){
-                goto save_cleanup;
-            }
-            int write_result = handle_write_cqe(fd, &ring, cqe);
-            if(write_result == 0){
-                pending--;
-            }else if(write_result < 0){
-                goto save_cleanup;
-            }
-        }        
-    }
-    if (strcmp(g_config.CHECK_MODE, "all")==0){
-        off_t file_len = lseek(fd, 0, SEEK_END);
-        if (file_len == (off_t)-1) {
-            perror("lseek");
-            goto save_cleanup;
-        }       
-        uint8_t *buf = NULL;
-        if (file_len > 0) {
-            buf = malloc((size_t)file_len);
-            if (buf == NULL) {
-                perror("malloc");
-                goto save_cleanup;
-            }
-        }
-        uLong crc = crc32(0L, Z_NULL, 0);
-        ssize_t n = file_len == 0 ? 0 : pread(fd, buf, (size_t)file_len, 0);
-        if (n != file_len) {
-            free(buf);
-            goto save_cleanup;
-        }
-        crc = crc32(crc, buf, (uInt)file_len);
-        uint32_t _crc = (uint32_t)crc;
-        free(buf);
-        if (pwrite(fd, &_crc, sizeof(_crc), file_len) != sizeof(_crc))
+        if(rdb_batch_writer_append(&writer, node->key, strlen(node->key),
+                                   node->value, strlen(node->value)) != 0)
             goto save_cleanup;
     }
-    if (fsync(fd) == 0)
+    if (rdb_batch_writer_finish(&writer) == 0)
         result = 0;
 
 save_cleanup:
-    io_uring_queue_exit(&ring);
+    if(writer_initialized)
+        rdb_batch_writer_destroy(&writer);
     close(fd);
     return result;
 }

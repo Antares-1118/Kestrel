@@ -742,61 +742,24 @@ cleanup:
 static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 {
 	int fd, ret = -1;
-	struct io_uring ring;
-	unsigned int pending = 0;
-	off_t offset = 0;
+	rdb_batch_writer_t writer;
+	int writer_initialized = 0;
 
 	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
 	if(fd < 0) return -1;
-	if(io_uring_queue_init(KVS_PERSIST_QUEUE_DEPTH, &ring, 0) != 0){ close(fd); return -1; }
+	if(rdb_batch_writer_init(&writer, fd) != 0) goto cleanup;
+	writer_initialized = 1;
 
 	for(rbtree_node *node = inst->root == inst->nil ? inst->nil : rbtree_mini(inst, inst->root);
 		node != inst->nil; node = rbtree_successor(inst, node)){
-		rdb_write_req_t *req = build_record(node->key, (const char *)node->value, offset);
-		if(req == NULL || submit_write(fd, &ring, req) != 0){
-			if(req != NULL){ mem_free(req->buf); mem_free(req); }
+		const char *value = node->value;
+		if(rdb_batch_writer_append(&writer, node->key, strlen(node->key),
+		                           value, strlen(value)) != 0)
 			goto cleanup;
-		}
-		offset += (off_t)req->len;
-		pending++;
-		if(pending == KVS_PERSIST_QUEUE_DEPTH){
-			if(io_uring_submit(&ring) < 0) goto cleanup;
-			while(pending > 0){
-				struct io_uring_cqe *cqe;
-				if(io_uring_wait_cqe(&ring, &cqe) < 0) goto cleanup;
-				int done = handle_write_cqe(fd, &ring, cqe);
-				if(done < 0) goto cleanup;
-				if(done == 0) pending--;
-			}
-		}
 	}
-	if(pending > 0){
-		if(io_uring_submit(&ring) < 0) goto cleanup;
-		while(pending > 0){
-			struct io_uring_cqe *cqe;
-			if(io_uring_wait_cqe(&ring, &cqe) < 0) goto cleanup;
-			int done = handle_write_cqe(fd, &ring, cqe);
-			if(done < 0) goto cleanup;
-			if(done == 0) pending--;
-		}
-	}
-	if (strcmp(g_config.CHECK_MODE, "all") == 0) {
-		off_t file_len = lseek(fd, 0, SEEK_END);
-		uint8_t *buf = NULL;
-		if (file_len < 0) goto cleanup;
-		if (file_len > 0) {
-			buf = malloc((size_t)file_len);
-			if (buf == NULL) goto cleanup;
-		}
-		ssize_t n = file_len == 0 ? 0 : pread(fd, buf, (size_t)file_len, 0);
-		if (n != file_len) { free(buf); goto cleanup; }
-		uint32_t crc = (uint32_t)crc32(0L, buf, (uInt)file_len);
-		free(buf);
-		if (pwrite(fd, &crc, sizeof(crc), file_len) != sizeof(crc)) goto cleanup;
-	}
-	if(fsync(fd) == 0) ret = 0;
+	if(rdb_batch_writer_finish(&writer) == 0) ret = 0;
 cleanup:
-	io_uring_queue_exit(&ring);
+	if(writer_initialized) rdb_batch_writer_destroy(&writer);
 	close(fd);
 	return ret;
 }
