@@ -1,0 +1,51 @@
+sync_start=2026-10-22T09:44:29,675069737+00:00
+OK
+capture_interface=ens33 pcap=/tmp/redis_sync_20261022_094429.pcap
+OK
+2026-10-22T09:44:30,935440340+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:31,060994336+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:31,189256260+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:31,320082591+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:31,447976650+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:31,576285507+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:31,702176928+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:31,827570757+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:31,964046780+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:32,089974406+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:32,217170392+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:32,345032478+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:32,474748895+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:32,605406532+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:32,735405497+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:32,865074912+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:32,992342154+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:33,119676664+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:33,246742747+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:33,374792198+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:33,501454118+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:33,629252050+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:33,756795607+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:33,886247416+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:34,013687854+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:34,142382775+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:34,273938437+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:34,402843019+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:34,537723227+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:34,667192976+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:34,793000000+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:34,919557882+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:35,051365339+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:35,179018860+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:35,306842594+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:35,438145320+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:35,567646183+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:35,695555769+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:35,822804357+00:00 progress=0 link=down read=0 total=0
+2026-10-22T09:44:35,981597869+00:00 progress=1 link=down read=5129450 total=0
+2026-10-22T09:44:36,152987964+00:00 progress=1 link=down read=8700222 total=0
+2026-10-22T09:44:36,319373369+00:00 progress=1 link=down read=8700222 total=0
+2026-10-22T09:44:36,447800088+00:00 progress=0 link=up read=0 total=0
+sync_end=2026-10-22T09:44:36,545192349+00:00
+end_to_end_ms=5537 rdb_bytes=8700222 end_to_end_speed=1.50 MiB/s
+capture_packets=541
+transfer_bytes=8606819 transfer_ms=195.818 transfer_speed=41.92 MiB/s

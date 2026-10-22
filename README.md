@@ -81,7 +81,7 @@ make
 ##### 测试方案
 使用redis-benchmark测试, 切换不同引擎, 插入10w条随机数据并校验
 ```
-redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q  -t set,get
+redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -t set,get
 ```
 ##### 测试结果
 |method|HASH|ARRAY|RBTREE|SKIPTABLE|redis|
@@ -117,7 +117,7 @@ redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q  -t set,get
 ###### 测试结果
 |Data|time|kvstore|redis|
 |---|---|---|
-|100w|14.4|69471|1647328|
+|100w|14.4|6459458|1647328|
 |10w|1.45s|5595345|2868648|
 |1w|0.16|3337837|2756940|
 |1k|0.03|716187|525663|
@@ -149,7 +149,7 @@ redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q  -t set,get
 redis-benchmark -h <ip> -p <port> -n 100000 -q echo hello
 
 使用redis-benchmark进行插入10w条数据:
-redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -t set
+redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -t set
 ```
 ##### 测试结果
 |method|echo|AOF关闭|AOF开启|
@@ -216,15 +216,27 @@ sudo ./repl_forwarder $(pgrep -n -x kvstore)
 ##### 测试方案
 对比iperf3网络基准, ib_write_bw带宽, 与已有数据实际传输速度
 ```
+tcp吞吐测试:
 sudo ip link set dev <ensxx> mtu 4200   #调整MTU以减少Soft-RoCEv2头部开销
 iperf3 -s                               #主节点所在机器运行
 iperf3 -c <ip>                          #从节点所在机器运行
 
+Soft-RoCEv2吞吐测试:
+ib_write_bw -d <device> -q4             #从节点所在机器运行
+ib_write_bw -d <device> -q4 <des-ip>    #主节点所在机器运行
+
+redis已有数据同步性能测试:
+redis-server                            #启动redis主节点
+./test/insert_data <ip> <port> 1 100000 #向redis插入10w条数据
+redis-cli CONFIG SET protected-mode no  #取消保护模式准备向从节点同步数据
+redis-server                            #启动redis从节点
+bash ./test/measure_redis_sync.sh       #在从节点机器运行脚本
 ```
 ##### 测试结果
 |Method|rate|
 |---|---|
 |iperf3|573 MiB/s|
+|ib_write_bw|214 MiB/s|
 |sendfile|358.10 MiB/s|
 |rdma|188 MiB/s|
 
@@ -242,14 +254,14 @@ sudo ./repl_forwarder $(pgrep -n -x kvstore)
 ./kvstore                      #config中ROLE的值修改为SLAVE
 
 使用redis-benchmark向主节点插入10w条数据:
-redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -t set
+redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -t set 
 ```
 ##### 测试结果
 |Method|qps|
 |---|---|
 |ebpf|27496|
 |network|32970|
-
+|redis|33268|
 
 
 #### 6.批量指令/超长指令测试
