@@ -84,10 +84,10 @@ make
 redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q  -t set,get
 ```
 ##### 测试结果
-|method|HASH|ARRAY|RBTREE|SKIPTABLE|
-|---|---|---|---|---|
-|set_qps|33361|8550|28319|24591|
-|get_qps|33091|6708|29459|23995|
+|method|HASH|ARRAY|RBTREE|SKIPTABLE|redis|
+|---|---|---|---|---|---|
+|set_qps|39644|8550|28319|24591|37907|
+|get_qps|39533|6708|29459|23995|37707|
 
 #### 2.全量持久化测试
 
@@ -115,12 +115,12 @@ redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q  -t set,get
 ./test/save_qps <ip> <port> <record-count>
 ```
 ###### 测试结果
-|Data|time|qps|
+|Data|time|kvstore|redis|
 |---|---|---|
-|100w|14.4|69471|
-|10w|1.45s|69087|
-|1w|0.16|63797|
-|1k|0.03|32182|
+|100w|14.4|69471|1647328|
+|10w|1.45s|5595345|2868648|
+|1w|0.16|3337837|2756940|
+|1k|0.03|716187|525663|
 
 
 #### 3.增量持久化测试
@@ -216,7 +216,7 @@ sudo ./repl_forwarder $(pgrep -n -x kvstore)
 ##### 测试方案
 对比iperf3网络基准, ib_write_bw带宽, 与已有数据实际传输速度
 ```
-sudo ip link set dev <ensxx> mtu 4200    #调整MTU以减少Soft-RoCEv2头部开销
+sudo ip link set dev <ensxx> mtu 4200   #调整MTU以减少Soft-RoCEv2头部开销
 iperf3 -s                               #主节点所在机器运行
 iperf3 -c <ip>                          #从节点所在机器运行
 
