@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include "kvstore.h"
 #include "replication/kvs_replication.h"
 #include "RESP2/kvs_resp.h"
@@ -140,6 +142,65 @@ static const kvs_engine_t engines[] = {
 };
 
 static kvs_engine_t active_engine;
+
+static pid_t bgsave_pid = -1;
+static char bgsave_temp_path[PATH_MAX];
+
+static void reap_bgsave(void)
+{
+    int status;
+    pid_t pid;
+
+    if (bgsave_pid <= 0)
+        return;
+
+    pid = waitpid(bgsave_pid, &status, WNOHANG);
+    if (pid != bgsave_pid)
+        return;
+
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        unlink(bgsave_temp_path);
+        fprintf(stderr, "Background save failed\n");
+    }
+    bgsave_pid = -1;
+    bgsave_temp_path[0] = '\0';
+}
+
+static int start_bgsave(void)
+{
+    pid_t pid;
+    int length;
+
+    reap_bgsave();
+    if (bgsave_pid > 0)
+        return 1;
+    if (active_engine.ops == NULL || file_path == NULL)
+        return -1;
+
+    length = snprintf(bgsave_temp_path, sizeof(bgsave_temp_path),
+                      "%s.bgsave.%ld.tmp", file_path, (long)getpid());
+    if (length < 0 || (size_t)length >= sizeof(bgsave_temp_path))
+        return -1;
+    unlink(bgsave_temp_path);
+
+    pid = fork();
+    if (pid < 0) {
+        bgsave_temp_path[0] = '\0';
+        return -1;
+    }
+    if (pid == 0) {
+        int result = active_engine.ops->save(active_engine.instance,
+                                             bgsave_temp_path);
+        if (result == 0 && rename(bgsave_temp_path, file_path) != 0)
+            result = -1;
+        if (result != 0)
+            unlink(bgsave_temp_path);
+        _exit(result == 0 ? 0 : 1);
+    }
+
+    bgsave_pid = pid;
+    return 0;
+}
 
 static int select_engine(const char *name)
 {
@@ -280,6 +341,8 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
         response == NULL || request == NULL || active_engine.ops == NULL)
         return -1;
 
+    reap_bgsave();
+
     cmd = request->command_id;
     if (cmd < 0 || cmd >= KVS_CMD_COUNT) {
         cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
@@ -356,10 +419,13 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
     case KVS_CMD_SAVE:
         if (request->argc != 1)
             return set_response(response, "-ERR Wrong CMD!\r\n");
-        ret = active_engine.ops->save(active_engine.instance, file_path);
+        ret = start_bgsave();
         if (ret == 0)
-            return set_response(response, "+SAVED\r\n");
-        return set_response(response, "-ERR Save failed\r\n");
+            return set_response(response, "+Background saving started\r\n");
+        if (ret == 1)
+            return set_response(response,
+                                "-ERR Background save already in progress\r\n");
+        return set_response(response, "-ERR Background save failed to start\r\n");
 
     default:
         return set_response(response, "-ERR Wrong CMD!\r\n");
