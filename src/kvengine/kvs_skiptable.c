@@ -550,7 +550,7 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
     int writer_initialized = 0;
     int serializing = 0;
     uint64_t phase_start = rdb_metrics_now_ns();
-    int fd = open(file_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int fd = rdb_snapshot_fd_prepare(file_path);
     rdb_save_metrics_add_open(rdb_metrics_now_ns() - phase_start);
     if(fd < 0){
         printf("list no exist\n");
@@ -584,7 +584,7 @@ save_cleanup:
         rdb_save_metrics_add_writer_destroy(rdb_metrics_now_ns() - phase_start);
     }
     phase_start = rdb_metrics_now_ns();
-    close(fd);
+    rdb_snapshot_fd_release(fd);
     rdb_save_metrics_add_close(rdb_metrics_now_ns() - phase_start);
     return result;
 }

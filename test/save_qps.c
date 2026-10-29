@@ -16,8 +16,13 @@ typedef enum {
 typedef struct {
     uint64_t open_ns;
     uint64_t writer_init_ns;
+    uint64_t writer_setup_ns;
+    uint64_t buffer_alloc_ns;
+    uint64_t ring_init_ns;
+    uint64_t crc_init_ns;
     uint64_t serialize_ns;
     uint64_t io_wait_ns;
+    uint64_t buffer_wait_ns;
     uint64_t fdatasync_ns;
     uint64_t rename_ns;
     uint64_t writer_destroy_ns;
@@ -174,7 +179,7 @@ static int wait_bgsave_complete(const char *status_path,
     gettimeofday(&begin, NULL);
     for (;;) {
         struct timeval now;
-        char status[256];
+        char status[512];
         FILE *file = fopen(status_path, "r");
 
         if (file != NULL) {
@@ -186,16 +191,23 @@ static int wait_bgsave_complete(const char *status_path,
                            "SAVED %" SCNu64 " %" SCNu64
                            " %" SCNu64 " %" SCNu64 " %" SCNu64
                            " %" SCNu64 " %" SCNu64 " %" SCNu64
-                           " %" SCNu64 " %" SCNu64,
+                           " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64,
                            &start_ns, &finish_ns,
                            &metrics->open_ns,
                            &metrics->writer_init_ns,
+                           &metrics->writer_setup_ns,
+                           &metrics->buffer_alloc_ns,
+                           &metrics->ring_init_ns,
+                           &metrics->crc_init_ns,
                            &metrics->serialize_ns,
                            &metrics->io_wait_ns,
+                           &metrics->buffer_wait_ns,
                            &metrics->fdatasync_ns,
                            &metrics->rename_ns,
                            &metrics->writer_destroy_ns,
-                           &metrics->close_ns) == 10) {
+                           &metrics->close_ns) == 15) {
                     fclose(file);
                     if (finish_ns < start_ns) {
                         fprintf(stderr, "invalid background SAVE timing\n");
@@ -311,6 +323,13 @@ int main(int argc, char *argv[])
            " us, save_qps=%" PRIu64 "\n",
            record_count, save_time_us, save_qps);
     if (mode == MODE_KVSTORE) {
+        uint64_t writer_init_parts_ns = metrics.writer_setup_ns +
+                                        metrics.buffer_alloc_ns +
+                                        metrics.ring_init_ns +
+                                        metrics.crc_init_ns;
+        uint64_t writer_init_other_ns =
+            metrics.writer_init_ns > writer_init_parts_ns
+                ? metrics.writer_init_ns - writer_init_parts_ns : 0;
         uint64_t categorized_ns = metrics.open_ns +
                                   metrics.writer_init_ns +
                                   metrics.serialize_ns +
@@ -324,6 +343,7 @@ int main(int argc, char *argv[])
 
         printf("stages_us: open=%" PRIu64 ", writer_init=%" PRIu64
                ", serialize=%" PRIu64 ", io_wait=%" PRIu64
+               ", buffer_wait=%" PRIu64
                ", fdatasync=%" PRIu64 ", rename=%" PRIu64
                ", writer_destroy=%" PRIu64 ", close=%" PRIu64
                ", other=%" PRIu64 "\n",
@@ -331,17 +351,26 @@ int main(int argc, char *argv[])
                metrics.writer_init_ns / UINT64_C(1000),
                metrics.serialize_ns / UINT64_C(1000),
                metrics.io_wait_ns / UINT64_C(1000),
+               metrics.buffer_wait_ns / UINT64_C(1000),
                metrics.fdatasync_ns / UINT64_C(1000),
                metrics.rename_ns / UINT64_C(1000),
                metrics.writer_destroy_ns / UINT64_C(1000),
                metrics.close_ns / UINT64_C(1000),
                other_ns / UINT64_C(1000));
+        printf("writer_init_ns: setup=%" PRIu64
+               ", buffer_alloc=%" PRIu64 ", ring_init=%" PRIu64
+               ", crc_init=%" PRIu64 ", other=%" PRIu64 "\n",
+               metrics.writer_setup_ns,
+               metrics.buffer_alloc_ns,
+               metrics.ring_init_ns,
+               metrics.crc_init_ns,
+               writer_init_other_ns);
     }
 
     if (mode == MODE_KVSTORE) {
-        remove("./kvs_file");
         remove(status_path);
     }
+    remove("./kvs_file");
     ret = 0;
 
 out_socket:

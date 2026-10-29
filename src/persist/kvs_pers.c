@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <liburing.h>
@@ -16,6 +17,53 @@
 static rdb_save_metrics_t g_rdb_metrics;
 static uint64_t g_serialize_start_ns;
 static uint64_t g_serialize_io_wait_start_ns;
+static uint64_t g_serialize_writer_init_start_ns;
+static int g_rdb_snapshot_fd = -1;
+
+int rdb_snapshot_fd_init(const char *path)
+{
+    struct stat fd_stat;
+    struct stat path_stat;
+
+    if (path == NULL)
+        return -1;
+    if (g_rdb_snapshot_fd >= 0 &&
+        fstat(g_rdb_snapshot_fd, &fd_stat) == 0 &&
+        stat(path, &path_stat) == 0 &&
+        fd_stat.st_dev == path_stat.st_dev &&
+        fd_stat.st_ino == path_stat.st_ino)
+        return 0;
+    rdb_snapshot_fd_destroy();
+    g_rdb_snapshot_fd = open(path, O_RDWR | O_CREAT, 0644);
+    return g_rdb_snapshot_fd >= 0 ? 0 : -1;
+}
+
+void rdb_snapshot_fd_destroy(void)
+{
+    if (g_rdb_snapshot_fd >= 0)
+        close(g_rdb_snapshot_fd);
+    g_rdb_snapshot_fd = -1;
+}
+
+int rdb_snapshot_fd_prepare(const char *path)
+{
+    int fd;
+
+    if (g_rdb_snapshot_fd >= 0) {
+        if (ftruncate(g_rdb_snapshot_fd, 0) != 0)
+            return -1;
+        return g_rdb_snapshot_fd;
+    }
+
+    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    return fd;
+}
+
+void rdb_snapshot_fd_release(int fd)
+{
+    if (fd >= 0 && fd != g_rdb_snapshot_fd)
+        close(fd);
+}
 
 uint64_t rdb_metrics_now_ns(void)
 {
@@ -39,6 +87,7 @@ void rdb_save_metrics_reset(void)
     memset(&g_rdb_metrics, 0, sizeof(g_rdb_metrics));
     g_serialize_start_ns = 0;
     g_serialize_io_wait_start_ns = 0;
+    g_serialize_writer_init_start_ns = 0;
 }
 
 const rdb_save_metrics_t *rdb_save_metrics_get(void)
@@ -60,22 +109,28 @@ void rdb_save_metrics_serialize_begin(void)
 {
     g_serialize_start_ns = rdb_metrics_now_ns();
     g_serialize_io_wait_start_ns = g_rdb_metrics.io_wait_ns;
+    g_serialize_writer_init_start_ns = g_rdb_metrics.writer_init_ns;
 }
 
 void rdb_save_metrics_serialize_end(void)
 {
     uint64_t elapsed;
     uint64_t io_wait_elapsed;
+    uint64_t writer_init_elapsed;
 
     if (g_serialize_start_ns == 0)
         return;
     elapsed = metrics_elapsed(g_serialize_start_ns);
     io_wait_elapsed = g_rdb_metrics.io_wait_ns -
                       g_serialize_io_wait_start_ns;
-    g_rdb_metrics.serialize_ns += elapsed > io_wait_elapsed
-                                      ? elapsed - io_wait_elapsed : 0;
+    writer_init_elapsed = g_rdb_metrics.writer_init_ns -
+                          g_serialize_writer_init_start_ns;
+    g_rdb_metrics.serialize_ns +=
+        elapsed > io_wait_elapsed + writer_init_elapsed
+            ? elapsed - io_wait_elapsed - writer_init_elapsed : 0;
     g_serialize_start_ns = 0;
     g_serialize_io_wait_start_ns = 0;
+    g_serialize_writer_init_start_ns = 0;
 }
 
 void rdb_save_metrics_add_rename(uint64_t elapsed_ns)
@@ -293,8 +348,15 @@ static int batch_flush_current(rdb_batch_writer_t *writer)
 
     writer->current ^= 1;
     buffer = &writer->buffers[writer->current];
-    if (batch_wait_buffer(writer, buffer) != 0)
-        return -1;
+    if (buffer->in_flight) {
+        uint64_t wait_start = rdb_metrics_now_ns();
+
+        if (batch_wait_buffer(writer, buffer) != 0) {
+            g_rdb_metrics.buffer_wait_ns += metrics_elapsed(wait_start);
+            return -1;
+        }
+        g_rdb_metrics.buffer_wait_ns += metrics_elapsed(wait_start);
+    }
     buffer->len = 0;
     buffer->written = 0;
     return 0;
@@ -326,24 +388,38 @@ static int batch_append_bytes(rdb_batch_writer_t *writer,
 
 int rdb_batch_writer_init(rdb_batch_writer_t *writer, int fd)
 {
+    uint64_t phase_start;
+
     if (writer == NULL || fd < 0)
         return -1;
+    phase_start = rdb_metrics_now_ns();
     memset(writer, 0, sizeof(*writer));
     writer->fd = fd;
     writer->buffer_size = KVS_PERSIST_BUFFER_SIZE;
     writer->check_single = strcmp(g_config.CHECK_MODE, "single") == 0;
     writer->check_all = strcmp(g_config.CHECK_MODE, "all") == 0;
-    if (!writer->check_single && !writer->check_all)
+    if (!writer->check_single && !writer->check_all) {
+        g_rdb_metrics.writer_setup_ns += metrics_elapsed(phase_start);
         return -1;
+    }
+    g_rdb_metrics.writer_setup_ns += metrics_elapsed(phase_start);
 
+    phase_start = rdb_metrics_now_ns();
     writer->buffers[0].data = malloc(writer->buffer_size);
     writer->buffers[1].data = malloc(writer->buffer_size);
+    g_rdb_metrics.buffer_alloc_ns += metrics_elapsed(phase_start);
     if (writer->buffers[0].data == NULL || writer->buffers[1].data == NULL)
         goto fail;
-    if (io_uring_queue_init(2, &writer->ring, 0) != 0)
+    phase_start = rdb_metrics_now_ns();
+    if (io_uring_queue_init(2, &writer->ring, 0) != 0) {
+        g_rdb_metrics.ring_init_ns += metrics_elapsed(phase_start);
         goto fail;
+    }
+    g_rdb_metrics.ring_init_ns += metrics_elapsed(phase_start);
     writer->ring_initialized = 1;
+    phase_start = rdb_metrics_now_ns();
     writer->total_crc = (uint32_t)crc32(0, Z_NULL, 0);
+    g_rdb_metrics.crc_init_ns += metrics_elapsed(phase_start);
     return 0;
 
 fail:

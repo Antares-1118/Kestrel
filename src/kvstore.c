@@ -213,6 +213,9 @@ static int start_bgsave(void)
         return 1;
     if (active_engine.ops == NULL || file_path == NULL)
         return -1;
+    if (strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0 &&
+        rdb_snapshot_fd_init(file_path) != 0)
+        return -1;
 
     length = snprintf(bgsave_status_path, sizeof(bgsave_status_path),//准备状态文件
                       "%s.bgsave.status", file_path);
@@ -235,7 +238,7 @@ static int start_bgsave(void)
         struct timespec start_time;
         struct timespec finish_time;
         const rdb_save_metrics_t *metrics;
-        char status[256];
+        char status[512];
         int result;
 
         rdb_save_metrics_reset();
@@ -254,13 +257,20 @@ static int start_bgsave(void)
                               "SAVED %" PRIu64 " %" PRIu64
                               " %" PRIu64 " %" PRIu64 " %" PRIu64
                               " %" PRIu64 " %" PRIu64 " %" PRIu64
-                              " %" PRIu64 " %" PRIu64 "\n",
+                              " %" PRIu64 " %" PRIu64 " %" PRIu64
+                              " %" PRIu64 " %" PRIu64 " %" PRIu64
+                              " %" PRIu64 "\n",
                               timespec_to_ns(&start_time),
                               timespec_to_ns(&finish_time),
                               metrics->open_ns,
                               metrics->writer_init_ns,
+                              metrics->writer_setup_ns,
+                              metrics->buffer_alloc_ns,
+                              metrics->ring_init_ns,
+                              metrics->crc_init_ns,
                               metrics->serialize_ns,
                               metrics->io_wait_ns,
+                              metrics->buffer_wait_ns,
                               metrics->fdatasync_ns,
                               metrics->rename_ns,
                               metrics->writer_destroy_ns,
@@ -320,6 +330,12 @@ int init_kvengine(void){
         return -1;
     }
 
+    if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0 &&
+       rdb_snapshot_fd_init(file_path) != 0){
+        printf("RDB file open failed\n");
+        return -1;
+    }
+
     if(strcmp(g_config.PERSISTENCE_MODE, "AOF") == 0 &&
        wal_init(log_path) != 0){
         printf("WAL file open failed\n");
@@ -332,6 +348,7 @@ int init_kvengine(void){
 void dest_kvengine(void){
 
     wal_destroy();
+    rdb_snapshot_fd_destroy();
     if (active_engine.ops != NULL)
         active_engine.ops->destroy(active_engine.instance);
     if (file_path != NULL)
@@ -377,6 +394,29 @@ static int set_response(response_buffer_t *response, const char *format, ...)
     va_end(args);
     return length;
 }
+
+static int set_response_literal(response_buffer_t *response,
+                                const char *text, size_t length)
+{
+    if (response == NULL || text == NULL || length > (size_t)INT_MAX)
+        return -1;
+    if (response->capacity <= length) {
+        char *buffer = mem_alloc(length + 1);
+
+        if (buffer == NULL)
+            return -1;
+        if (response->data != NULL)
+            mem_free(response->data);
+        response->data = buffer;
+        response->capacity = length + 1;
+    }
+    memcpy(response->data, text, length);
+    response->data[length] = '\0';
+    return (int)length;
+}
+
+#define SET_LITERAL_RESPONSE(response, literal) \
+    set_response_literal((response), (literal), sizeof(literal) - 1)
 
 static int persist_request(resp_request_t *request)
 {
@@ -443,12 +483,14 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
             return set_response(response, "-ERR Wrong CMD!\r\n");
         ret = active_engine.ops->set(active_engine.instance, key, value);
         if (ret < 0)
-            return set_response(response, "-ERR Set failed\r\n");
+            return SET_LITERAL_RESPONSE(
+                response, "-ERR Set failed\r\n");
         if (ret != 0)
-            return set_response(response, "+EXIST\r\n");
+            return SET_LITERAL_RESPONSE(response, "+EXIST\r\n");
         if (persist_request(request) != 0)
-            return set_response(response, "-ERR WAL write failed\r\n");
-        return set_response(response, "+OK\r\n");
+            return SET_LITERAL_RESPONSE(
+                response, "-ERR WAL write failed\r\n");
+        return SET_LITERAL_RESPONSE(response, "+OK\r\n");
 
     case KVS_CMD_GET:
         if (request->argc != 2 || key == NULL)

@@ -748,7 +748,7 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 	uint64_t phase_start;
 
 	phase_start = rdb_metrics_now_ns();
-	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	fd = rdb_snapshot_fd_prepare(path);
 	rdb_save_metrics_add_open(rdb_metrics_now_ns() - phase_start);
 	if(fd < 0) return -1;
 	phase_start = rdb_metrics_now_ns();
@@ -776,7 +776,7 @@ cleanup:
 		rdb_save_metrics_add_writer_destroy(rdb_metrics_now_ns() - phase_start);
 	}
 	phase_start = rdb_metrics_now_ns();
-	close(fd);
+	rdb_snapshot_fd_release(fd);
 	rdb_save_metrics_add_close(rdb_metrics_now_ns() - phase_start);
 	return ret;
 }
