@@ -744,12 +744,20 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 	int fd, ret = -1;
 	rdb_batch_writer_t writer;
 	int writer_initialized = 0;
+	int serializing = 0;
+	uint64_t phase_start;
 
+	phase_start = rdb_metrics_now_ns();
 	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	rdb_save_metrics_add_open(rdb_metrics_now_ns() - phase_start);
 	if(fd < 0) return -1;
+	phase_start = rdb_metrics_now_ns();
 	if(rdb_batch_writer_init(&writer, fd) != 0) goto cleanup;
+	rdb_save_metrics_add_writer_init(rdb_metrics_now_ns() - phase_start);
 	writer_initialized = 1;
 
+	rdb_save_metrics_serialize_begin();
+	serializing = 1;
 	for(rbtree_node *node = inst->root == inst->nil ? inst->nil : rbtree_mini(inst, inst->root);
 		node != inst->nil; node = rbtree_successor(inst, node)){
 		const char *value = node->value;
@@ -757,8 +765,11 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 		                           value, strlen(value)) != 0)
 			goto cleanup;
 	}
+	rdb_save_metrics_serialize_end();
+	serializing = 0;
 	if(rdb_batch_writer_finish(&writer) == 0) ret = 0;
 cleanup:
+	if(serializing) rdb_save_metrics_serialize_end();
 	if(writer_initialized) rdb_batch_writer_destroy(&writer);
 	close(fd);
 	return ret;

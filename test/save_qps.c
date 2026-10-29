@@ -13,6 +13,15 @@ typedef enum {
     MODE_REDIS_BGSAVE
 } save_mode_t;
 
+typedef struct {
+    uint64_t open_ns;
+    uint64_t writer_init_ns;
+    uint64_t serialize_ns;
+    uint64_t io_wait_ns;
+    uint64_t fdatasync_ns;
+    uint64_t rename_ns;
+} save_metrics_t;
+
 static uint64_t monotonic_ns(void)
 {
     struct timespec now;
@@ -155,14 +164,15 @@ static int valid_record_count(uint64_t count)
 }
 
 static int wait_bgsave_complete(const char *status_path,
-                                uint64_t *save_time_ns)
+                                uint64_t *save_time_ns,
+                                save_metrics_t *metrics)
 {
     struct timeval begin;
 
     gettimeofday(&begin, NULL);
     for (;;) {
         struct timeval now;
-        char status[96];
+        char status[256];
         FILE *file = fopen(status_path, "r");
 
         if (file != NULL) {
@@ -170,8 +180,17 @@ static int wait_bgsave_complete(const char *status_path,
                 uint64_t start_ns;
                 uint64_t finish_ns;
 
-                if (sscanf(status, "SUCCESS %" SCNu64 " %" SCNu64,
-                           &start_ns, &finish_ns) == 2) {
+                if (sscanf(status,
+                           "SAVED %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64 " %" SCNu64,
+                           &start_ns, &finish_ns,
+                           &metrics->open_ns,
+                           &metrics->writer_init_ns,
+                           &metrics->serialize_ns,
+                           &metrics->io_wait_ns,
+                           &metrics->fdatasync_ns,
+                           &metrics->rename_ns) == 8) {
                     fclose(file);
                     if (finish_ns < start_ns) {
                         fprintf(stderr, "invalid background SAVE timing\n");
@@ -202,6 +221,7 @@ int main(int argc, char *argv[])
 {
     recv_buffer_t recv_buffer = {0};
     save_mode_t mode = MODE_KVSTORE;
+    save_metrics_t metrics = {0};
     uint64_t port;
     uint64_t record_count;
     uint64_t save_qps;
@@ -259,7 +279,7 @@ int main(int argc, char *argv[])
 
     if (mode == MODE_KVSTORE) {
         if (resp_insert(connfd, &recv_buffer, "SAVE") != 0 ||
-            wait_bgsave_complete(status_path, &save_time_ns) != 0)
+            wait_bgsave_complete(status_path, &save_time_ns, &metrics) != 0)
             goto out_socket;
     } else {
         uint64_t start_ns = monotonic_ns();
@@ -285,6 +305,17 @@ int main(int argc, char *argv[])
     printf("records=%" PRIu64 ", save time=%" PRIu64
            " us, save_qps=%" PRIu64 "\n",
            record_count, save_time_us, save_qps);
+    if (mode == MODE_KVSTORE) {
+        printf("stages_us: open=%" PRIu64 ", writer_init=%" PRIu64
+               ", serialize=%" PRIu64 ", io_wait=%" PRIu64
+               ", fdatasync=%" PRIu64 ", rename=%" PRIu64 "\n",
+               metrics.open_ns / UINT64_C(1000),
+               metrics.writer_init_ns / UINT64_C(1000),
+               metrics.serialize_ns / UINT64_C(1000),
+               metrics.io_wait_ns / UINT64_C(1000),
+               metrics.fdatasync_ns / UINT64_C(1000),
+               metrics.rename_ns / UINT64_C(1000));
+    }
 
     if (mode == MODE_KVSTORE) {
         remove("./kvs_file");

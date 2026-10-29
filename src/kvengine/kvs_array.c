@@ -461,15 +461,22 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
     int result = -1;
     rdb_batch_writer_t writer;
     int writer_initialized = 0;
+    int serializing = 0;
+    uint64_t phase_start = rdb_metrics_now_ns();
     int fd = open(file_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    rdb_save_metrics_add_open(rdb_metrics_now_ns() - phase_start);
     if(fd < 0){
         printf("list no exist\n");
         return -1;
     }
+    phase_start = rdb_metrics_now_ns();
     if(rdb_batch_writer_init(&writer, fd) != 0)
         goto save_cleanup;
+    rdb_save_metrics_add_writer_init(rdb_metrics_now_ns() - phase_start);
     writer_initialized = 1;
 
+    rdb_save_metrics_serialize_begin();
+    serializing = 1;
     for(int i=0; i<inst->total; i++){
         const char *key = inst->table[i].key;
         const char *value = inst->table[i].value;
@@ -477,10 +484,14 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
                                    value, strlen(value)) != 0)
             goto save_cleanup;
     }
+    rdb_save_metrics_serialize_end();
+    serializing = 0;
     if (rdb_batch_writer_finish(&writer) == 0)
         result = 0;
 
 save_cleanup:
+    if(serializing)
+        rdb_save_metrics_serialize_end();
     if(writer_initialized)
         rdb_batch_writer_destroy(&writer);
     close(fd);

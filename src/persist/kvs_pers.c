@@ -9,9 +9,79 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 #include <liburing.h>
 
+static rdb_save_metrics_t g_rdb_metrics;
+static uint64_t g_serialize_start_ns;
+static uint64_t g_serialize_io_wait_start_ns;
+
+uint64_t rdb_metrics_now_ns(void)
+{
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return 0;
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+           (uint64_t)now.tv_nsec;
+}
+
+static uint64_t metrics_elapsed(uint64_t start)
+{
+    uint64_t finish = rdb_metrics_now_ns();
+
+    return start != 0 && finish >= start ? finish - start : 0;
+}
+
+void rdb_save_metrics_reset(void)
+{
+    memset(&g_rdb_metrics, 0, sizeof(g_rdb_metrics));
+    g_serialize_start_ns = 0;
+    g_serialize_io_wait_start_ns = 0;
+}
+
+const rdb_save_metrics_t *rdb_save_metrics_get(void)
+{
+    return &g_rdb_metrics;
+}
+
+void rdb_save_metrics_add_open(uint64_t elapsed_ns)
+{
+    g_rdb_metrics.open_ns += elapsed_ns;
+}
+
+void rdb_save_metrics_add_writer_init(uint64_t elapsed_ns)
+{
+    g_rdb_metrics.writer_init_ns += elapsed_ns;
+}
+
+void rdb_save_metrics_serialize_begin(void)
+{
+    g_serialize_start_ns = rdb_metrics_now_ns();
+    g_serialize_io_wait_start_ns = g_rdb_metrics.io_wait_ns;
+}
+
+void rdb_save_metrics_serialize_end(void)
+{
+    uint64_t elapsed;
+    uint64_t io_wait_elapsed;
+
+    if (g_serialize_start_ns == 0)
+        return;
+    elapsed = metrics_elapsed(g_serialize_start_ns);
+    io_wait_elapsed = g_rdb_metrics.io_wait_ns -
+                      g_serialize_io_wait_start_ns;
+    g_rdb_metrics.serialize_ns += elapsed > io_wait_elapsed
+                                      ? elapsed - io_wait_elapsed : 0;
+    g_serialize_start_ns = 0;
+    g_serialize_io_wait_start_ns = 0;
+}
+
+void rdb_save_metrics_add_rename(uint64_t elapsed_ns)
+{
+    g_rdb_metrics.rename_ns += elapsed_ns;
+}
 
 rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset){
 //将kv记录二进制化到堆中的结构体中
@@ -167,9 +237,12 @@ static int batch_wait_one(rdb_batch_writer_t *writer)
     struct io_uring_cqe *cqe;
     rdb_batch_buffer_t *buffer;
     int result;
+    uint64_t wait_start;
 
+    wait_start = rdb_metrics_now_ns();
     if (io_uring_wait_cqe(&writer->ring, &cqe) < 0)
         return -1;
+    g_rdb_metrics.io_wait_ns += metrics_elapsed(wait_start);
     buffer = io_uring_cqe_get_data(cqe);
     result = cqe->res;
     io_uring_cqe_seen(&writer->ring, cqe);
@@ -272,14 +345,60 @@ int rdb_batch_writer_append(rdb_batch_writer_t *writer,
                             const char *key, size_t key_len,
                             const char *value, size_t value_len)
 {
+    rdb_batch_buffer_t *buffer;
+    unsigned char *cursor;
+    size_t payload_len, record_len, available;
     uint32_t key_len32, value_len32, record_crc;
     uLong crc;
 
     if (writer == NULL || writer->failed || key == NULL || value == NULL ||
-        key_len > UINT32_MAX || value_len > UINT32_MAX)
+        key_len > UINT32_MAX || value_len > UINT32_MAX ||
+        key_len > SIZE_MAX - value_len ||
+        key_len + value_len > SIZE_MAX - sizeof(key_len32) -
+                              sizeof(value_len32))
         return -1;
     key_len32 = (uint32_t)key_len;
     value_len32 = (uint32_t)value_len;
+    payload_len = sizeof(key_len32) + key_len +
+                  sizeof(value_len32) + value_len;
+    if (writer->check_single && payload_len > SIZE_MAX - sizeof(record_crc))
+        return -1;
+    record_len = payload_len +
+                 (writer->check_single ? sizeof(record_crc) : 0);
+
+    buffer = &writer->buffers[writer->current];
+    available = writer->buffer_size - buffer->len;
+    if (record_len <= available) {
+        cursor = (unsigned char *)buffer->data + buffer->len;
+        memcpy(cursor, &key_len32, sizeof(key_len32));
+        cursor += sizeof(key_len32);
+        memcpy(cursor, key, key_len);
+        cursor += key_len;
+        memcpy(cursor, &value_len32, sizeof(value_len32));
+        cursor += sizeof(value_len32);
+        memcpy(cursor, value, value_len);
+
+        if (writer->check_single) {
+            record_crc = (uint32_t)crc32(
+                crc32(0, Z_NULL, 0),
+                (const Bytef *)buffer->data + buffer->len,
+                (uInt)payload_len);
+            memcpy(cursor + value_len, &record_crc, sizeof(record_crc));
+        } else {
+            writer->total_crc = (uint32_t)crc32(
+                writer->total_crc,
+                (const Bytef *)buffer->data + buffer->len,
+                (uInt)payload_len);
+        }
+
+        buffer->len += record_len;
+        if (buffer->len == writer->buffer_size &&
+            batch_flush_current(writer) != 0) {
+            writer->failed = 1;
+            return -1;
+        }
+        return 0;
+    }
 
     if (writer->check_single) {
         crc = crc32(0, Z_NULL, 0);
@@ -314,8 +433,6 @@ int rdb_batch_writer_finish(rdb_batch_writer_t *writer)
         goto fail;
     if (batch_wait_buffer(writer, &writer->buffers[0]) != 0 ||
         batch_wait_buffer(writer, &writer->buffers[1]) != 0)
-        goto fail;
-    if (fdatasync(writer->fd) != 0)
         goto fail;
     return 0;
 

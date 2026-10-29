@@ -147,7 +147,6 @@ static const kvs_engine_t engines[] = {
 static kvs_engine_t active_engine;
 
 static pid_t bgsave_pid = -1;
-static char bgsave_temp_path[PATH_MAX];
 static char bgsave_status_path[PATH_MAX];
 static char bgsave_status_temp_path[PATH_MAX];
 
@@ -198,12 +197,10 @@ static void reap_bgsave(void)
         return;
 
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {//子进程非正常退出或退出码非0,bgsave失败
-        unlink(bgsave_temp_path);//删除临时文件
         (void)write_bgsave_status("FAILED\n");
         fprintf(stderr, "Background save failed\n");
     }
     bgsave_pid = -1;
-    bgsave_temp_path[0] = '\0';
 }
 
 static int start_bgsave(void)
@@ -217,10 +214,6 @@ static int start_bgsave(void)
     if (active_engine.ops == NULL || file_path == NULL)
         return -1;
 
-    length = snprintf(bgsave_temp_path, sizeof(bgsave_temp_path),
-                      "%s.bgsave.%ld.tmp", file_path, (long)getpid());//准备临时文件
-    if (length < 0 || (size_t)length >= sizeof(bgsave_temp_path))
-        return -1;
     length = snprintf(bgsave_status_path, sizeof(bgsave_status_path),//准备状态文件
                       "%s.bgsave.status", file_path);
     if (length < 0 || (size_t)length >= sizeof(bgsave_status_path))
@@ -230,44 +223,49 @@ static int start_bgsave(void)
                       bgsave_status_path);//准备状态更新文件
     if (length < 0 || (size_t)length >= sizeof(bgsave_status_temp_path))
         return -1;
-    unlink(bgsave_temp_path);
     if (write_bgsave_status("RUNNING\n") != 0)
         return -1;
 
     pid = fork();
     if (pid < 0) {
         (void)write_bgsave_status("FAILED\n");
-        bgsave_temp_path[0] = '\0';
         return -1;
     }
     if (pid == 0) {
         struct timespec start_time;
         struct timespec finish_time;
-        char status[96];
+        const rdb_save_metrics_t *metrics;
+        char status[256];
         int result;
 
+        rdb_save_metrics_reset();
         if (clock_gettime(CLOCK_MONOTONIC, &start_time) != 0)
             result = -1;
         else
             result = active_engine.ops->save(active_engine.instance,
-                                             bgsave_temp_path);
-        if (result == 0 && rename(bgsave_temp_path, file_path) != 0)
-            result = -1;
+                                             file_path);
         if (result == 0) {
             int length;
 
             if (clock_gettime(CLOCK_MONOTONIC, &finish_time) != 0)
                 result = -1;
+            metrics = rdb_save_metrics_get();
             length = snprintf(status, sizeof(status),
-                              "SUCCESS %" PRIu64 " %" PRIu64 "\n",
+                              "SAVED %" PRIu64 " %" PRIu64
+                              " %" PRIu64 " %" PRIu64 " %" PRIu64
+                              " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
                               timespec_to_ns(&start_time),
-                              timespec_to_ns(&finish_time));
+                              timespec_to_ns(&finish_time),
+                              metrics->open_ns,
+                              metrics->writer_init_ns,
+                              metrics->serialize_ns,
+                              metrics->io_wait_ns,
+                              metrics->fdatasync_ns,
+                              metrics->rename_ns);
             if (result == 0 &&
                 (length < 0 || (size_t)length >= sizeof(status) ||
                  write_bgsave_status(status) != 0))
                 result = -1;
-        } else {
-            unlink(bgsave_temp_path);
         }
         if (result != 0)
             (void)write_bgsave_status("FAILED\n");
