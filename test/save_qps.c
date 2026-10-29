@@ -20,6 +20,8 @@ typedef struct {
     uint64_t io_wait_ns;
     uint64_t fdatasync_ns;
     uint64_t rename_ns;
+    uint64_t writer_destroy_ns;
+    uint64_t close_ns;
 } save_metrics_t;
 
 static uint64_t monotonic_ns(void)
@@ -183,14 +185,17 @@ static int wait_bgsave_complete(const char *status_path,
                 if (sscanf(status,
                            "SAVED %" SCNu64 " %" SCNu64
                            " %" SCNu64 " %" SCNu64 " %" SCNu64
-                           " %" SCNu64 " %" SCNu64 " %" SCNu64,
+                           " %" SCNu64 " %" SCNu64 " %" SCNu64
+                           " %" SCNu64 " %" SCNu64,
                            &start_ns, &finish_ns,
                            &metrics->open_ns,
                            &metrics->writer_init_ns,
                            &metrics->serialize_ns,
                            &metrics->io_wait_ns,
                            &metrics->fdatasync_ns,
-                           &metrics->rename_ns) == 8) {
+                           &metrics->rename_ns,
+                           &metrics->writer_destroy_ns,
+                           &metrics->close_ns) == 10) {
                     fclose(file);
                     if (finish_ns < start_ns) {
                         fprintf(stderr, "invalid background SAVE timing\n");
@@ -306,15 +311,31 @@ int main(int argc, char *argv[])
            " us, save_qps=%" PRIu64 "\n",
            record_count, save_time_us, save_qps);
     if (mode == MODE_KVSTORE) {
+        uint64_t categorized_ns = metrics.open_ns +
+                                  metrics.writer_init_ns +
+                                  metrics.serialize_ns +
+                                  metrics.io_wait_ns +
+                                  metrics.fdatasync_ns +
+                                  metrics.rename_ns +
+                                  metrics.writer_destroy_ns +
+                                  metrics.close_ns;
+        uint64_t other_ns = save_time_ns > categorized_ns
+                                ? save_time_ns - categorized_ns : 0;
+
         printf("stages_us: open=%" PRIu64 ", writer_init=%" PRIu64
                ", serialize=%" PRIu64 ", io_wait=%" PRIu64
-               ", fdatasync=%" PRIu64 ", rename=%" PRIu64 "\n",
+               ", fdatasync=%" PRIu64 ", rename=%" PRIu64
+               ", writer_destroy=%" PRIu64 ", close=%" PRIu64
+               ", other=%" PRIu64 "\n",
                metrics.open_ns / UINT64_C(1000),
                metrics.writer_init_ns / UINT64_C(1000),
                metrics.serialize_ns / UINT64_C(1000),
                metrics.io_wait_ns / UINT64_C(1000),
                metrics.fdatasync_ns / UINT64_C(1000),
-               metrics.rename_ns / UINT64_C(1000));
+               metrics.rename_ns / UINT64_C(1000),
+               metrics.writer_destroy_ns / UINT64_C(1000),
+               metrics.close_ns / UINT64_C(1000),
+               other_ns / UINT64_C(1000));
     }
 
     if (mode == MODE_KVSTORE) {

@@ -492,9 +492,14 @@ static int kvs_array_rdb_save(kvs_array_t *inst, const char* file_path){
 save_cleanup:
     if(serializing)
         rdb_save_metrics_serialize_end();
-    if(writer_initialized)
+    if(writer_initialized) {
+        phase_start = rdb_metrics_now_ns();
         rdb_batch_writer_destroy(&writer);
+        rdb_save_metrics_add_writer_destroy(rdb_metrics_now_ns() - phase_start);
+    }
+    phase_start = rdb_metrics_now_ns();
     close(fd);
+    rdb_save_metrics_add_close(rdb_metrics_now_ns() - phase_start);
     return result;
 }
 

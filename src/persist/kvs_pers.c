@@ -83,6 +83,16 @@ void rdb_save_metrics_add_rename(uint64_t elapsed_ns)
     g_rdb_metrics.rename_ns += elapsed_ns;
 }
 
+void rdb_save_metrics_add_writer_destroy(uint64_t elapsed_ns)
+{
+    g_rdb_metrics.writer_destroy_ns += elapsed_ns;
+}
+
+void rdb_save_metrics_add_close(uint64_t elapsed_ns)
+{
+    g_rdb_metrics.close_ns += elapsed_ns;
+}
+
 rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset){
 //将kv记录二进制化到堆中的结构体中
     uint32_t key_len = (uint32_t)strlen(key);

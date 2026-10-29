@@ -53,6 +53,8 @@ typedef struct rdb_save_metrics {
     uint64_t io_wait_ns;
     uint64_t fdatasync_ns;
     uint64_t rename_ns;
+    uint64_t writer_destroy_ns;
+    uint64_t close_ns;
 } rdb_save_metrics_t;
 
 uint64_t rdb_metrics_now_ns(void);
@@ -63,6 +65,8 @@ void rdb_save_metrics_add_writer_init(uint64_t elapsed_ns);
 void rdb_save_metrics_serialize_begin(void);
 void rdb_save_metrics_serialize_end(void);
 void rdb_save_metrics_add_rename(uint64_t elapsed_ns);
+void rdb_save_metrics_add_writer_destroy(uint64_t elapsed_ns);
+void rdb_save_metrics_add_close(uint64_t elapsed_ns);
 
 rdb_write_req_t *build_record(const char*key, const char*value, off_t offset);
 rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset);

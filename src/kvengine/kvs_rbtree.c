@@ -770,8 +770,14 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 	if(rdb_batch_writer_finish(&writer) == 0) ret = 0;
 cleanup:
 	if(serializing) rdb_save_metrics_serialize_end();
-	if(writer_initialized) rdb_batch_writer_destroy(&writer);
+	if(writer_initialized) {
+		phase_start = rdb_metrics_now_ns();
+		rdb_batch_writer_destroy(&writer);
+		rdb_save_metrics_add_writer_destroy(rdb_metrics_now_ns() - phase_start);
+	}
+	phase_start = rdb_metrics_now_ns();
 	close(fd);
+	rdb_save_metrics_add_close(rdb_metrics_now_ns() - phase_start);
 	return ret;
 }
 

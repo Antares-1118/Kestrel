@@ -253,7 +253,8 @@ static int start_bgsave(void)
             length = snprintf(status, sizeof(status),
                               "SAVED %" PRIu64 " %" PRIu64
                               " %" PRIu64 " %" PRIu64 " %" PRIu64
-                              " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                              " %" PRIu64 " %" PRIu64 " %" PRIu64
+                              " %" PRIu64 " %" PRIu64 "\n",
                               timespec_to_ns(&start_time),
                               timespec_to_ns(&finish_time),
                               metrics->open_ns,
@@ -261,7 +262,9 @@ static int start_bgsave(void)
                               metrics->serialize_ns,
                               metrics->io_wait_ns,
                               metrics->fdatasync_ns,
-                              metrics->rename_ns);
+                              metrics->rename_ns,
+                              metrics->writer_destroy_ns,
+                              metrics->close_ns);
             if (result == 0 &&
                 (length < 0 || (size_t)length >= sizeof(status) ||
                  write_bgsave_status(status) != 0))
