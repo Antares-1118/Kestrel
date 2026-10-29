@@ -5,7 +5,6 @@ typedef struct{
 
     char server_ip[64];
     int port;
-    int m2s_port;
     char log_level[16];
     char file_path[256];
     char ROLE[16];

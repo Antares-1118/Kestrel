@@ -34,6 +34,59 @@
 
 static int tcp_recv_all(int fd, void *buffer, size_t length);
 static int connect_tcp_port(const char *ip, int port);
+static int sync_send_all(int fd, const void *buffer, size_t len);
+
+static pthread_mutex_t full_sync_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t full_sync_cond = PTHREAD_COND_INITIALIZER;
+static int full_sync_fd = -1;
+static uint32_t full_sync_type;
+
+static int send_repl_handshake(int fd, uint32_t type)
+{
+	struct kvs_repl_handshake handshake = {
+		.magic = htonl(KVS_REPL_HANDSHAKE_MAGIC),
+		.type = htonl(type),
+	};
+
+	return sync_send_all(fd, &handshake, sizeof(handshake));
+}
+
+int kvs_replication_accept_full_sync(int fd, uint32_t type)
+{
+	int result = 0;
+
+	if (fd < 0 || (type != KVS_REPL_FULL_RDMA &&
+	               type != KVS_REPL_FULL_SENDFILE))
+		return -1;
+	pthread_mutex_lock(&full_sync_mutex);
+	if (full_sync_fd >= 0) {
+		result = -1;
+	} else {
+		full_sync_fd = fd;
+		full_sync_type = type;
+		pthread_cond_signal(&full_sync_cond);
+	}
+	pthread_mutex_unlock(&full_sync_mutex);
+	return result;
+}
+
+static int wait_full_sync_connection(uint32_t expected_type)
+{
+	int fd;
+
+	pthread_mutex_lock(&full_sync_mutex);
+	for (;;) {
+		while (full_sync_fd < 0)
+			pthread_cond_wait(&full_sync_cond, &full_sync_mutex);
+		fd = full_sync_fd;
+		full_sync_fd = -1;
+		if (full_sync_type == expected_type)
+			break;
+		close(fd);
+	}
+	pthread_mutex_unlock(&full_sync_mutex);
+	return fd;
+}
 
 static int sync_send_all(int fd, const void *buffer, size_t len)
 {
@@ -75,18 +128,11 @@ static void log_sync_rate(const char *mode, const char *side,
 //==========================================首次同步/RDMA接口↓================================================
 // RDMA 控制消息类型。
 enum {
-	RDMA_SYNC_REQUEST = 1,
 	RDMA_SYNC_METADATA = 2,
 	RDMA_SYNC_REGION = 3,
 	RDMA_SYNC_FINISHED = 4,
 	RDMA_SYNC_ACK = 5
 };
-
-// 从节点发给主节点的同步请求。
-typedef struct {
-	uint32_t type;
-	uint32_t reserved;
-} rdma_sync_request_t;
 
 // 主节点发给从节点的临时文件元数据。
 typedef struct {
@@ -496,7 +542,7 @@ static int start_daemon_forwarder(const char *slave_ip,
 				  repl_forwarder_t *forwarder)
 {
 	struct sockaddr_un address = {0};
-	struct repl_ipc_target target = {.port = g_config.m2s_port};
+	struct repl_ipc_target target = {.port = g_config.port};
 	struct repl_ipc_status status = {.status = -1};
 	int last_errno = ENOENT;
 
@@ -547,7 +593,7 @@ static int start_network_forwarder(const char *slave_ip,
 	struct sockaddr_in address = {0};
 
 	address.sin_family = AF_INET;
-	address.sin_port = htons(g_config.m2s_port);
+	address.sin_port = htons(g_config.port);
 	if (inet_pton(AF_INET, slave_ip, &address.sin_addr) != 1)
 		return -1;
 	for (int retry = 0; retry < 30; retry++) {
@@ -563,8 +609,14 @@ static int start_network_forwarder(const char *slave_ip,
 	}
 	if (forwarder->forward_fd < 0) {
 		fprintf(stderr, "NETWORK 增量同步连接从节点失败: %s:%d: %s\n",
-		        slave_ip, g_config.m2s_port, strerror(errno));
+		        slave_ip, g_config.port, strerror(errno));
 			return -1;
+	}
+	if (send_repl_handshake(forwarder->forward_fd,
+	                        KVS_REPL_INCREMENTAL) != 0) {
+		close(forwarder->forward_fd);
+		forwarder->forward_fd = -1;
+		return -1;
 	}
 	atomic_store_explicit(&repl_network_capture_enabled, 1,
 	                      memory_order_release);
@@ -840,9 +892,7 @@ static int rdma_write_snapshot(rdma_conn_t conns[RDMA_DATA_QP_COUNT],
 
 static int rdma_master_client_session(unsigned short port)
 {
-	int control_listen_fd = -1;
 	int control_fd = -1;
-	struct sockaddr_in control_addr = {0};
 	struct sockaddr_in local_addr = {0};
 	struct sockaddr_in slave_addr = {0};
 	socklen_t slave_addr_len = sizeof(slave_addr);
@@ -850,7 +900,6 @@ static int rdma_master_client_session(unsigned short port)
 	struct rdma_cm_event *event = NULL;
 	rdma_conn_t conns[RDMA_DATA_QP_COUNT] = {0};
 	struct rdma_conn_param param = {0};
-	rdma_sync_request_t request = {0};
 	rdma_sync_metadata_t metadata = {0};
 	rdma_sync_region_t region = {0};
 	rdma_sync_result_t finished = {.type = RDMA_SYNC_FINISHED};
@@ -863,33 +912,16 @@ static int rdma_master_client_session(unsigned short port)
 	int forwarder_started = 0;
 	int ret = -1;
 
-	control_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (control_listen_fd < 0)
-		goto cleanup;
-	{
-		int reuse = 1;
-		setsockopt(control_listen_fd, SOL_SOCKET, SO_REUSEADDR,
-		           &reuse, sizeof(reuse));
-	}
-	control_addr.sin_family = AF_INET;
-	control_addr.sin_port = htons(port);
-	control_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-	if (bind(control_listen_fd, (struct sockaddr *)&control_addr,
-	         sizeof(control_addr)) != 0 || listen(control_listen_fd, 8) != 0)
-		goto cleanup;
-	control_fd = accept(control_listen_fd, (struct sockaddr *)&slave_addr,
-	                    &slave_addr_len);
+	control_fd = wait_full_sync_connection(KVS_REPL_FULL_RDMA);
 	if (control_fd < 0 ||
-	    tcp_recv_all(control_fd, &request, sizeof(request)) != 0 ||
-	    request.type != RDMA_SYNC_REQUEST)
+	    getpeername(control_fd, (struct sockaddr *)&slave_addr,
+	                &slave_addr_len) != 0)
 		goto cleanup;
 	if (getsockname(control_fd, (struct sockaddr *)&local_addr,
 	                &local_addr_len) != 0)
 		goto cleanup;
 	close(control_fd);
 	control_fd = -1;
-	close(control_listen_fd);
-	control_listen_fd = -1;
 
 	slave_addr.sin_port = htons(port);
 	local_addr.sin_port = 0;
@@ -954,7 +986,6 @@ cleanup:
 	repl_queue_clear();
 	if (snapshot != NULL) mem_free(snapshot);
 	if (control_fd >= 0) close(control_fd);
-	if (control_listen_fd >= 0) close(control_listen_fd);
 	for (int i = RDMA_DATA_QP_COUNT - 1; i >= 0; --i)
 		rdma_conn_cleanup(&conns[i]);
 	return ret;
@@ -979,7 +1010,6 @@ static int rdma_slave_server_session(unsigned short port)
 	struct sockaddr_in addr = {0};
 	struct rdma_conn_param param = {0};
 	struct rdma_cm_event *event = NULL;
-	rdma_sync_request_t request = {.type = RDMA_SYNC_REQUEST};
 	rdma_sync_metadata_t metadata = {0};
 	rdma_sync_region_t region = {0};
 	rdma_sync_result_t result = {0};
@@ -1003,7 +1033,7 @@ static int rdma_slave_server_session(unsigned short port)
 		goto cleanup;
 	control_fd = connect_tcp_port(g_config.server_ip, port);
 	if (control_fd < 0 ||
-	    sync_send_all(control_fd, (const char *)&request, sizeof(request)) != 0)
+	    send_repl_handshake(control_fd, KVS_REPL_FULL_RDMA) != 0)
 		goto cleanup;
 	close(control_fd);
 	control_fd = -1;
@@ -1237,8 +1267,8 @@ static int connect_tcp_port(const char *ip, int port)
 
 static int sendfile_sync_master(void)
 {
-	int listen_fd = -1, client_fd = -1, file_fd = -1, result = -1;
-	struct sockaddr_in address = {0}, peer = {0};
+	int client_fd = -1, file_fd = -1, result = -1;
+	struct sockaddr_in peer = {0};
 	socklen_t peer_len = sizeof(peer);
 	char *snapshot = NULL;
 	size_t snapshot_len = 0;
@@ -1246,24 +1276,10 @@ static int sendfile_sync_master(void)
 	repl_forwarder_t forwarder = {.forward_fd = -1};
 	int forwarder_started = 0;
 
-	listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (listen_fd < 0) return -1;
-	int reuse = 1;
-	setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-	address.sin_family = AF_INET;
-	address.sin_port = htons((unsigned short)g_config.m2s_port);
-	address.sin_addr.s_addr = htonl(INADDR_ANY);
-	if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-		fprintf(stderr, "主节点 sendfile bind %d 失败: %s\n",
-		        g_config.m2s_port, strerror(errno));
+	client_fd = wait_full_sync_connection(KVS_REPL_FULL_SENDFILE);
+	if (client_fd < 0 ||
+	    getpeername(client_fd, (struct sockaddr *)&peer, &peer_len) != 0)
 		goto cleanup;
-	}
-	if (listen(listen_fd, 1) != 0) {
-		fprintf(stderr, "主节点 sendfile listen 失败: %s\n", strerror(errno));
-		goto cleanup;
-	}
-	client_fd = accept(listen_fd, (struct sockaddr *)&peer, &peer_len);
-	if (client_fd < 0) goto cleanup;
 	{
 		char slave_ip[INET_ADDRSTRLEN];
 		if (inet_ntop(AF_INET, &peer.sin_addr, slave_ip, sizeof(slave_ip)) == NULL ||
@@ -1303,22 +1319,22 @@ cleanup:
 	repl_queue_clear();
 	if (file_fd >= 0) close(file_fd);
 	if (client_fd >= 0) close(client_fd);
-	if (listen_fd >= 0) close(listen_fd);
 	mem_free(snapshot);
 	return result;
 }
 
 static int sendfile_sync_slave(void)
 {
-	int fd = connect_tcp_port(g_config.server_ip, g_config.m2s_port);
+	int fd = connect_tcp_port(g_config.server_ip, g_config.port);
 	uint64_t net_len, snapshot_len;
 	struct timespec transfer_start, transfer_end;
 	char *snapshot = NULL;
 	void *inst = sync_engine_instance();
 	char ack = 1;
-	if (fd < 0 || inst == NULL) {
+	if (fd < 0 || inst == NULL ||
+	    send_repl_handshake(fd, KVS_REPL_FULL_SENDFILE) != 0) {
 		fprintf(stderr, "从节点 sendfile connect %s:%d 失败或引擎无效: %s\n",
-		        g_config.server_ip, g_config.m2s_port,
+		        g_config.server_ip, g_config.port,
 		        fd < 0 ? strerror(errno) : g_config.ENGINE);
 		if (fd >= 0) close(fd);
 		return -1;

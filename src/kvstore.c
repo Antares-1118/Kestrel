@@ -818,15 +818,12 @@ int main(){
 
     int ret = config_load("./config/config.ini", &g_config);
 
-    int port_1 = g_config.port;
-    int port_2 = g_config.m2s_port;
-
     if(init_kvengine() != 0){
         mem_destroy();
         return 1;
     }
 
-    ntyco_start(port_1, port_2, execute_request);
+    ntyco_start(g_config.port, execute_request);
 
     dest_kvengine();
 

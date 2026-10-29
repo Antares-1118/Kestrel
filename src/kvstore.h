@@ -48,7 +48,7 @@ typedef int (*msg_alloc_handler)(resp_request_t *request,
                                  response_buffer_t *response);
 
 extern int reactor_start(unsigned short port, msg_handler handler);
-extern int ntyco_start(int port_1, int port_2, msg_alloc_handler handler);
+extern int ntyco_start(int port, msg_alloc_handler handler);
 int kvs_identify_command(const char *name, size_t length);
 extern int proactor_start(int port, msg_handler handler);
 

@@ -286,8 +286,15 @@ static int connect_replica(const struct repl_ipc_target *target)
     for (int retry = 0; retry < 30; retry++) {
         fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd >= 0 &&
-            connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0)
-            return fd;
+            connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0) {
+            struct kvs_repl_handshake handshake = {
+                .magic = htonl(KVS_REPL_HANDSHAKE_MAGIC),
+                .type = htonl(KVS_REPL_INCREMENTAL),
+            };
+
+            if (send_all(fd, &handshake, sizeof(handshake)) == 0)
+                return fd;
+        }
         if (fd >= 0)
             close(fd);
         fd = -1;

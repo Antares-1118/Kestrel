@@ -4,6 +4,7 @@
 
 #include "nty_coroutine.h"
 #include "../config.h"
+#include "../ebpf/repl_ipc.h"
 #include "../kvstore.h"
 #include "../replication/kvs_replication.h"
 #include "../RESP2/kvs_resp.h"
@@ -17,7 +18,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define REPL_TCP_PORT 2003
 #define CLIENT_READ_BUFFER_SIZE 8192
 #define CLIENT_ARG_CACHE_SIZE 8
 
@@ -189,6 +189,8 @@ void server_reader(void *arg) {
 	recv_buf_init(&recv_buf);
 	recv_buf_init(&response_buf);
 	int connection_error = 0;
+	int close_fd = 1;
+	int connection_classified = is_replication;
 
 	while (!connection_error) {//接收请求字节流并扩容缓冲区
 		if (recv_buf_reserve(&recv_buf, CLIENT_READ_BUFFER_SIZE) != 0)
@@ -202,6 +204,42 @@ void server_reader(void *arg) {
 		recv_buf.buf[recv_buf.offset + recv_buf.len] = '\0';
 
 		while (recv_buf.len > 0) {//处理请求
+			if (!connection_classified) {
+				struct kvs_repl_handshake handshake;
+
+				if (recv_buf.len >= (int)sizeof(handshake)) {
+					memcpy(&handshake, recv_buf.buf + recv_buf.offset,
+					       sizeof(handshake));
+					if (ntohl(handshake.magic) == KVS_REPL_HANDSHAKE_MAGIC) {
+						uint32_t type = ntohl(handshake.type);
+
+						recv_buf_consume(&recv_buf, sizeof(handshake));
+						connection_classified = 1;
+						if (type == KVS_REPL_INCREMENTAL &&
+						    strcmp(g_config.ROLE, "SLAVE") == 0) {
+							is_replication = 1;
+							continue;
+						}
+						if ((type == KVS_REPL_FULL_RDMA ||
+						     type == KVS_REPL_FULL_SENDFILE) &&
+						    strcmp(g_config.ROLE, "MASTER") == 0 &&
+						    recv_buf.len == 0 &&
+						    kvs_replication_accept_full_sync(fd, type) == 0) {
+							close_fd = 0;
+							connection_error = 1;
+							break;
+						}
+						connection_error = 1;
+						break;
+					}
+					connection_classified = 1;
+				} else if ((unsigned char)recv_buf.buf[recv_buf.offset] ==
+				           (unsigned char)(KVS_REPL_HANDSHAKE_MAGIC >> 24)) {
+					break;
+				} else {
+					connection_classified = 1;
+				}
+			}
 			resp_request_t request = {0};
 			size_t consumed = 0;
 			int status = resp_decode_request_inplace_cached(
@@ -270,8 +308,8 @@ void server_reader(void *arg) {
 				    recv_buf_append(&response_buf, response.data,
 				                    response_len) <= 0)
 					connection_error = 1;
-				/* 2000 端口上的普通客户端仍然需要命令响应。
-				 * 2003 端口是主节点到从节点的单向复制流，不发送 +OK，
+				/* 普通客户端仍然需要命令响应。
+				 * 同端口上的主从复制流是单向的，不发送 +OK，
 				 * 普通客户端响应先拼接，当前接收批次处理完后统一发送。 */
 			}
 
@@ -290,7 +328,8 @@ void server_reader(void *arg) {
 		}
 	}
 
-	close(fd);
+	if (close_fd)
+		close(fd);
 	if (is_replication)
 		kvs_replication_notify_disconnect();
 	if (response.data != NULL)
@@ -352,53 +391,7 @@ void server(void *arg) {
 }
 //=======================================客户端服务↑===============================================
 
-//===================================从节点增量同步监听服务↓=======================================
-
-void replication_server(void *arg)
-{
-	unsigned short port = *(unsigned short *)arg;
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
-	struct sockaddr_in local = {0};
-
-	if (fd < 0) {
-		perror("增量同步 socket");
-		return;
-	}
-	local.sin_family = AF_INET;
-	local.sin_port = htons(port);
-	local.sin_addr.s_addr = htonl(INADDR_ANY);
-	if (bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0 ||
-	    listen(fd, 8) != 0) {
-		perror("增量同步 bind/listen");
-		close(fd);
-		return;
-	}
-	//printf("从节点增量同步监听端口: %u\n", port);
-	while (1) {
-		struct sockaddr_in remote = {0};
-		socklen_t remote_len = sizeof(remote);
-		int conn_fd = accept(fd, (struct sockaddr *)&remote, &remote_len);
-		reader_arg_t *reader_arg;
-		nty_coroutine *reader = NULL;
-		if (conn_fd < 0)
-			continue;
-		reader_arg = mem_alloc(sizeof(*reader_arg));
-		if (reader_arg == NULL) {
-			close(conn_fd);
-			continue;
-		}
-		reader_arg->fd = conn_fd;
-		reader_arg->is_replication = 1;
-		//("从节点: 主节点已连接增量同步端口，fd=%d\n", conn_fd);
-		if (nty_coroutine_create(&reader, server_reader, reader_arg) != 0) {
-			mem_free(reader_arg);
-			close(conn_fd);
-		}
-	}
-}
-//===================================从节点增量同步监听服务↑=======================================
-
-int ntyco_start(int port_1, int port_2, msg_alloc_handler handler) {
+int ntyco_start(int port, msg_alloc_handler handler) {
 
 	kvs_handler = handler;
 
@@ -407,22 +400,17 @@ int ntyco_start(int port_1, int port_2, msg_alloc_handler handler) {
 	//int port = atoi(argv[1]);
 
 	nty_coroutine *co = NULL;
-	nty_coroutine *repl_co = NULL;
-	unsigned short repl_port = g_config.m2s_port;
-
 	if(strcmp(g_config.ROLE, "MASTER")==0){
 		// 普通客户端由 NtyCo 协程处理；RDMA CM 在独立线程中运行,避免阻塞整个协程调度器
-		nty_coroutine_create(&co, server, &port_1);
-		if (kvs_replication_start((unsigned short)port_2, 1) != 0)
+		nty_coroutine_create(&co, server, &port);
+		if (kvs_replication_start((unsigned short)port, 1) != 0)
 			fprintf(stderr, "主节点首次同步线程启动失败\n");
 	}
 
 	if(strcmp(g_config.ROLE, "SLAVE")==0){
 		//从节点客户端服务和 RDMA 主从连接也分别运行，互不阻塞。
-		nty_coroutine_create(&co, server, &port_1);
-		//2003 专门接收 eBPF 转发的增量命令,不对普通客户端使用
-		nty_coroutine_create(&repl_co, replication_server, &repl_port);
-		if (kvs_replication_start((unsigned short)port_2, 0) != 0)
+		nty_coroutine_create(&co, server, &port);
+		if (kvs_replication_start((unsigned short)port, 0) != 0)
 			fprintf(stderr, "从节点首次同步线程启动失败\n");
 	}
 	nty_schedule_run();
