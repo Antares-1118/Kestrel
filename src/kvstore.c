@@ -73,39 +73,101 @@ int kvs_identify_command(const char *name, size_t length)
     return KVS_CMD_COUNT;
 }
 
-enum kvs_engine_type {
-    KVS_ENGINE_INVALID = 0,
-    KVS_ENGINE_ARRAY,
-    KVS_ENGINE_RBTREE,
-    KVS_ENGINE_HASH,
-    KVS_ENGINE_SKIPTABLE,
+typedef struct {
+    int (*create)(void *instance, const char *path);
+    void (*destroy)(void *instance);
+    int (*set)(void *instance, char *key, char *value);
+    char *(*get)(void *instance, char *key);
+    int (*del)(void *instance, char *key);
+    int (*mod)(void *instance, char *key, char *value);
+    int (*exist)(void *instance, char *key);
+    int (*save)(void *instance, const char *path);
+} kvs_engine_ops_t;
+
+typedef struct {
+    const char *name;
+    void *instance;
+    size_t instance_size;
+    const kvs_engine_ops_t *ops;
+} kvs_engine_t;
+
+#define DEFINE_ENGINE_ADAPTERS(tag, type, create_fn, destroy_fn, set_fn,      \
+                               get_fn, del_fn, mod_fn, exist_fn, save_fn)     \
+    static int tag##_create(void *p, const char *path)                        \
+    { return create_fn((type *)p, path); }                                    \
+    static void tag##_destroy(void *p)                                        \
+    { (void)destroy_fn((type *)p); }                                          \
+    static int tag##_set(void *p, char *key, char *value)                     \
+    { return set_fn((type *)p, key, value); }                                 \
+    static char *tag##_get(void *p, char *key)                                \
+    { return get_fn((type *)p, key); }                                        \
+    static int tag##_del(void *p, char *key)                                  \
+    { return del_fn((type *)p, key); }                                        \
+    static int tag##_mod(void *p, char *key, char *value)                     \
+    { return mod_fn((type *)p, key, value); }                                 \
+    static int tag##_exist(void *p, char *key)                                \
+    { return exist_fn((type *)p, key); }                                      \
+    static int tag##_save(void *p, const char *path)                          \
+    { return save_fn((type *)p, path); }                                      \
+    static const kvs_engine_ops_t tag##_ops = {                               \
+        .create = tag##_create, .destroy = tag##_destroy,                     \
+        .set = tag##_set, .get = tag##_get, .del = tag##_del,                 \
+        .mod = tag##_mod, .exist = tag##_exist, .save = tag##_save,           \
+    }
+
+DEFINE_ENGINE_ADAPTERS(array, kvs_array_t, kvs_array_create,
+                       kvs_array_destroy, kvs_array_set, kvs_array_get,
+                       kvs_array_del, kvs_array_mod, kvs_array_exist,
+                       kvs_array_save);
+DEFINE_ENGINE_ADAPTERS(rbtree, kvs_rbtree_t, kvs_rbtree_create,
+                       kvs_rbtree_destroy, kvs_rbtree_set, kvs_rbtree_get,
+                       kvs_rbtree_del, kvs_rbtree_mod, kvs_rbtree_exist,
+                       kvs_rbtree_save);
+DEFINE_ENGINE_ADAPTERS(hash, kvs_hash_t, kvs_hash_create,
+                       kvs_hash_destroy, kvs_hash_set, kvs_hash_get,
+                       kvs_hash_delete, kvs_hash_mod, kvs_hash_exist,
+                       kvs_hash_save);
+DEFINE_ENGINE_ADAPTERS(skiptable, kvs_skiptable_t, kvs_st_create,
+                       kvs_st_destory, kvs_st_set, kvs_st_get,
+                       kvs_st_delete, kvs_st_mod, kvs_st_exist,
+                       kvs_st_save);
+
+static const kvs_engine_t engines[] = {
+    {"ARRAY", &global_array, sizeof(global_array), &array_ops},
+    {"RBTREE", &global_rbtree, sizeof(global_rbtree), &rbtree_ops},
+    {"HASH", &global_hash, sizeof(global_hash), &hash_ops},
+    {"SKIPTABLE", &global_skiptable, sizeof(global_skiptable), &skiptable_ops},
 };
 
-static enum kvs_engine_type active_engine;
+static kvs_engine_t active_engine;
 
-static enum kvs_engine_type identify_engine(const char *name)
+static int select_engine(const char *name)
 {
-    if (strcmp(name, "ARRAY") == 0) return KVS_ENGINE_ARRAY;
-    if (strcmp(name, "RBTREE") == 0) return KVS_ENGINE_RBTREE;
-    if (strcmp(name, "HASH") == 0) return KVS_ENGINE_HASH;
-    if (strcmp(name, "SKIPTABLE") == 0) return KVS_ENGINE_SKIPTABLE;
-    return KVS_ENGINE_INVALID;
+    for (size_t i = 0; i < sizeof(engines) / sizeof(engines[0]); i++) {
+        if (strcmp(name, engines[i].name) == 0) {
+            active_engine = engines[i];
+            return 0;
+        }
+    }
+    return -1;
 }
 
 int init_kvengine(void){
-	active_engine = identify_engine(g_config.ENGINE);
+	if (select_engine(g_config.ENGINE) != 0) {
+		printf("Error engine type\n");
+		return -1;
+	}
 
     //===================日志初始化==========================
     if(file_path != NULL){
         mem_free(file_path);
     }
     file_path = mem_alloc(strlen(g_config.file_path)+1);
-    strcpy(file_path, g_config.file_path);
-    //printf("%s\n", file_path);
     if(file_path==NULL){
         printf("File_path error!\n");
         return -1;
     }
+    strcpy(file_path, g_config.file_path);
     mem_free(log_path);
     log_path = file2log(file_path);
     if (log_path == NULL) {
@@ -114,33 +176,9 @@ int init_kvengine(void){
     }
     //===================日志初始化结束==========================
 
-    if(active_engine == KVS_ENGINE_ARRAY){
-        memset(&global_array, 0 ,sizeof(kvs_array_t));
-        if(kvs_array_create(&global_array, file_path) != 0) return -1;
-    }
-
-    else if(active_engine == KVS_ENGINE_RBTREE){
-        memset(&global_rbtree, 0 ,sizeof(kvs_rbtree_t));
-        if(kvs_rbtree_create(&global_rbtree, file_path) != 0) return -1;
-    }
-
-    else if(active_engine == KVS_ENGINE_HASH){
-        memset(&global_hash, 0 ,sizeof(kvs_hash_t));
-        if(kvs_hash_create(&global_hash, file_path) != 0) return -1;
-    }
-
-    else if(active_engine == KVS_ENGINE_SKIPTABLE){
-        memset(&global_skiptable, 0 ,sizeof(kvs_skiptable_t));
-        //kvs_st_init(&global_skiptable);
-        //int ret = kvs_st_load(&global_skiptable, file_path);
-        int ret = kvs_st_create(&global_skiptable, file_path);
-        if(ret != 0){
-            printf("File load failed: load_file\n");
-            return -1;
-        }
-    }
-    else{
-        printf("Error engine type\n");
+    memset(active_engine.instance, 0, active_engine.instance_size);
+    if (active_engine.ops->create(active_engine.instance, file_path) != 0) {
+        printf("File load failed: load_file\n");
         return -1;
     }
 
@@ -156,31 +194,15 @@ int init_kvengine(void){
 void dest_kvengine(void){
 
     wal_destroy();
-
-    if(active_engine == KVS_ENGINE_ARRAY){
-        kvs_array_destroy(&global_array);
+    if (active_engine.ops != NULL)
+        active_engine.ops->destroy(active_engine.instance);
+    if (file_path != NULL)
         mem_free(file_path);
-    }
-
-    if(active_engine == KVS_ENGINE_RBTREE){
-        kvs_rbtree_destroy(&global_rbtree);
-        mem_free(file_path);
-    }
-
-
-    if(active_engine == KVS_ENGINE_HASH){
-        kvs_hash_destroy(&global_hash);
-        mem_free(file_path);
-    }
-
-    if(active_engine == KVS_ENGINE_SKIPTABLE){
-        kvs_st_destory(&global_skiptable);
-    }
-
-    mem_free(file_path);
-    mem_free(log_path);
+    if (log_path != NULL)
+        mem_free(log_path);
     file_path = NULL;
     log_path = NULL;
+    memset(&active_engine, 0, sizeof(active_engine));
 }
 
 
@@ -247,482 +269,101 @@ static int persist_request(resp_request_t *request)
     return ret;
 }
 
-int kvs_filter_protocol(char **tokens, int count,
-                        response_buffer_t *response,
-                        resp_request_t *request){
+int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, resp_request_t *request){
+    char *key;
+    char *value;
+    char *result;
+    int cmd;
+    int ret;
 
-    if(tokens == NULL || count == 0 || tokens[0] == NULL ||
-       response == NULL || request == NULL)
+    if (tokens == NULL || count <= 0 || tokens[0] == NULL ||
+        response == NULL || request == NULL || active_engine.ops == NULL)
         return -1;
 
-	int cmd = request->command_id;
-	if (cmd < 0 || cmd >= KVS_CMD_COUNT) {
-		cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
-		request->command_id = cmd;
-	}
-
-    int length = 0;
-    int ret = 0;
-    char *opnd_1=NULL;
-    char *opnd_2=NULL;
-    //printf("%s",request->argv[0]);
-    if(request->argc>1){
-        
-        opnd_1 = request->argv[1];
-        //printf("%s",request->argv[1]);
-    }
-    if(request->argc>2){
-        
-        opnd_2 = request->argv[2];
-        //printf("%s",request->argv[2]);
+    cmd = request->command_id;
+    if (cmd < 0 || cmd >= KVS_CMD_COUNT) {
+        cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
+        request->command_id = cmd;
     }
 
-    /* ECHO 与存储引擎无关，并且不写入 AOF。 */
+    key = request->argc > 1 ? request->argv[1] : NULL;
+    value = request->argc > 2 ? request->argv[2] : NULL;
+
     if (cmd == KVS_CMD_ECHO) {
-        if (request->argc != 2 || opnd_1 == NULL)
-            return set_response(response, "-ERR wrong number of arguments for 'echo' command\r\n");
+        if (request->argc != 2 || key == NULL)
+            return set_response(response,
+                "-ERR wrong number of arguments for 'echo' command\r\n");
         return set_response(response, "$%zu\r\n%s\r\n",
-                            request->argv_len[1], opnd_1);
+                            request->argv_len[1], key);
     }
 
-    
-    if(active_engine == KVS_ENGINE_ARRAY){
-        switch(cmd){
-            case KVS_CMD_SET:
-                if(opnd_1 == NULL||opnd_2 == NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                ret = kvs_array_set(&global_array, opnd_1, opnd_2);
+    switch (cmd) {
+    case KVS_CMD_SET:
+        if (request->argc != 3 || key == NULL || value == NULL)
+            return set_response(response, "-ERR Wrong CMD!\r\n");
+        ret = active_engine.ops->set(active_engine.instance, key, value);
+        if (ret < 0)
+            return set_response(response, "-ERR Set failed\r\n");
+        if (ret != 0)
+            return set_response(response, "+EXIST\r\n");
+        if (persist_request(request) != 0)
+            return set_response(response, "-ERR WAL write failed\r\n");
+        return set_response(response, "+OK\r\n");
 
-                if(ret < 0){
-                    length = set_response(response, "-ERR Set failed\r\n\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+EXIST\r\n");
-                }                     
-                break;
+    case KVS_CMD_GET:
+        if (request->argc != 2 || key == NULL)
+            return set_response(response, "-ERR Wrong CMD!\r\n");
+        result = active_engine.ops->get(active_engine.instance, key);
+        if (result == NULL)
+            return set_response(response, "+NO EXIST\r\n");
+        return set_response(response, "$%zu\r\n%s\r\n",
+                            strlen(result), result);
 
-            case KVS_CMD_GET:
-                if(opnd_1 == NULL||opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                char * result = kvs_array_get(&global_array, opnd_1);
-                if(result == NULL){
-                    length = set_response(response, "+NO EXIST\r\n");
-                }
-                else{
-                    length = set_response(response, "$%zu\r\n%s\r\n", strlen(result), result);
-                }
-                break;
-            
-            case KVS_CMD_DEL:
-                if(opnd_1 == NULL||opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                ret = kvs_array_del(&global_array, opnd_1);
-                if(ret < 0){
-                    length = set_response(response, "-ERR Delete failed\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+NO EXIST\r\n");
-                }     
-                break;
+    case KVS_CMD_DEL:
+        if (request->argc != 2 || key == NULL)
+            return set_response(response, "-ERR Wrong CMD!\r\n");
+        ret = active_engine.ops->del(active_engine.instance, key);
+        if (ret < 0)
+            return set_response(response, "-ERR Delete failed\r\n");
+        if (ret != 0)
+            return set_response(response, "+NO EXIST\r\n");
+        if (persist_request(request) != 0)
+            return set_response(response, "-ERR WAL write failed\r\n");
+        return set_response(response, "+OK\r\n");
 
-            case KVS_CMD_MOD:
-                if(opnd_1 == NULL||opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                ret = kvs_array_mod(&global_array, opnd_1, opnd_2);
-                if(ret < 0){
-                    length = set_response(response, "-ERR Mod failed\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+NO EXIST\r\n");
-                }   
-                break;
-            
-            case KVS_CMD_EXIST:
-                if(opnd_1 == NULL||opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                ret = kvs_array_exist(&global_array, opnd_1);
-                if(ret == 0){
-                    length = set_response(response, "+EXIST\r\n");
-                }
-                else if(ret == 1){
-                    length = set_response(response, "+NO EXIST\r\n");
-                }
-                break;
+    case KVS_CMD_MOD:
+        if (request->argc != 3 || key == NULL || value == NULL)
+            return set_response(response, "-ERR Wrong CMD!\r\n");
+        ret = active_engine.ops->mod(active_engine.instance, key, value);
+        if (ret < 0)
+            return set_response(response, "-ERR Mod failed\r\n");
+        if (ret != 0)
+            return set_response(response, "+NO EXIST\r\n");
+        if (persist_request(request) != 0)
+            return set_response(response, "-ERR WAL write failed\r\n");
+        return set_response(response, "+OK\r\n");
 
-            case KVS_CMD_SAVE:
-                if(opnd_1 != NULL||opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                ret = kvs_array_save(&global_array, file_path);
-                if(ret == 0){
-                    length = set_response(response, "+SAVED\r\n");
-                }
-                else if(ret != 0){
-                    length = set_response(response, "-ERR Save failed\r\n");
-                }
-                break;
-                
-            default:
-                length = set_response(response, "-ERR Wrong CMD!\r\n");
-                break;
-        }
+    case KVS_CMD_EXIST:
+        if (request->argc != 2 || key == NULL)
+            return set_response(response, "-ERR Wrong CMD!\r\n");
+        ret = active_engine.ops->exist(active_engine.instance, key);
+        if (ret == 0)
+            return set_response(response, "+EXIST\r\n");
+        if (ret == 1)
+            return set_response(response, "+NO EXIST\r\n");
+        return set_response(response, "-ERR Exist failed\r\n");
+
+    case KVS_CMD_SAVE:
+        if (request->argc != 1)
+            return set_response(response, "-ERR Wrong CMD!\r\n");
+        ret = active_engine.ops->save(active_engine.instance, file_path);
+        if (ret == 0)
+            return set_response(response, "+SAVED\r\n");
+        return set_response(response, "-ERR Save failed\r\n");
+
+    default:
+        return set_response(response, "-ERR Wrong CMD!\r\n");
     }
-
-    if(active_engine == KVS_ENGINE_RBTREE){
-//rbtree
-        switch(cmd){
-            case KVS_CMD_SET:
-                if(opnd_1 == NULL || opnd_2 == NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                ret = kvs_rbtree_set(&global_rbtree, opnd_1, opnd_2);
-                if(ret < 0){
-                    length = set_response(response, "-ERR Set failed\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+EXIST\r\n");
-                }                 
-                break;
-
-            case KVS_CMD_GET:{
-                if(opnd_1 == NULL || opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                char * result = kvs_rbtree_get(&global_rbtree, opnd_1);
-                if(result == NULL){
-                    length = set_response(response, "+NO EXIST\r\n");
-                }
-                else{
-                    length = set_response(response, "$%zu\r\n%s\r\n", strlen(result), result);
-                }
-                break;
-            }
-            case KVS_CMD_DEL:
-                if(opnd_1 == NULL || opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                ret = kvs_rbtree_del(&global_rbtree, opnd_1);
-                if(ret < 0){
-                    length = set_response(response, "-ERR Delete failed\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+NO EXIST\r\n");
-                }     
-                break;
-
-            case KVS_CMD_MOD:
-                if(opnd_1 == NULL || opnd_2 == NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                ret = kvs_rbtree_mod(&global_rbtree, opnd_1, opnd_2);
-                if(ret < 0){
-                    length = set_response(response, "-ERR Mod failed\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+NO EXIST\r\n");
-                }   
-                break;
-            
-            case KVS_CMD_EXIST:
-                if(opnd_1 == NULL || opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                ret = kvs_rbtree_exist(&global_rbtree, opnd_1);
-                if(ret == 0){
-                    length = set_response(response, "+EXIST\r\n");
-                }
-                else if(ret == 1){
-                    length = set_response(response, "+NO EXIST\r\n");
-                }
-                break;
-
-            case KVS_CMD_SAVE:
-                if(opnd_1 != NULL || opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                ret = kvs_rbtree_save(&global_rbtree, file_path);
-                if(ret == 0){
-                    length = set_response(response, "+SAVED\r\n");
-                }else{
-                    length = set_response(response, "-ERR Save failed\r\n");
-                }
-                break;
-                
-            default:
-                length = set_response(response, "-ERR Wrong CMD!\r\n");
-                break;
-        }
-    }
-
-    if(active_engine == KVS_ENGINE_HASH){
-        switch(cmd){
-            case KVS_CMD_SET:
-                if(opnd_1 == NULL || opnd_2 == NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                ret = kvs_hash_set(&global_hash, opnd_1, opnd_2);
-                if(ret < 0){
-                    length = set_response(response, "-ERR Set failed\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+EXIST\r\n");
-                }                 
-                break;
-
-            case KVS_CMD_GET:{
-                if(opnd_1 == NULL || opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                char * result = kvs_hash_get(&global_hash, opnd_1);
-                if(result == NULL){
-                    length = set_response(response, "+NO EXIST\r\n");
-                }
-                else{
-                    length = set_response(response, "$%zu\r\n%s\r\n", strlen(result), result);
-                }
-                break;
-            }
-            case KVS_CMD_DEL:
-                if(opnd_1 == NULL || opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                ret = kvs_hash_delete(&global_hash, opnd_1);
-                if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+NO EXIST\r\n");
-                }     
-                break;
-
-            case KVS_CMD_MOD:
-                if(opnd_1 == NULL || opnd_2 == NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                ret = kvs_hash_mod(&global_hash, opnd_1, opnd_2);
-                if(ret < 0){
-                    length = set_response(response, "-ERR Mod failed\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+NO EXIST\r\n");
-                }   
-                break;
-            
-            case KVS_CMD_EXIST:
-                if(opnd_1 == NULL || opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                ret = kvs_hash_exist(&global_hash, opnd_1);
-                if(ret == 0){
-                    length = set_response(response, "+EXIST\r\n");
-                }
-                else if(ret == 1){
-                    length = set_response(response, "+NO EXIST\r\n");
-                }
-                break;
-
-            case KVS_CMD_SAVE:
-                if(opnd_1 != NULL || opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;
-                }
-                ret = kvs_hash_save(&global_hash, file_path);
-                if(ret == 0){
-                    length = set_response(response, "+SAVED\r\n");
-                }else{
-                    length = set_response(response, "-ERR Save failed\r\n");
-                }
-                break;
-
-            default:
-                length = set_response(response, "-ERR Wrong CMD!\r\n");
-                break;
-        }
-    }
-//SKIPTABLE
-    if(active_engine == KVS_ENGINE_SKIPTABLE){
-        switch(cmd){
-            case KVS_CMD_SET:
-                if(opnd_1 == NULL||opnd_2 == NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                ret = kvs_st_set(&global_skiptable, opnd_1, opnd_2);
-                if(ret < 0){
-                    length = set_response(response, "-ERR Set failed\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+EXIST\r\n");
-                }                 
-                break;
-
-            case KVS_CMD_GET:{
-                if(opnd_1 == NULL||opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                char *result = kvs_st_get(&global_skiptable, opnd_1);
-                if(result == NULL){
-                    length = set_response(response, "+NO EXIST\r\n");
-                }
-                else{
-                    length = set_response(response, "$%zu\r\n%s\r\n", strlen(result), result);
-                }
-                break;
-            }
-            case KVS_CMD_DEL:
-                if(opnd_1 == NULL||opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                ret = kvs_st_delete(&global_skiptable, opnd_1);
-                if(ret < 0){
-                    length = set_response(response, "-ERR Delete failed\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+NO EXIST\r\n");
-                }
-                break;
-
-            case KVS_CMD_MOD:
-                if(opnd_1 == NULL||opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                ret = kvs_st_mod(&global_skiptable, opnd_1, opnd_2);
-                if(ret < 0){
-                    length = set_response(response, "-ERR Mod failed\r\n");
-                }
-                else if(ret == 0){
-                    if (persist_request(request) != 0)
-                        length = set_response(response, "-ERR WAL write failed\r\n");
-                    else
-                        length = set_response(response, "+OK\r\n");
-                }
-                else{
-                    length = set_response(response, "+NO EXIST\r\n");
-                }   
-                break;
-            
-            case KVS_CMD_EXIST:
-                if(opnd_1 == NULL||opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                ret = kvs_st_exist(&global_skiptable, opnd_1);
-                if(ret == 0){
-                    length = set_response(response, "+EXIST\r\n");
-                }
-                else if(ret == 1){
-                    length = set_response(response, "+NO EXIST\r\n");
-                }
-                break;
-
-            case KVS_CMD_SAVE:
-                if(opnd_1 != NULL||opnd_2 != NULL){
-                    length = set_response(response, "-ERR Wrong CMD!\r\n");
-                    break;               
-                }
-                ret = kvs_st_save(&global_skiptable, file_path);
-                if(ret == 0){
-                    length = set_response(response, "+SAVED\r\n");
-                }
-                else if(ret != 0){
-                    length = set_response(response, "-ERR Save failed\r\n");
-                }
-                break;
-
-            default:
-                length = set_response(response, "-ERR Wrong CMD!\r\n");
-                break;
-        }
-    }
-    return length;
 }
 
 int execute_request(resp_request_t *request, response_buffer_t *response){
