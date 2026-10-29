@@ -3,9 +3,12 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "kvstore.h"
 #include "replication/kvs_replication.h"
@@ -145,21 +148,58 @@ static kvs_engine_t active_engine;
 
 static pid_t bgsave_pid = -1;
 static char bgsave_temp_path[PATH_MAX];
+static char bgsave_status_path[PATH_MAX];
+static char bgsave_status_temp_path[PATH_MAX];
+
+static uint64_t timespec_to_ns(const struct timespec *value)
+{
+    return (uint64_t)value->tv_sec * UINT64_C(1000000000) +
+           (uint64_t)value->tv_nsec;
+}
+
+static int write_bgsave_status(const char *status)
+{
+    size_t length = strlen(status);
+    size_t written = 0;
+    int fd;
+
+    fd = open(bgsave_status_temp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return -1;
+    while (written < length) {
+        ssize_t result = write(fd, status + written, length - written);
+        if (result < 0 && errno == EINTR)
+            continue;
+        if (result <= 0) {
+            close(fd);
+            unlink(bgsave_status_temp_path);
+            return -1;
+        }
+        written += (size_t)result;
+    }
+    if (close(fd) != 0 ||
+        rename(bgsave_status_temp_path, bgsave_status_path) != 0) {
+        unlink(bgsave_status_temp_path);
+        return -1;
+    }
+    return 0;
+}
 
 static void reap_bgsave(void)
 {
     int status;
     pid_t pid;
 
-    if (bgsave_pid <= 0)
+    if (bgsave_pid <= 0)//无已有的子进程
         return;
 
-    pid = waitpid(bgsave_pid, &status, WNOHANG);
+    pid = waitpid(bgsave_pid, &status, WNOHANG);//回收,非阻塞式
     if (pid != bgsave_pid)
         return;
 
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        unlink(bgsave_temp_path);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {//子进程非正常退出或退出码非0,bgsave失败
+        unlink(bgsave_temp_path);//删除临时文件
+        (void)write_bgsave_status("FAILED\n");
         fprintf(stderr, "Background save failed\n");
     }
     bgsave_pid = -1;
@@ -171,30 +211,66 @@ static int start_bgsave(void)
     pid_t pid;
     int length;
 
-    reap_bgsave();
-    if (bgsave_pid > 0)
+    reap_bgsave();//回收已有结束的子进程
+    if (bgsave_pid > 0)//已有子进程正在SAVE
         return 1;
     if (active_engine.ops == NULL || file_path == NULL)
         return -1;
 
     length = snprintf(bgsave_temp_path, sizeof(bgsave_temp_path),
-                      "%s.bgsave.%ld.tmp", file_path, (long)getpid());
+                      "%s.bgsave.%ld.tmp", file_path, (long)getpid());//准备临时文件
     if (length < 0 || (size_t)length >= sizeof(bgsave_temp_path))
         return -1;
+    length = snprintf(bgsave_status_path, sizeof(bgsave_status_path),//准备状态文件
+                      "%s.bgsave.status", file_path);
+    if (length < 0 || (size_t)length >= sizeof(bgsave_status_path))
+        return -1;
+    length = snprintf(bgsave_status_temp_path,
+                      sizeof(bgsave_status_temp_path), "%s.tmp",
+                      bgsave_status_path);//准备状态更新文件
+    if (length < 0 || (size_t)length >= sizeof(bgsave_status_temp_path))
+        return -1;
     unlink(bgsave_temp_path);
+    if (write_bgsave_status("RUNNING\n") != 0)
+        return -1;
 
     pid = fork();
     if (pid < 0) {
+        (void)write_bgsave_status("FAILED\n");
         bgsave_temp_path[0] = '\0';
         return -1;
     }
     if (pid == 0) {
-        int result = active_engine.ops->save(active_engine.instance,
+        struct timespec start_time;
+        struct timespec finish_time;
+        char status[96];
+        int result;
+
+        if (clock_gettime(CLOCK_MONOTONIC, &start_time) != 0)
+            result = -1;
+        else
+            result = active_engine.ops->save(active_engine.instance,
                                              bgsave_temp_path);
         if (result == 0 && rename(bgsave_temp_path, file_path) != 0)
             result = -1;
-        if (result != 0)
+        if (result == 0) {
+            int length;
+
+            if (clock_gettime(CLOCK_MONOTONIC, &finish_time) != 0)
+                result = -1;
+            length = snprintf(status, sizeof(status),
+                              "SUCCESS %" PRIu64 " %" PRIu64 "\n",
+                              timespec_to_ns(&start_time),
+                              timespec_to_ns(&finish_time));
+            if (result == 0 &&
+                (length < 0 || (size_t)length >= sizeof(status) ||
+                 write_bgsave_status(status) != 0))
+                result = -1;
+        } else {
             unlink(bgsave_temp_path);
+        }
+        if (result != 0)
+            (void)write_bgsave_status("FAILED\n");
         _exit(result == 0 ? 0 : 1);
     }
 
