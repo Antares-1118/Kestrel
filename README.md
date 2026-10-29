@@ -131,7 +131,13 @@ redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -t set,get
 ./kvstore
 
 启动脚本插入数据并记录不同数据规模下SAVE的qps:
+./test/save_qps [kvstore|redis-save|redis-bgsave] <ip> <port> <record-count>
+
+# 不指定模式时默认使用 kvstore
 ./test/save_qps <ip> <port> <record-count>
+./test/save_qps kvstore <ip> <port> <record-count> [status-file]
+./test/save_qps redis-save <ip> <port> <record-count>
+./test/save_qps redis-bgsave <ip> <port> <record-count>
 ```
 ###### 测试结果
 |Data|kvstore|redis|
@@ -144,10 +150,11 @@ redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -t set,get
 ##### 性能优化
 <details>
 <summary>SAVE操作优化</summary>
-1. 从逐记录写请求改为4MiB聚合写(减少了内核块 I/O 请求数量): 旧实现虽然会批量调用 io_uring_submit(),但每条 KV 仍然单独构造一个[rdb_write_req_t + 序列化缓冲区 + io_uring write SQE], 10 万条记录大致对应10万个 write 请求; 现在分配固定的 4 MiB 连续缓冲区，把多条记录按 RDB 格式连续序列化, 缓冲区满后，整个 4 MiB 数据只提交一个 io_uring 写请求, 减少了io_uring SQE/CQE 数量/内核块 I/O 请求数量/请求提交和完成处理开销
-2. 引入双缓冲，重叠序列化与磁盘写入(并行 RDB 序列化): SAVE 现在使用两个 4 MiB 缓冲区, CPU 填充 A -> 提交 A 进行异步写入 -> CPU 同时填充 B -> 提交 B，等待并复用 A
-3. 消除逐记录临时内存分配: 现在 SAVE 开始时一次性分配两个 4 MiB 缓冲区，整个 SAVE 过程循环复用
+1. 从逐记录写请求改为4MiB聚合写(减少了内核块 I/O 请求数量): 多条记录先连续序列化到固定缓冲区，缓冲区满后以一个写请求提交，减少 io_uring SQE/CQE 和内核块 I/O 请求数量
+2. SAVE 统一使用两个4MiB缓冲区和 io_uring；快照超过单个缓冲区后，CPU填充一个缓冲区时内核可异步写入另一个缓冲区，实现序列化与写入重叠
+3. 消除逐记录临时内存分配，并为缓冲区内可容纳的完整记录提供连续序列化和单次CRC计算快速路径
 4. 来自上游HASH引擎改进(HASH 节点缓存 key/value 长度, HASH 节点改为连续内存布局)带来了收益
+5. RDB 文件描述符由父进程长期持有并由 BGSAVE 子进程继承复用，每次保存仅执行 ftruncate，避免重复 open/close；fork 前会校验 fd 与当前文件路径仍指向同一 inode
 </details>
 
 #### 3.增量持久化测试
@@ -497,14 +504,14 @@ bash run_long_command_test.sh
 
 **RDMA 模式:**
 
-1. 从节点先通过 TCP 控制连接发送同步请求；随后从节点监听 RDMA CM 连接，主节点建立 4 条 RC QP。
+1. 从节点先在服务端口上通过握手标识 RDMA 首次同步；统一监听器把该连接交给同步线程。随后从节点监听同一服务号的 RDMA CM 连接，主节点建立 4 条 RC QP。
 2. 主节点生成快照；从节点分配并注册接收缓冲区，将远端地址和 rkey 发给主节点。
 3. 主节点把快照分为 4 段，由 4 个工作线程使用 `IBV_WR_RDMA_WRITE` 并行写入从节点内存。每个 WR 最大 64 KiB，并按组产生完成事件。
 4. 主节点发送完成消息，从节点解析快照并返回 ACK；收到 ACK 后才进入实时增量转发。
 
 **SENDFILE 模式:**
 
-1. 主节点监听同步端口并接受从节点 TCP 连接，生成内存快照后写入匿名临时文件。
+1. 从节点在服务端口上通过握手标识 SENDFILE 首次同步，统一监听器把连接交给主节点同步线程；主节点生成内存快照后写入匿名临时文件。
 2. 主节点先发送快照长度，再用 `sendfile()` 将临时文件传输到从节点。
 3. 从节点接收快照、解析到当前引擎并返回 ACK；主节点收到 ACK 后进入实时增量转发。
 
@@ -517,7 +524,7 @@ bash run_long_command_test.sh
 
 **功能解决的问题:** 在全量快照生成和传输期间缓存后续写命令，并在快照加载完成后按序发送到从节点。
 
-**功能入口:** `start_repl_forwarder()` 根据 `REPLICATION_MODE` 选择 `EBPF` 或 `NETWORK`；从节点由 `replication_server()` 在同步端口接收并单向回放 RESP 命令。
+**功能入口:** `start_repl_forwarder()` 根据 `REPLICATION_MODE` 选择 `EBPF` 或 `NETWORK`；转发器连接从节点服务端口并发送增量握手，统一监听器随后在该连接上单向回放 RESP 命令。
 
 **公共行为:**
 
@@ -540,4 +547,10 @@ bash run_long_command_test.sh
 
 **关键代码:** `src/network/kvs_ntyco.c`、`src/replication/kvs_replication.c`、`src/ebpf/repl_bpf.c`、`src/ebpf/repl_forwarder.c`
 
+</details>
+
+## 面试题
+<details>
+<summary>面试题</summary>recv
+1. 方案选型: 为什么用ebpf/rdma做增量同步/首次同步?
 </details>
