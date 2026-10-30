@@ -86,8 +86,8 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -t set,get
 ##### 测试结果
 |method|HASH|ARRAY|RBTREE|SKIPTABLE|redis|
 |---|---|---|---|---|---|
-|set_qps|39644|8550|28319|24591|37907|
-|get_qps|39533|6708|29459|23995|37707|
+|set_qps|41322|8550|28319|24591|39346|
+|get_qps|41118|6708|29459|23995|39416|
 
 ##### 性能优化
 <details>
@@ -147,11 +147,13 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -t set,get
 |1w|6,816,632|2,756,940|
 |1k|3,095,975|525,663|
 
-save数据量不同时,每次save操作各步骤平均占比：
+<details>
+<summary>save数据量不同时,每次save操作各步骤平均占比：</summary>
 ![save_size: 1](./test/test_result/2/2.2/pie-1.png)
 ![save_size: 1k](./test/test_result/2/2.2/pie-1k.png)
 ![save_size: 10k](./test/test_result/2/2.2/pie-10k.png)
 ![save_size: 100k](./test/test_result/2/2.2/pie-100k.png)
+</details>
 
 ##### 性能优化
 <details>
@@ -186,16 +188,16 @@ save数据量不同时,每次save操作各步骤平均占比：
 ./kvstore
 
 使用redis-benchmark进行echo
-redis-benchmark -h <ip> -p <port> -n 100000 -q echo hello
+redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q echo hello
 
 使用redis-benchmark进行插入10w条数据:
-redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -t set
+redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 ```
 ##### 测试结果
 |method|echo|AOF关闭|AOF开启|
 |---|---|---|---|
-|kvstore|40290|32483|30809|
-|redis|37743|30340|13000|
+|kvstore|35260|34734|34094|
+|redis|34674|32916|14285|
 
 ##### 性能优化
 <details>
@@ -322,14 +324,13 @@ sudo ./repl_forwarder $(pgrep -n -x kvstore)
 ./kvstore                      #config中ROLE的值修改为SLAVE
 
 使用redis-benchmark向主节点插入10w条数据:
-redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -t set 
+redis-benchmark -h <ip> -p <port> -n 100000 -q -t set 
 ```
 ##### 测试结果
 |Method|qps|
 |---|---|
-|ebpf|27496|
-|network|32970|
-|redis|33268|
+|ebpf|31705|
+|network|14371|
 
 ##### 性能优化
 <details>
@@ -352,13 +353,13 @@ redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -t set
 ./kvstore
 
 使用redis-benchmark向主节点插入10w条数据:
-redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -P <batch-size> -t set
+redis-benchmark -h <ip> -p <port> -n 100000 -q -P <batch-size> -t set
 ```
 ##### 批量指令-测试结果
 |method|1|10|20|40|80|160|320|
 |---|---|---|---|---|---|---|---|
-|kvstore|32232|258732|462972|819672|1265822|1852487|1963921|
-|redis|30340|246305|404858|606060|819672|990196|1112888|
+|kvstore|34506|337837|625000|1204819|2083333|3030303|4354782|
+|redis|31675|268096|462962|719424|1020408|1250000|1430857|
 
 ##### 性能优化
 <details>
