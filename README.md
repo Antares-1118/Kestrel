@@ -81,7 +81,7 @@ make
 ##### 测试方案
 使用redis-benchmark测试, 切换不同引擎, 插入10w条随机数据并校验
 ```
-redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -t set,get
+redis-benchmark -h <ip> -p <port> -n 100000 -q -t set,get
 ```
 ##### 测试结果
 |method|HASH|ARRAY|RBTREE|SKIPTABLE|redis|
@@ -142,10 +142,16 @@ redis-benchmark -h <ip> -p <port> -n 100000 -r 100000 -q -t set,get
 ###### 测试结果
 |Data|kvstore|redis|
 |---|---|---|
-|100w|6,459,458|1,647,328|
-|10w|5,595,345|2,868,648|
-|1w|3,337,837|2,756,940|
-|1k|716,187|525,663|
+|100w|6,874,600|1,647,328|
+|10w|6,692,544|2,868,648|
+|1w|6,816,632|2,756,940|
+|1k|3,095,975|525,663|
+
+save数据量不同时,每次save操作各步骤平均占比：
+![save_size: 1](./test/test_result/2/2.2/pie-1.png)
+![save_size: 1k](./test/test_result/2/2.2/pie-1k.png)
+![save_size: 10k](./test/test_result/2/2.2/pie-10k.png)
+![save_size: 100k](./test/test_result/2/2.2/pie-100k.png)
 
 ##### 性能优化
 <details>
