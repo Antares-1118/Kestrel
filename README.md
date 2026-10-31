@@ -45,6 +45,12 @@ sudo ./kvstore
 sudo ./repl_forwarder $(pgrep -n -x kvstore)
 ```
 
+仅统计主节点命令捕获速度时，使用捕获调试模式启动：
+```
+sudo env KVS_REPL_CAPTURE_DEBUG=1 ./repl_forwarder $(pgrep -n -x kvstore)
+```
+捕获调试模式不需要启动或连接从节点。该模式只通过每 CPU 计数器统计命令数和字节数，不会把命令写入 ring buffer，也不创建主从转发 IPC。捕获调试模式与正常转发模式互斥；需要主从同步时，应先停止调试进程，再按普通模式启动转发程序。
+
 ### 启动从节点
 修改 /kvsotre/config/config.ini 中的 ROLE 的值为 SLAVE
 ```
@@ -549,8 +555,8 @@ bash run_long_command_test.sh
 **NETWORK 模式:**
 
 1. 不需要启动外部 `repl_forwarder`。主进程直接连接从节点的增量同步端口，并启用应用层捕获。
-2. `execute_request()` 执行前，`repl_capture_request()` 识别 `SET/MOD/DEL`，将请求重新编码为 RESP 并加入内存队列。
-3. 首次同步收到 ACK 后，主节点从队列取出命令并通过 TCP 顺序发送；连接存活期间继续实时转发。
+2. 命令执行并返回成功响应后，网络层直接复制请求中的原始 RESP 并加入内存队列，不再重新编码参数。
+3. 首次同步收到 ACK 后，主节点批量摘取队列中的命令，并按最多 64 条、约 256 KiB 一组使用 `sendmsg` 顺序发送；连接存活期间继续实时转发。
 
 **关键代码:** `src/network/kvs_ntyco.c`、`src/replication/kvs_replication.c`、`src/ebpf/repl_bpf.c`、`src/ebpf/repl_forwarder.c`
 
