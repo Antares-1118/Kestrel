@@ -31,6 +31,13 @@ struct {
     __type(value, struct repl_bpf_stats);
 } repl_stats SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct repl_debug_stats);
+} repl_debug_stats SEC(".maps");
+
 struct repl_capture_state {
     __u64 resp;
     __u64 sequence;
@@ -157,7 +164,23 @@ int emit_large_chunk(struct pt_regs *ctx)
     return 0;
 }
 
-/* 该探针只在客户端写操作成功提交后触发。 */
+/* 调试模式只统计提交次数和字节数，不执行捕获与 ring buffer 操作。 */
+SEC("uprobe/kvs_repl_commit_raw_debug")
+int count_committed_resp(struct pt_regs *ctx)
+{
+    __u64 len = (__u64)PT_REGS_PARM2(ctx);
+    struct repl_debug_stats *stats;
+    __u32 key = 0;
+
+    stats = bpf_map_lookup_elem(&repl_debug_stats, &key);
+    if (stats != 0) {
+        stats->commands++;
+        stats->bytes += len;
+    }
+    return 0;
+}
+
+/* 正常模式只在客户端写操作成功提交后捕获原始 RESP。 */
 SEC("uprobe/kvs_repl_commit_raw")
 int capture_committed_resp(struct pt_regs *ctx)
 {
@@ -172,13 +195,6 @@ int capture_committed_resp(struct pt_regs *ctx)
     enabled = bpf_map_lookup_elem(&repl_enabled, &key);
     if (enabled == 0)
         return 0;
-    if (*enabled & REPL_FLAG_DEBUG) {
-        stats = bpf_map_lookup_elem(&repl_stats, &key);
-        if (stats != 0) {
-            __sync_fetch_and_add(&stats->uprobe_hits, 1);
-            __sync_fetch_and_add(&stats->uprobe_bytes, len);
-        }
-    }
     if (!(*enabled & REPL_FLAG_CAPTURE))
         return 0;
     if (resp == 0 || len == 0 || len > REPL_MAX_MESSAGE_SIZE) {
@@ -186,8 +202,7 @@ int capture_committed_resp(struct pt_regs *ctx)
         return 0;
     }
     counter = bpf_map_lookup_elem(&repl_sequence, &key);
-    if (stats == 0)
-        stats = bpf_map_lookup_elem(&repl_stats, &key);
+    stats = bpf_map_lookup_elem(&repl_stats, &key);
     if (counter == 0 || stats == 0)
         return 0;
     sequence = __sync_fetch_and_add(counter, 1) + 1;

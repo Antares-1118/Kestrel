@@ -288,20 +288,23 @@ void server_reader(void *arg) {
 				}
 			}
 
-			/* 主节点执行成功后的命令，
-			 * 后续应写入 RDMA 发送队列；这里保留的 TCP 仅用于普通客户端。 */
-
 			//执行当前完整请求。普通客户端需要响应，复制连接只负责单向回放。
 			int response_len = execute_request(&request, &response);
 			if (response_len < 0 || response.data == NULL) {
 				connection_error = 1;
 			} else {
-				/* 只有 SET/MOD/DEL 修改存储成功，并且启用持久化时持久化也成功，
-				 * 才会返回 +OK。 */
-				if (!is_replication && response_len == 5 &&
-				    memcmp(response.data, "+OK\r\n", 5) == 0) {
+				/* 捕获修改成功的命令以及键已存在的 SET 命令。 */
+				if (!is_replication &&
+				    ((response_len == 5 &&
+				      memcmp(response.data, "+OK\r\n", 5) == 0) ||
+				     (request.command_id == KVS_CMD_SET &&
+				      response_len == 8 &&
+				      memcmp(response.data, "+EXIST\r\n", 8) == 0))) {
 					resp_request_set_delimiters(&request, '\r');
-					kvs_repl_commit_raw(recv_buf.buf + recv_buf.offset, consumed);
+					repl_capture_raw(recv_buf.buf + recv_buf.offset,
+					                 consumed);
+					kvs_repl_commit_raw(recv_buf.buf + recv_buf.offset,
+					                    consumed);
 					resp_request_set_delimiters(&request, '\0');
 				}
 				if (!is_replication &&

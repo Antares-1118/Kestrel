@@ -555,8 +555,6 @@ int execute_request(resp_request_t *request, response_buffer_t *response){
 	if(request == NULL || response == NULL || request->argc <= 0 ||
 	   request->argv == NULL)
 		return -1;
-	//NETWORK 模式直接识别请求；EBPF 模式在成功响应后捕获原始 RESP。
-	repl_capture_request(request);
 	int ret = kvs_filter_protocol(request->argv, request->argc,
 	                              response, request);
 	return ret;

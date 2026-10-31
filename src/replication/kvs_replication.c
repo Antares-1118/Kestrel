@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,6 +30,8 @@
 #define CQ_DEPTH 128
 #define RDMA_WRITE_CHUNK_SIZE (64U * 1024U)
 #define RDMA_WRITE_SIGNAL_INTERVAL 32U
+#define REPL_NETWORK_BATCH_BYTES (256U * 1024U)
+#define REPL_NETWORK_BATCH_IOV 64U
 #define RDMA_WRITE_WR_LIST_DEPTH \
 	(QP_DEPTH < CQ_DEPTH ? QP_DEPTH : CQ_DEPTH)
 
@@ -340,10 +343,10 @@ static int rdma_send(rdma_conn_t *conn, void *buf, size_t len)//注册发送缓�
 
 //=========================================增量同步接口↓=====================================================
 
-typedef struct repl_message {//同步副本结构体
-	char *data;
-	size_t len;
+typedef struct repl_message {
 	struct repl_message *next;
+	size_t len;
+	char data[];
 } repl_message_t;
 
 static _Atomic int repl_network_capture_enabled;
@@ -359,19 +362,6 @@ typedef struct {
 	int forward_fd;
 	int daemon_mode;
 } repl_forwarder_t;
-
-static int is_replication_write_request(resp_request_t *request)
-{
-	if (request == NULL || request->argv == NULL || request->argc < 2 ||
-	    request->argv[0] == NULL)
-		return 0;
-	if (request->command_id == KVS_CMD_DEL)
-		return request->argc == 2;
-	if (request->command_id == KVS_CMD_SET ||
-	    request->command_id == KVS_CMD_MOD)
-		return request->argc == 3;
-	return 0;
-}
 
 static int ipc_sync_send_all(int fd, const void *buffer, size_t len)
 {
@@ -420,38 +410,38 @@ static int ipc_send_message(int fd, uint32_t type,
 	return 0;
 }
 
-static void repl_queue_push(resp_request_t *request)
+void repl_capture_raw(const void *resp, size_t len)
 {
-	repl_message_t *message = mem_alloc(sizeof(*message));
+	repl_message_t *message;
+	int was_empty;
 
+	if (resp == NULL || len == 0 || len > SIZE_MAX - sizeof(*message) ||
+	    !atomic_load_explicit(&repl_network_capture_enabled,
+	                          memory_order_acquire))
+		return;
+	message = mem_alloc(sizeof(*message) + len);
 	if (message == NULL)
 		return;
-	message->data = NULL;
-	message->len = 0;
 	message->next = NULL;
-	if (resp_encode_stream(request, &message->data, &message->len) != 0) {
+	message->len = len;
+	memcpy(message->data, resp, len);
+
+	pthread_mutex_lock(&repl_queue_mutex);
+	if (!atomic_load_explicit(&repl_network_capture_enabled,
+	                          memory_order_acquire)) {
+		pthread_mutex_unlock(&repl_queue_mutex);
 		mem_free(message);
 		return;
 	}
-	pthread_mutex_lock(&repl_queue_mutex);
-	if (repl_queue_tail == NULL)
+	was_empty = repl_queue_tail == NULL;
+	if (was_empty)
 		repl_queue_head = message;
 	else
 		repl_queue_tail->next = message;
 	repl_queue_tail = message;
-	pthread_cond_signal(&repl_queue_cond);
+	if (was_empty)
+		pthread_cond_signal(&repl_queue_cond);
 	pthread_mutex_unlock(&repl_queue_mutex);
-}
-
-void repl_capture_request(resp_request_t *request)
-{
-	if (request == NULL)
-		return;
-	if (atomic_load_explicit(&repl_network_capture_enabled,
-	                         memory_order_acquire)) {
-		if (is_replication_write_request(request))
-			repl_queue_push(request);
-	}
 }
 
 static int repl_peer_disconnected(int fd)
@@ -476,9 +466,9 @@ static int repl_peer_disconnected(int fd)
 	return 0;
 }
 
-static repl_message_t *repl_queue_pop(int forward_fd, int *disconnected)
+static repl_message_t *repl_queue_take_all(int forward_fd, int *disconnected)
 {
-	repl_message_t *message;
+	repl_message_t *messages;
 
 	*disconnected = 0;
 	pthread_mutex_lock(&repl_queue_mutex);
@@ -502,12 +492,21 @@ static repl_message_t *repl_queue_pop(int forward_fd, int *disconnected)
 			pthread_mutex_lock(&repl_queue_mutex);
 		}
 	}
-	message = repl_queue_head;
-	repl_queue_head = message->next;
-	if (repl_queue_head == NULL)
-		repl_queue_tail = NULL;
+	messages = repl_queue_head;
+	repl_queue_head = NULL;
+	repl_queue_tail = NULL;
 	pthread_mutex_unlock(&repl_queue_mutex);
-	return message;
+	return messages;
+}
+
+static void repl_message_list_free(repl_message_t *message)
+{
+	while (message != NULL) {
+		repl_message_t *next = message->next;
+
+		mem_free(message);
+		message = next;
+	}
 }
 
 static void repl_queue_clear(void)
@@ -519,12 +518,7 @@ static void repl_queue_clear(void)
 	repl_queue_head = NULL;
 	repl_queue_tail = NULL;
 	pthread_mutex_unlock(&repl_queue_mutex);
-	while (message != NULL) {
-		repl_message_t *next = message->next;
-		mem_free(message->data);
-		mem_free(message);
-		message = next;
-	}
+	repl_message_list_free(message);
 }
 
 static void stop_repl_forwarder(repl_forwarder_t *forwarder)
@@ -646,6 +640,66 @@ static int start_repl_forwarder(const char *slave_ip,
 	return result;
 }
 
+static int repl_send_iov_all(int fd, struct iovec *iov, size_t iov_count)
+{
+	while (iov_count != 0) {
+		struct msghdr message = {
+			.msg_iov = iov,
+			.msg_iovlen = iov_count,
+		};
+		ssize_t sent = sendmsg(fd, &message, MSG_NOSIGNAL);
+
+		if (sent < 0 && errno == EINTR)
+			continue;
+		if (sent <= 0)
+			return -1;
+		while (iov_count != 0 && (size_t)sent >= iov->iov_len) {
+			sent -= (ssize_t)iov->iov_len;
+			iov++;
+			iov_count--;
+		}
+		if (sent > 0) {
+			iov->iov_base = (char *)iov->iov_base + sent;
+			iov->iov_len -= (size_t)sent;
+		}
+	}
+	return 0;
+}
+
+static int repl_send_message_batch(int fd, repl_message_t **messages)
+{
+	struct iovec iov[REPL_NETWORK_BATCH_IOV];
+	repl_message_t *message = *messages;
+	repl_message_t *batch_end;
+	size_t iov_count = 0;
+	size_t batch_bytes = 0;
+
+	while (message != NULL && iov_count < REPL_NETWORK_BATCH_IOV) {
+		if (iov_count != 0 &&
+		    (batch_bytes >= REPL_NETWORK_BATCH_BYTES ||
+		     message->len > REPL_NETWORK_BATCH_BYTES - batch_bytes))
+			break;
+		iov[iov_count].iov_base = message->data;
+		iov[iov_count].iov_len = message->len;
+		batch_bytes += message->len;
+		iov_count++;
+		message = message->next;
+	}
+	batch_end = message;
+	if (repl_send_iov_all(fd, iov, iov_count) != 0)
+		return -1;
+
+	message = *messages;
+	while (message != batch_end) {
+		repl_message_t *next = message->next;
+
+		mem_free(message);
+		message = next;
+	}
+	*messages = batch_end;
+	return 0;
+}
+
 static void run_repl_forwarder(repl_forwarder_t *forwarder)
 {
 	if (forwarder->daemon_mode) {
@@ -662,23 +716,22 @@ static void run_repl_forwarder(repl_forwarder_t *forwarder)
 
 	while (1) {
 		int disconnected;
-		repl_message_t *message = repl_queue_pop(forwarder->forward_fd,
-		                                        &disconnected);
+		repl_message_t *messages = repl_queue_take_all(forwarder->forward_fd,
+		                                             &disconnected);
 
-		if (message == NULL) {
+		if (messages == NULL) {
 			if (disconnected)
 				break;
 			continue;
 		}
-		if (sync_send_all(forwarder->forward_fd,
-		             message->data, message->len) != 0) {
-			mem_free(message->data);
-			mem_free(message);
-			fprintf(stderr, "增量同步 TCP 发送失败\n");
-			break;
+		while (messages != NULL) {
+			if (repl_send_message_batch(forwarder->forward_fd,
+			                            &messages) != 0) {
+				repl_message_list_free(messages);
+				fprintf(stderr, "增量同步 TCP 批量发送失败\n");
+				return;
+			}
 		}
-		mem_free(message->data);
-		mem_free(message);
 	}
 }
 

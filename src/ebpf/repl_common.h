@@ -11,7 +11,6 @@
 #define REPL_RING_SIZE (16U * 1024U * 1024U)
 
 #define REPL_FLAG_CAPTURE (1U << 0)
-#define REPL_FLAG_DEBUG   (1U << 1)
 
 struct repl_chunk_header {
     __u64 sequence;
@@ -46,7 +45,10 @@ struct repl_bpf_stats {
     __u64 read_errors;
     __u64 ring_full;
     __u64 tail_call_failures;
-    __u64 uprobe_hits;
-    __u64 uprobe_bytes;
+};
+
+struct repl_debug_stats {
+    __u64 commands;
+    __u64 bytes;
 };
 #endif
