@@ -8,6 +8,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <infiniband/verbs.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -37,6 +38,26 @@ static int tcp_recv_all(int fd, void *buffer, size_t length);
 static int connect_tcp_port(const char *ip, int port);
 static int sync_send_all(int fd, const void *buffer, size_t len);
 
+static int wait_socket_ready(int fd, short events)
+{
+	struct pollfd pfd = {.fd = fd, .events = events};
+
+	for (;;) {
+		int ready = poll(&pfd, 1, -1);
+
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready <= 0 ||
+		    (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+			if (ready > 0)
+				errno = ECONNRESET;
+			return -1;
+		}
+		if ((pfd.revents & events) != 0)
+			return 0;
+	}
+}
+
 static pthread_mutex_t full_sync_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t full_sync_cond = PTHREAD_COND_INITIALIZER;
 static int full_sync_fd = -1;
@@ -55,9 +76,15 @@ static int send_repl_handshake(int fd, uint32_t type)
 int kvs_replication_accept_full_sync(int fd, uint32_t type)
 {
 	int result = 0;
+	int flags;
 
 	if (fd < 0 || (type != KVS_REPL_FULL_RDMA &&
 	               type != KVS_REPL_FULL_SENDFILE))
+		return -1;
+	/* NtyCo 会将已接受的套接字设为非阻塞模式。全量同步连接移交给
+	 * 独立线程后，sendfile 和 recv 按阻塞方式使用该连接。 */
+	flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != 0)
 		return -1;
 	pthread_mutex_lock(&full_sync_mutex);
 	if (full_sync_fd >= 0) {
@@ -99,6 +126,11 @@ static int sync_send_all(int fd, const void *buffer, size_t len)
 
 		if (ret < 0 && errno == EINTR)
 			continue;
+		if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (wait_socket_ready(fd, POLLOUT) == 0)
+				continue;
+			return -1;
+		}
 		if (ret <= 0)
 			return -1;
 		sent += (size_t)ret;
@@ -915,7 +947,7 @@ static int rdma_write_segment(rdma_conn_t *conn, const struct ibv_mr *mr,
 				qp_needs_destroy = 1;
 				goto cleanup;
 			}
-			/* signal WR 按 RC 顺序完成，释放该组占用的槽位。 */
+			/* 带完成信号的 WR 按 RC 顺序完成，释放该组占用的槽位。 */
 			outstanding -= group_counts[group_head];
 			group_head = (group_head + 1) % RDMA_WRITE_WR_LIST_DEPTH;
 			group_count--;
@@ -1060,7 +1092,6 @@ static int rdma_master_client_session(unsigned short port)
 		rdma_ack_cm_event(event);
 		event = NULL;
 	}
-	//fprintf(stderr, "RDMA multi-QP connected: qps=%u depth=%u chunk=%u signal=%u\n",RDMA_DATA_QP_COUNT, QP_DEPTH, RDMA_WRITE_CHUNK_SIZE,RDMA_WRITE_SIGNAL_INTERVAL);
 	{
 		char slave_ip[INET_ADDRSTRLEN];
 		if (inet_ntop(AF_INET, &slave_addr.sin_addr, slave_ip,
@@ -1318,7 +1349,7 @@ int kvs_replication_start(unsigned short port, int is_master)
 		return -1;
 	}
 
-	// RDMA 线程与服务器生命周期一致,不需要主线程 join. detach 后线程退出时由系统自动回收线程资源
+	// RDMA 线程与服务器生命周期一致，不需要主线程等待；分离后由系统在线程退出时自动回收资源。
 	pthread_detach(thread);
 	return 0;
 }
@@ -1339,7 +1370,16 @@ static int tcp_recv_all(int fd, void *buffer, size_t length)
 	while (received < length) {
 		ssize_t n = recv(fd, p + received, length - received, 0);
 		if (n < 0 && errno == EINTR) continue;
-		if (n <= 0) return -1;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (wait_socket_ready(fd, POLLIN) == 0)
+				continue;
+			return -1;
+		}
+		if (n == 0) {
+			errno = ECONNRESET;
+			return -1;
+		}
+		if (n < 0) return -1;
 		received += (size_t)n;
 	}
 	return 0;
@@ -1378,6 +1418,8 @@ static int connect_tcp_port(const char *ip, int port)
 static int sendfile_sync_master(void)
 {
 	int client_fd = -1, file_fd = -1, result = -1;
+	int saved_errno = 0;
+	const char *stage = "等待从节点全量同步连接";
 	struct sockaddr_in peer = {0};
 	socklen_t peer_len = sizeof(peer);
 	char *snapshot = NULL;
@@ -1387,21 +1429,25 @@ static int sendfile_sync_master(void)
 	int forwarder_started = 0;
 
 	client_fd = wait_full_sync_connection(KVS_REPL_FULL_SENDFILE);
+	stage = "读取从节点地址";
 	if (client_fd < 0 ||
 	    getpeername(client_fd, (struct sockaddr *)&peer, &peer_len) != 0)
 		goto cleanup;
 	{
 		char slave_ip[INET_ADDRSTRLEN];
+		stage = "建立增量同步通道";
 		if (inet_ntop(AF_INET, &peer.sin_addr, slave_ip, sizeof(slave_ip)) == NULL ||
 		    start_repl_forwarder(slave_ip, &forwarder) != 0) goto cleanup;
 		forwarder_started = 1;
 	}
+	stage = "生成内存快照";
 	if (inst == NULL || kvs_rdma_rdb_create(inst, &snapshot, &snapshot_len) != 0)
 		goto cleanup;
 	{
 		FILE *tmp = tmpfile();
 		uint64_t net_len = host_to_net64((uint64_t)snapshot_len);
 		off_t offset = 0;
+		stage = "写入临时快照文件";
 		if (tmp == NULL || (snapshot_len != 0 &&
 		    fwrite(snapshot, 1, snapshot_len, tmp) != snapshot_len) ||
 		    fflush(tmp) != 0) {
@@ -1410,21 +1456,39 @@ static int sendfile_sync_master(void)
 		}
 		file_fd = dup(fileno(tmp));
 		fclose(tmp);
+		stage = "发送快照长度";
 		if (file_fd < 0 || sync_send_all(client_fd, (const char *)&net_len,
 		                            sizeof(net_len)) != 0) goto cleanup;
+		stage = "sendfile 发送快照";
 		while ((size_t)offset < snapshot_len) {
 			size_t left = snapshot_len - (size_t)offset;
 			ssize_t sent = sendfile(client_fd, file_fd, &offset, left);
-			if (sent <= 0) goto cleanup;
+			if (sent < 0 && errno == EINTR) continue;
+			if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				if (wait_socket_ready(client_fd, POLLOUT) == 0)
+					continue;
+				goto cleanup;
+			}
+			if (sent <= 0) {
+				if (sent == 0) errno = EIO;
+				goto cleanup;
+			}
 		}
 	}
 	{
 		char ack;
+		stage = "等待从节点快照 ACK";
 		if (tcp_recv_all(client_fd, &ack, 1) != 0 || ack != 1) goto cleanup;
 	}
+	stage = "运行增量同步";
 	run_repl_forwarder(&forwarder);
 	result = 0;
 cleanup:
+	saved_errno = errno;
+	if (result != 0)
+		fprintf(stderr, "主节点 sendfile 同步阶段失败: %s%s%s\n", stage,
+		        saved_errno != 0 ? ": " : "",
+		        saved_errno != 0 ? strerror(saved_errno) : "");
 	if (forwarder_started) stop_repl_forwarder(&forwarder);
 	repl_queue_clear();
 	if (file_fd >= 0) close(file_fd);
@@ -1436,6 +1500,8 @@ cleanup:
 static int sendfile_sync_slave(void)
 {
 	int fd = connect_tcp_port(g_config.server_ip, g_config.port);
+	int saved_errno = 0;
+	const char *stage = "连接主节点";
 	uint64_t net_len, snapshot_len;
 	struct timespec transfer_start, transfer_end;
 	char *snapshot = NULL;
@@ -1449,30 +1515,50 @@ static int sendfile_sync_slave(void)
 		if (fd >= 0) close(fd);
 		return -1;
 	}
+	stage = "接收快照长度";
 	if (tcp_recv_all(fd, &net_len, sizeof(net_len)) != 0) goto fail;
 	snapshot_len = net_to_host64(net_len);
-	if (snapshot_len > SIZE_MAX) goto fail;
+	if (snapshot_len > SIZE_MAX) {
+		errno = EOVERFLOW;
+		goto fail;
+	}
+	if (snapshot_len != 0) {
+		stage = "分配快照接收内存";
+		snapshot = mem_alloc((size_t)snapshot_len);
+		if (snapshot == NULL) {
+			errno = ENOMEM;
+			goto fail;
+		}
+	}
+	stage = "启动传输计时";
 	if (clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0) goto fail;
 	if (snapshot_len != 0) {
-		snapshot = mem_alloc((size_t)snapshot_len);
-		if (snapshot == NULL || tcp_recv_all(fd, snapshot, (size_t)snapshot_len) != 0)
+		stage = "接收快照数据";
+		if (tcp_recv_all(fd, snapshot, (size_t)snapshot_len) != 0)
 			goto fail;
 	}
+	stage = "结束传输计时";
 	if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0) goto fail;
 	log_sync_rate("SENDFILE", "slave", (size_t)snapshot_len,
 	              &transfer_start, &transfer_end);
 	if (snapshot_len != 0) {
+		stage = "加载内存快照";
 		if (kvs_rdma_rdb_load(inst, snapshot, (size_t)snapshot_len) != 0) {
 			fprintf(stderr, "从节点: sendfile 快照解析失败 engine=%s len=%zu\n",
 			        g_config.ENGINE, (size_t)snapshot_len);
 			goto fail;
 		}
 	}
+	stage = "发送快照 ACK";
 	if (sync_send_all(fd, &ack, 1) != 0) goto fail;
 	if (snapshot != NULL) mem_free(snapshot);
 	close(fd);
 	return 0;
 fail:
+	saved_errno = errno;
+	fprintf(stderr, "从节点 sendfile 同步阶段失败: %s%s%s\n", stage,
+	        saved_errno != 0 ? ": " : "",
+	        saved_errno != 0 ? strerror(saved_errno) : "");
 	if (snapshot != NULL) mem_free(snapshot);
 	close(fd);
 	return -1;

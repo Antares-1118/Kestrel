@@ -141,7 +141,7 @@ static void recv_buf_consume(recv_buf_t *recv_buf, size_t consumed){//缓冲区�
 	}
 }
 
-static int send_all(int fd, const char *buf, size_t len){//send指定长度
+static int send_all(int fd, const char *buf, size_t len){//发送指定长度
 	size_t sent = 0;
 	//循环发送直到完整写出,并在信号中断时继续重试。
 	while (sent < len) {
@@ -343,24 +343,9 @@ void server_reader(void *arg) {
 
 void server(void *arg) {
 
-	unsigned short port = *(unsigned short *)arg;
-
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (fd < 0) return ;
-
-	struct sockaddr_in local, remote;
-	local.sin_family = AF_INET;
-	local.sin_port = htons(port);
-	local.sin_addr.s_addr = INADDR_ANY;
-	if (bind(fd, (struct sockaddr*)&local, sizeof(struct sockaddr_in)) != 0 ||
-	    listen(fd, 20) != 0) {
-		perror("client server bind/listen");
-		close(fd);
-		return;
-	}
-	//printf("监听端口: %d\n", port);
-
-
+	int fd = *(int *)arg;
+	struct sockaddr_in remote;
+	mem_free(arg);
 	while (1) {
 		socklen_t len = sizeof(struct sockaddr_in);
 		int cli_fd = accept(fd, (struct sockaddr*)&remote, &len);
@@ -398,23 +383,66 @@ int ntyco_start(int port, msg_alloc_handler handler) {
 
 	kvs_handler = handler;
 
-	//if(argc != 2) return 0;
-
-	//int port = atoi(argv[1]);
-
 	nty_coroutine *co = NULL;
+	struct sockaddr_in local = {0};
+	int *listen_fd = mem_alloc(sizeof(*listen_fd));
+	int reuse = 1;
+
+	if (listen_fd == NULL)
+		return -1;
+	*listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (*listen_fd < 0) {
+		perror("client server socket");
+		mem_free(listen_fd);
+		return -1;
+	}
+	/* 监听套接字在协程调度器启动前创建，需要显式启用地址复用，
+	 * 否则进程重启时旧连接的等待关闭状态会阻止端口重新绑定。 */
+	if (setsockopt(*listen_fd, SOL_SOCKET, SO_REUSEADDR,
+	               &reuse, sizeof(reuse)) != 0) {
+		perror("client server SO_REUSEADDR");
+		close(*listen_fd);
+		mem_free(listen_fd);
+		return -1;
+	}
+	local.sin_family = AF_INET;
+	local.sin_port = htons((unsigned short)port);
+	local.sin_addr.s_addr = htonl(INADDR_ANY);
+	if (bind(*listen_fd, (struct sockaddr *)&local, sizeof(local)) != 0 ||
+	    listen(*listen_fd, 20) != 0) {
+		perror("client server bind/listen");
+		close(*listen_fd);
+		mem_free(listen_fd);
+		return -1;
+	}
+
 	if(strcmp(g_config.ROLE, "MASTER")==0){
 		// 普通客户端由 NtyCo 协程处理；RDMA CM 在独立线程中运行,避免阻塞整个协程调度器
-		nty_coroutine_create(&co, server, &port);
+		if (nty_coroutine_create(&co, server, listen_fd) != 0) {
+			close(*listen_fd);
+			mem_free(listen_fd);
+			return -1;
+		}
 		if (kvs_replication_start((unsigned short)port, 1) != 0)
 			fprintf(stderr, "主节点首次同步线程启动失败\n");
 	}
 
 	if(strcmp(g_config.ROLE, "SLAVE")==0){
 		//从节点客户端服务和 RDMA 主从连接也分别运行，互不阻塞。
-		nty_coroutine_create(&co, server, &port);
+		if (nty_coroutine_create(&co, server, listen_fd) != 0) {
+			close(*listen_fd);
+			mem_free(listen_fd);
+			return -1;
+		}
 		if (kvs_replication_start((unsigned short)port, 0) != 0)
 			fprintf(stderr, "从节点首次同步线程启动失败\n");
+	}
+	if (co == NULL) {
+		fprintf(stderr, "无效的 ROLE: %s，必须是 MASTER 或 SLAVE\n",
+		        g_config.ROLE);
+		close(*listen_fd);
+		mem_free(listen_fd);
+		return -1;
 	}
 	nty_schedule_run();
 	return 0;
