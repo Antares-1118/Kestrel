@@ -307,7 +307,7 @@ bash ./test/measure_redis_sync.sh       #在从节点机器运行脚本
 |---|---|
 |iperf3|462 MiB/s|
 |ib_write_bw|214 MiB/s|
-|sendfile|358.10 MiB/s|
+|sendfile|420 MiB/s|
 |rdma|188 MiB/s|
 
 ##### 性能优化
@@ -534,7 +534,7 @@ bash run_long_command_test.sh
 1. 从节点在服务端口上通过握手标识 SENDFILE 首次同步，统一监听器把连接交给主节点同步线程；主节点使用双缓冲批量写入器把逐条 CRC 快照直接生成到匿名临时文件，避免先构造整块内存快照再复制到文件。
 2. 主节点先发送快照长度；从节点分配并预触碰接收内存后返回 `READY`。主节点单独发送 `START`，收到从节点的 `START_ACK` 后才启用 `TCP_CORK` 并用 `sendfile()` 传输临时文件。
 3. 从节点发送 `START_ACK` 后开始统计传输时间，完整接收快照后立即返回 `RECEIVED`；随后直接从接收缓冲区解析快照，不再额外复制整块数据，解析完成后返回最终 ACK。主节点收到最终 ACK 后进入实时增量转发。
-4. 主节点使用 `FULL_SYNC` 日志分别记录实际 `sendfile()` 调用耗时和等待 `RECEIVED` 的端到端耗时，并使用 `FULL_SYNC_TCP` 日志记录这一传输窗口内的 TCP 重传增量。
+4. 从节点在完整接收快照后使用 `FULL_SYNC` 日志记录传输耗时和速率；主节点不输出同步速度日志。
 
 **关键代码:** `src/replication/kvs_replication.c`、`src/kvs_sync.c`
 

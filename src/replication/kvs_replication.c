@@ -1417,19 +1417,6 @@ static void prefault_receive_buffer(void *buffer, size_t length)
 	}
 }
 
-static int tcp_get_total_retrans(int fd, uint32_t *total_retrans)
-{
-	struct tcp_info info = {0};
-	socklen_t info_len = sizeof(info);
-
-	if (fd < 0 || total_retrans == NULL)
-		return -1;
-	if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &info_len) != 0)
-		return -1;
-	*total_retrans = info.tcpi_total_retrans;
-	return 0;
-}
-
 static uint64_t host_to_net64(uint64_t value)
 {
 	uint32_t high = htonl((uint32_t)(value >> 32));
@@ -1480,10 +1467,6 @@ static int sendfile_sync_master(void)
 	repl_forwarder_t forwarder = {.forward_fd = -1};
 	int forwarder_started = 0;
 	int tcp_cork_enabled = 0;
-	uint32_t retrans_before = 0;
-	int retrans_before_valid = 0;
-	struct timespec transfer_start;
-	int transfer_timing_valid = 0;
 
 	client_fd = wait_full_sync_connection(KVS_REPL_FULL_SENDFILE);
 	stage = "读取从节点地址";
@@ -1549,17 +1532,6 @@ static int sendfile_sync_master(void)
 				goto cleanup;
 			}
 		}
-		if (tcp_get_total_retrans(client_fd, &retrans_before) == 0) {
-			retrans_before_valid = 1;
-		} else {
-			fprintf(stderr, "主节点: 读取发送前 TCP 重传计数失败: %s\n",
-			        strerror(errno));
-		}
-		transfer_timing_valid =
-			clock_gettime(CLOCK_MONOTONIC, &transfer_start) == 0;
-		if (!transfer_timing_valid)
-			fprintf(stderr, "主节点: 启动端到端传输计时失败: %s\n",
-			        strerror(errno));
 		stage = "启用 TCP_CORK";
 		{
 			int enabled = 1;
@@ -1570,14 +1542,6 @@ static int sendfile_sync_master(void)
 			tcp_cork_enabled = 1;
 		}
 		stage = "sendfile 发送快照";
-		struct timespec sendfile_start;
-		struct timespec sendfile_end;
-		int sendfile_timing_valid =
-			clock_gettime(CLOCK_MONOTONIC, &sendfile_start) == 0;
-
-		if (!sendfile_timing_valid)
-			fprintf(stderr, "主节点: 启动 sendfile 计时失败: %s\n",
-			        strerror(errno));
 		while ((size_t)offset < snapshot_len) {
 			size_t left = snapshot_len - (size_t)offset;
 			ssize_t sent = sendfile(client_fd, file_fd, &offset, left);
@@ -1590,15 +1554,6 @@ static int sendfile_sync_master(void)
 			if (sent <= 0) {
 				if (sent == 0) errno = EIO;
 				goto cleanup;
-			}
-		}
-		if (sendfile_timing_valid) {
-			if (clock_gettime(CLOCK_MONOTONIC, &sendfile_end) == 0) {
-				log_sync_rate("SENDFILE", "master", snapshot_len,
-				              &sendfile_start, &sendfile_end);
-			} else {
-				fprintf(stderr, "主节点: 结束 sendfile 计时失败: %s\n",
-				        strerror(errno));
 			}
 		}
 		stage = "关闭 TCP_CORK";
@@ -1619,32 +1574,6 @@ static int sendfile_sync_master(void)
 		if (received != SENDFILE_SYNC_RECEIVED) {
 			errno = EPROTO;
 			goto cleanup;
-		}
-	}
-	if (transfer_timing_valid) {
-		struct timespec transfer_end;
-
-		if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) == 0) {
-			log_sync_rate("SENDFILE_E2E", "master", snapshot_len,
-			              &transfer_start, &transfer_end);
-		} else {
-			fprintf(stderr, "主节点: 结束端到端传输计时失败: %s\n",
-			        strerror(errno));
-		}
-	}
-	if (retrans_before_valid) {
-		uint32_t retrans_after;
-
-		if (tcp_get_total_retrans(client_fd, &retrans_after) == 0) {
-			fprintf(stderr,
-			        "FULL_SYNC_TCP mode=SENDFILE side=master "
-			        "retrans_before=%u retrans_after=%u retrans_delta=%u\n",
-			        (unsigned int)retrans_before,
-			        (unsigned int)retrans_after,
-			        (unsigned int)(retrans_after - retrans_before));
-		} else {
-			fprintf(stderr, "主节点: 读取发送后 TCP 重传计数失败: %s\n",
-			        strerror(errno));
 		}
 	}
 	{
