@@ -20,7 +20,6 @@
 #include <string.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
-#include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,7 +30,6 @@
 #define RDMA_WRITE_CHUNK_SIZE (64U * 1024U)
 #define RDMA_WRITE_SIGNAL_INTERVAL 32U
 #define REPL_NETWORK_BATCH_BYTES (256U * 1024U)
-#define REPL_NETWORK_BATCH_IOV 64U
 #define RDMA_WRITE_WR_LIST_DEPTH \
 	(QP_DEPTH < CQ_DEPTH ? QP_DEPTH : CQ_DEPTH)
 
@@ -343,17 +341,21 @@ static int rdma_send(rdma_conn_t *conn, void *buf, size_t len)//注册发送缓�
 
 //=========================================增量同步接口↓=====================================================
 
-typedef struct repl_message {
-	struct repl_message *next;
-	size_t len;
-	char data[];
-} repl_message_t;
+/* NETWORK 模式按页连续保存 RESP 字节流，避免每条命令单独分配节点。 */
+typedef struct repl_buffer {
+	struct repl_buffer *next;
+	size_t consumed;
+	size_t length;
+	char data[REPL_NETWORK_BATCH_BYTES];
+} repl_buffer_t;
 
 static _Atomic int repl_network_capture_enabled;
+static _Atomic int repl_network_capture_failed;
 static pthread_mutex_t repl_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t repl_queue_cond = PTHREAD_COND_INITIALIZER;
-static repl_message_t *repl_queue_head;
-static repl_message_t *repl_queue_tail;
+static repl_buffer_t *repl_queue_head;
+static repl_buffer_t *repl_queue_tail;
+static size_t repl_queue_bytes;
 static pthread_mutex_t repl_disconnect_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t repl_disconnect_cond = PTHREAD_COND_INITIALIZER;
 static uint64_t repl_disconnect_generation;
@@ -412,33 +414,96 @@ static int ipc_send_message(int fd, uint32_t type,
 
 void repl_capture_raw(const void *resp, size_t len)
 {
-	repl_message_t *message;
+	const char *source = resp;
+	repl_buffer_t *new_head = NULL;
+	repl_buffer_t *new_tail = NULL;
+	size_t tail_space;
+	size_t remaining;
 	int was_empty;
 
-	if (resp == NULL || len == 0 || len > SIZE_MAX - sizeof(*message) ||
+	if (resp == NULL || len == 0 ||
 	    !atomic_load_explicit(&repl_network_capture_enabled,
 	                          memory_order_acquire))
 		return;
-	message = mem_alloc(sizeof(*message) + len);
-	if (message == NULL)
-		return;
-	message->next = NULL;
-	message->len = len;
-	memcpy(message->data, resp, len);
 
 	pthread_mutex_lock(&repl_queue_mutex);
 	if (!atomic_load_explicit(&repl_network_capture_enabled,
 	                          memory_order_acquire)) {
 		pthread_mutex_unlock(&repl_queue_mutex);
-		mem_free(message);
 		return;
 	}
-	was_empty = repl_queue_tail == NULL;
-	if (was_empty)
-		repl_queue_head = message;
-	else
-		repl_queue_tail->next = message;
-	repl_queue_tail = message;
+	if (len > SIZE_MAX - repl_queue_bytes) {
+		atomic_store_explicit(&repl_network_capture_failed, 1,
+		                      memory_order_release);
+		atomic_store_explicit(&repl_network_capture_enabled, 0,
+		                      memory_order_release);
+		pthread_cond_signal(&repl_queue_cond);
+		pthread_mutex_unlock(&repl_queue_mutex);
+		return;
+	}
+
+	tail_space = repl_queue_tail == NULL
+		? 0 : REPL_NETWORK_BATCH_BYTES - repl_queue_tail->length;
+	remaining = len > tail_space ? len - tail_space : 0;
+	while (remaining != 0) {
+		repl_buffer_t *buffer = mem_alloc(sizeof(*buffer));
+
+		if (buffer == NULL) {
+			atomic_store_explicit(&repl_network_capture_failed, 1,
+			                      memory_order_release);
+			atomic_store_explicit(&repl_network_capture_enabled, 0,
+			                      memory_order_release);
+			pthread_cond_signal(&repl_queue_cond);
+			pthread_mutex_unlock(&repl_queue_mutex);
+			while (new_head != NULL) {
+				buffer = new_head->next;
+				mem_free(new_head);
+				new_head = buffer;
+			}
+			return;
+		}
+		buffer->next = NULL;
+		buffer->consumed = 0;
+		buffer->length = 0;
+		if (new_tail == NULL)
+			new_head = buffer;
+		else
+			new_tail->next = buffer;
+		new_tail = buffer;
+		remaining -= remaining < REPL_NETWORK_BATCH_BYTES
+			? remaining : REPL_NETWORK_BATCH_BYTES;
+	}
+
+	was_empty = repl_queue_bytes == 0;
+	remaining = len;
+	if (tail_space != 0) {
+		size_t copied = remaining < tail_space ? remaining : tail_space;
+
+		memcpy(repl_queue_tail->data + repl_queue_tail->length,
+		       source, copied);
+		repl_queue_tail->length += copied;
+		source += copied;
+		remaining -= copied;
+	}
+	if (new_head != NULL) {
+		repl_buffer_t *buffer;
+
+		if (repl_queue_tail == NULL)
+			repl_queue_head = new_head;
+		else
+			repl_queue_tail->next = new_head;
+		repl_queue_tail = new_tail;
+		for (buffer = new_head; buffer != NULL; buffer = buffer->next) {
+			size_t copied = remaining < REPL_NETWORK_BATCH_BYTES
+				? remaining : REPL_NETWORK_BATCH_BYTES;
+
+			memcpy(buffer->data, source, copied);
+			buffer->length = copied;
+			source += copied;
+			remaining -= copied;
+		}
+	}
+	repl_queue_bytes += len;
 	if (was_empty)
 		pthread_cond_signal(&repl_queue_cond);
 	pthread_mutex_unlock(&repl_queue_mutex);
@@ -466,13 +531,17 @@ static int repl_peer_disconnected(int fd)
 	return 0;
 }
 
-static repl_message_t *repl_queue_take_all(int forward_fd, int *disconnected)
+static int repl_queue_peek(int forward_fd, repl_buffer_t **buffer,
+			   size_t *offset, size_t *len, int *disconnected)
 {
-	repl_message_t *messages;
-
+	*buffer = NULL;
+	*offset = 0;
+	*len = 0;
 	*disconnected = 0;
 	pthread_mutex_lock(&repl_queue_mutex);
-	while (repl_queue_head == NULL) {
+	while (repl_queue_bytes == 0 &&
+	       !atomic_load_explicit(&repl_network_capture_failed,
+	                             memory_order_acquire)) {
 		struct timespec deadline;
 
 		clock_gettime(CLOCK_REALTIME, &deadline);
@@ -483,42 +552,68 @@ static repl_message_t *repl_queue_take_all(int forward_fd, int *disconnected)
 		}
 		(void)pthread_cond_timedwait(&repl_queue_cond, &repl_queue_mutex,
 		                             &deadline);
-		if (repl_queue_head == NULL) {
+		if (repl_queue_bytes == 0) {
 			pthread_mutex_unlock(&repl_queue_mutex);
 			if (repl_peer_disconnected(forward_fd)) {
 				*disconnected = 1;
-				return NULL;
+				return -1;
 			}
 			pthread_mutex_lock(&repl_queue_mutex);
 		}
 	}
-	messages = repl_queue_head;
-	repl_queue_head = NULL;
-	repl_queue_tail = NULL;
+	if (atomic_load_explicit(&repl_network_capture_failed,
+	                         memory_order_acquire)) {
+		pthread_mutex_unlock(&repl_queue_mutex);
+		return -1;
+	}
+	*buffer = repl_queue_head;
+	*offset = repl_queue_head->consumed;
+	*len = repl_queue_head->length - repl_queue_head->consumed;
 	pthread_mutex_unlock(&repl_queue_mutex);
-	return messages;
+	return 0;
 }
 
-static void repl_message_list_free(repl_message_t *message)
+static void repl_queue_consume(repl_buffer_t *buffer, size_t len)
 {
-	while (message != NULL) {
-		repl_message_t *next = message->next;
+	int release = 0;
 
-		mem_free(message);
-		message = next;
+	/* 发送期间生产端只能在 length 之后追加，因此仅消费发送前快照。 */
+	pthread_mutex_lock(&repl_queue_mutex);
+	if (buffer == repl_queue_head &&
+	    len <= buffer->length - buffer->consumed) {
+		buffer->consumed += len;
+		repl_queue_bytes -= len;
+		if (buffer->consumed == buffer->length) {
+			if (buffer == repl_queue_tail) {
+				buffer->consumed = 0;
+				buffer->length = 0;
+			} else {
+				repl_queue_head = buffer->next;
+				release = 1;
+			}
+		}
 	}
+	pthread_mutex_unlock(&repl_queue_mutex);
+	if (release)
+		mem_free(buffer);
 }
 
 static void repl_queue_clear(void)
 {
-	repl_message_t *message;
+	repl_buffer_t *buffer;
 
 	pthread_mutex_lock(&repl_queue_mutex);
-	message = repl_queue_head;
+	buffer = repl_queue_head;
 	repl_queue_head = NULL;
 	repl_queue_tail = NULL;
+	repl_queue_bytes = 0;
 	pthread_mutex_unlock(&repl_queue_mutex);
-	repl_message_list_free(message);
+	while (buffer != NULL) {
+		repl_buffer_t *next = buffer->next;
+
+		mem_free(buffer);
+		buffer = next;
+	}
 }
 
 static void stop_repl_forwarder(repl_forwarder_t *forwarder)
@@ -612,6 +707,8 @@ static int start_network_forwarder(const char *slave_ip,
 		forwarder->forward_fd = -1;
 		return -1;
 	}
+	atomic_store_explicit(&repl_network_capture_failed, 0,
+	                      memory_order_release);
 	atomic_store_explicit(&repl_network_capture_enabled, 1,
 	                      memory_order_release);
 	return 0;
@@ -640,63 +737,20 @@ static int start_repl_forwarder(const char *slave_ip,
 	return result;
 }
 
-static int repl_send_iov_all(int fd, struct iovec *iov, size_t iov_count)
+static int repl_send_buffer(int fd, const char *buffer, size_t len)
 {
-	while (iov_count != 0) {
-		struct msghdr message = {
-			.msg_iov = iov,
-			.msg_iovlen = iov_count,
-		};
-		ssize_t sent = sendmsg(fd, &message, MSG_NOSIGNAL);
+	size_t sent_total = 0;
+
+	while (sent_total < len) {
+		ssize_t sent = send(fd, buffer + sent_total, len - sent_total,
+		                    MSG_NOSIGNAL);
 
 		if (sent < 0 && errno == EINTR)
 			continue;
 		if (sent <= 0)
 			return -1;
-		while (iov_count != 0 && (size_t)sent >= iov->iov_len) {
-			sent -= (ssize_t)iov->iov_len;
-			iov++;
-			iov_count--;
-		}
-		if (sent > 0) {
-			iov->iov_base = (char *)iov->iov_base + sent;
-			iov->iov_len -= (size_t)sent;
-		}
+		sent_total += (size_t)sent;
 	}
-	return 0;
-}
-
-static int repl_send_message_batch(int fd, repl_message_t **messages)
-{
-	struct iovec iov[REPL_NETWORK_BATCH_IOV];
-	repl_message_t *message = *messages;
-	repl_message_t *batch_end;
-	size_t iov_count = 0;
-	size_t batch_bytes = 0;
-
-	while (message != NULL && iov_count < REPL_NETWORK_BATCH_IOV) {
-		if (iov_count != 0 &&
-		    (batch_bytes >= REPL_NETWORK_BATCH_BYTES ||
-		     message->len > REPL_NETWORK_BATCH_BYTES - batch_bytes))
-			break;
-		iov[iov_count].iov_base = message->data;
-		iov[iov_count].iov_len = message->len;
-		batch_bytes += message->len;
-		iov_count++;
-		message = message->next;
-	}
-	batch_end = message;
-	if (repl_send_iov_all(fd, iov, iov_count) != 0)
-		return -1;
-
-	message = *messages;
-	while (message != batch_end) {
-		repl_message_t *next = message->next;
-
-		mem_free(message);
-		message = next;
-	}
-	*messages = batch_end;
 	return 0;
 }
 
@@ -715,23 +769,26 @@ static void run_repl_forwarder(repl_forwarder_t *forwarder)
 	}
 
 	while (1) {
+		repl_buffer_t *buffer;
+		size_t offset;
+		size_t len;
 		int disconnected;
-		repl_message_t *messages = repl_queue_take_all(forwarder->forward_fd,
-		                                             &disconnected);
 
-		if (messages == NULL) {
+		if (repl_queue_peek(forwarder->forward_fd, &buffer, &offset,
+		                    &len, &disconnected) != 0) {
 			if (disconnected)
 				break;
-			continue;
+			if (atomic_load_explicit(&repl_network_capture_failed,
+			                         memory_order_acquire))
+				fprintf(stderr, "增量同步缓冲区分配失败\n");
+			return;
 		}
-		while (messages != NULL) {
-			if (repl_send_message_batch(forwarder->forward_fd,
-			                            &messages) != 0) {
-				repl_message_list_free(messages);
-				fprintf(stderr, "增量同步 TCP 批量发送失败\n");
-				return;
-			}
+		if (repl_send_buffer(forwarder->forward_fd,
+		                     buffer->data + offset, len) != 0) {
+			fprintf(stderr, "增量同步 TCP 批量发送失败\n");
+			return;
 		}
+		repl_queue_consume(buffer, len);
 	}
 }
 
