@@ -305,7 +305,7 @@ bash ./test/measure_redis_sync.sh       #在从节点机器运行脚本
 ##### 测试结果
 |Method|rate|
 |---|---|
-|iperf3|573 MiB/s|
+|iperf3|462 MiB/s|
 |ib_write_bw|214 MiB/s|
 |sendfile|358.10 MiB/s|
 |rdma|188 MiB/s|
