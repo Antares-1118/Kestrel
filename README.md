@@ -51,6 +51,12 @@ sudo env KVS_REPL_CAPTURE_DEBUG=1 ./repl_forwarder $(pgrep -n -x kvstore)
 ```
 捕获调试模式不需要启动或连接从节点。该模式只通过每 CPU 计数器统计命令数和字节数，不会把命令写入 ring buffer，也不创建主从转发 IPC。捕获调试模式与正常转发模式互斥；需要主从同步时，应先停止调试进程，再按普通模式启动转发程序。
 
+仅测量 uprobe 陷入与立即返回的开销时，使用空操作调试模式：
+```
+sudo env KVS_REPL_CAPTURE_DEBUG=uprobe ./repl_forwarder $(pgrep -n -x kvstore)
+```
+该模式在 `kvs_repl_commit_raw()` 上挂载 uprobe，但每次触发时 BPF 程序只立即返回，不读取函数参数、不访问 BPF map、不写入 ring buffer，也不创建主从转发 IPC。
+
 ### 启动从节点
 修改 /kvsotre/config/config.ini 中的 ROLE 的值为 SLAVE
 ```
@@ -335,6 +341,7 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -t set
 ##### 测试结果
 |Method|qps|
 |---|---|
+|uprobe空探针|27555|
 |ebpf|31705|
 |network|14371|
 
