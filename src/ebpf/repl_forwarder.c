@@ -58,6 +58,12 @@ typedef struct {
     int active;
 } capture_debug_state_t;
 
+typedef enum {
+    CAPTURE_DEBUG_DISABLED = 0,
+    CAPTURE_DEBUG_STATS,
+    CAPTURE_DEBUG_UPROBE_ONLY,
+} capture_debug_mode_t;
+
 static volatile sig_atomic_t running = 1;
 static int listen_fd = -1;
 static int client_fd = -1;
@@ -610,6 +616,7 @@ int main(int argc, char **argv)
     struct bpf_object *object = NULL;
     struct bpf_program *program;
     struct bpf_program *debug_program;
+    struct bpf_program *noop_program;
     struct bpf_program *chunk_program;
     struct bpf_link *link = NULL;
     struct ring_buffer *ring = NULL;
@@ -627,7 +634,7 @@ int main(int argc, char **argv)
     int debug_stats_fd = -1;
     int programs_fd = -1;
     int chunk_program_fd = -1;
-    int capture_debug_enabled;
+    capture_debug_mode_t capture_debug_mode = CAPTURE_DEBUG_DISABLED;
     pid_t target_pid;
     int result = 1;
 
@@ -638,8 +645,12 @@ int main(int argc, char **argv)
     {
         const char *value = getenv("KVS_REPL_CAPTURE_DEBUG");
 
-        capture_debug_enabled = value != NULL && value[0] != '\0' &&
-                                strcmp(value, "0") != 0;
+        if (value != NULL && value[0] != '\0' && strcmp(value, "0") != 0) {
+            capture_debug_mode = strcmp(value, "uprobe") == 0 ||
+                                 strcmp(value, "noop") == 0
+                                     ? CAPTURE_DEBUG_UPROBE_ONLY
+                                     : CAPTURE_DEBUG_STATS;
+        }
     }
     target_pid = (pid_t)strtol(argv[1], NULL, 10);
     if (target_pid <= 0)
@@ -690,6 +701,7 @@ int main(int argc, char **argv)
                                                "capture_committed_resp");
     debug_program = bpf_object__find_program_by_name(object,
                                                      "count_committed_resp");
+    noop_program = bpf_object__find_program_by_name(object, "uprobe_noop");
     chunk_program = bpf_object__find_program_by_name(object,
                                                      "emit_large_chunk");
     events_fd = bpf_object__find_map_fd_by_name(object, "repl_events");
@@ -699,10 +711,16 @@ int main(int argc, char **argv)
                                                       "repl_debug_stats");
     programs_fd = bpf_object__find_map_fd_by_name(object,
                                                   "repl_chunk_programs");
-    if (capture_debug_enabled) {
-        if (debug_program == NULL || debug_stats_fd < 0)
-            goto cleanup;
-        program = debug_program;
+    if (capture_debug_mode != CAPTURE_DEBUG_DISABLED) {
+        if (capture_debug_mode == CAPTURE_DEBUG_UPROBE_ONLY) {
+            if (noop_program == NULL)
+                goto cleanup;
+            program = noop_program;
+        } else {
+            if (debug_program == NULL || debug_stats_fd < 0)
+                goto cleanup;
+            program = debug_program;
+        }
     } else {
         if (program == NULL || enabled_fd < 0)
             goto cleanup;
@@ -736,19 +754,23 @@ int main(int argc, char **argv)
     }
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
-    if (capture_debug_enabled) {
-        if (capture_debug_begin(debug_stats_fd, &debug_state) != 0) {
-            fprintf(stderr, "启动捕获调试统计失败\n");
-            goto cleanup;
+    if (capture_debug_mode != CAPTURE_DEBUG_DISABLED) {
+        if (capture_debug_mode == CAPTURE_DEBUG_STATS) {
+            if (capture_debug_begin(debug_stats_fd, &debug_state) != 0) {
+                fprintf(stderr, "启动捕获调试统计失败\n");
+                goto cleanup;
+            }
         }
         while (running) {
             int ready = poll(NULL, 0, 1000);
 
             if (ready < 0 && errno != EINTR)
                 break;
-            capture_debug_report(debug_stats_fd, &debug_state, 0);
+            if (capture_debug_mode == CAPTURE_DEBUG_STATS)
+                capture_debug_report(debug_stats_fd, &debug_state, 0);
         }
-        capture_debug_report(debug_stats_fd, &debug_state, 1);
+        if (capture_debug_mode == CAPTURE_DEBUG_STATS)
+            capture_debug_report(debug_stats_fd, &debug_state, 1);
         if (!running)
             result = 0;
         goto cleanup;

@@ -59,6 +59,14 @@ struct {
     __type(value, __u32);
 } repl_chunk_programs SEC(".maps");
 
+/* 仅用于测量 uprobe 陷入本身的开销，不读取参数或访问 BPF map。 */
+SEC("uprobe/kvs_repl_commit_raw_noop")
+int uprobe_noop(struct pt_regs *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
 static __always_inline void record_drop(void)
 {
     __u32 key = 0;
