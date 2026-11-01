@@ -1,77 +1,34 @@
 #include "kvs_sync.h"
 #include "kvstore.h"
 
-static int snapshot_append(char **buffer, off_t *offset,
-                           size_t *capacity,
-                           const char *key, const char *value)
+typedef int (*snapshot_append_fn)(void *context, const char *key,
+                                  const char *value);
+
+typedef struct {
+    char *buffer;
+    off_t offset;
+    size_t capacity;
+} memory_snapshot_t;
+
+static int snapshot_walk(void *inst, snapshot_append_fn append, void *context)
 {
-    rdb_write_req_t *req = build_record_sv(key, value, *offset);
-    if (req == NULL)
-        return -1;
-    if (*offset < 0 || (size_t)*offset > SIZE_MAX - req->len) {
-        mem_free(req->buf);
-        mem_free(req);
-        return -1;
-    }
-
-    size_t new_length = (size_t)*offset + req->len;
-    if (new_length > *capacity) {
-        size_t new_capacity = *capacity == 0 ? 4096 : *capacity;
-        while (new_capacity < new_length) {
-            if (new_capacity > SIZE_MAX / 2) {
-                new_capacity = new_length;
-                break;
-            }
-            new_capacity *= 2;
-        }
-        char *new_buffer = mem_realloc(*buffer, new_capacity);
-        if (new_buffer == NULL) {
-            mem_free(req->buf);
-            mem_free(req);
-            return -1;
-        }
-        *buffer = new_buffer;
-        *capacity = new_capacity;
-    }
-
-    if (*buffer == NULL) {
-        mem_free(req->buf);
-        mem_free(req);
-        return -1;
-    }
-
-    memcpy(*buffer + (size_t)*offset, req->buf, req->len);
-    *offset += (off_t)req->len;
-    mem_free(req->buf);
-    mem_free(req);
-    return 0;
-}
-
-int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len)
-{
-    char *rdb_buf = NULL;
-    off_t offset = 0;
-    size_t capacity = 0;
-
-    if (inst == NULL || out_buf == NULL || out_len == NULL)
+    if (inst == NULL || append == NULL)
         return -1;
 
-    /* 网络快照固定使用逐条 CRC，不能受本地 CHECK_MODE=all 影响。 */
     if (strcmp(g_config.ENGINE, "ARRAY") == 0) {
         kvs_array_t *array = inst;
         for (int i = 0; i < array->total; ++i) {
-            if (snapshot_append(&rdb_buf, &offset, &capacity, array->table[i].key,
-                                array->table[i].value) != 0)
-                goto fail;
+            if (append(context, array->table[i].key,
+                       array->table[i].value) != 0)
+                return -1;
         }
     } else if (strcmp(g_config.ENGINE, "RBTREE") == 0) {
         kvs_rbtree_t *tree = inst;
         rbtree_node *node = tree->root == tree->nil
             ? tree->nil : rbtree_mini(tree, tree->root);
         for (; node != tree->nil; node = rbtree_successor(tree, node)) {
-            if (snapshot_append(&rdb_buf, &offset, &capacity, node->key,
-                                (const char *)node->value) != 0)
-                goto fail;
+            if (append(context, node->key, (const char *)node->value) != 0)
+                return -1;
         }
     } else if (strcmp(g_config.ENGINE, "HASH") == 0) {
         kvs_hash_t *hash = inst;
@@ -79,29 +36,123 @@ int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len)
             hashnode_t *node = hash->nodes[i];
             if (node == NULL || node == KVS_HASH_TOMBSTONE)
                 continue;
-            if (snapshot_append(&rdb_buf, &offset, &capacity, node->key,
-                                node->value) != 0)
-                goto fail;
+            if (append(context, node->key, node->value) != 0)
+                return -1;
         }
     } else if (strcmp(g_config.ENGINE, "SKIPTABLE") == 0) {
         kvs_skiptable_t *table = inst;
         for (kvs_st_node_t *node = table->sentinel_node->next[0];
              node != NULL; node = node->next[0]) {
-            if (snapshot_append(&rdb_buf, &offset, &capacity, node->key,
-                                node->value) != 0)
-                goto fail;
+            if (append(context, node->key, node->value) != 0)
+                return -1;
         }
     } else {
-        goto fail;
+        return -1;
+    }
+    return 0;
+}
+
+static int snapshot_memory_append(void *context, const char *key,
+                                  const char *value)
+{
+    memory_snapshot_t *snapshot = context;
+    rdb_write_req_t *req = build_record_sv(key, value, snapshot->offset);
+    if (req == NULL)
+        return -1;
+    if (snapshot->offset < 0 ||
+        (size_t)snapshot->offset > SIZE_MAX - req->len) {
+        mem_free(req->buf);
+        mem_free(req);
+        return -1;
     }
 
-    *out_buf = rdb_buf;
-    *out_len = (size_t)offset;
+    size_t new_length = (size_t)snapshot->offset + req->len;
+    if (new_length > snapshot->capacity) {
+        size_t new_capacity = snapshot->capacity == 0
+            ? 4096 : snapshot->capacity;
+        while (new_capacity < new_length) {
+            if (new_capacity > SIZE_MAX / 2) {
+                new_capacity = new_length;
+                break;
+            }
+            new_capacity *= 2;
+        }
+        char *new_buffer = mem_realloc(snapshot->buffer, new_capacity);
+        if (new_buffer == NULL) {
+            mem_free(req->buf);
+            mem_free(req);
+            return -1;
+        }
+        snapshot->buffer = new_buffer;
+        snapshot->capacity = new_capacity;
+    }
+
+    if (snapshot->buffer == NULL) {
+        mem_free(req->buf);
+        mem_free(req);
+        return -1;
+    }
+
+    memcpy(snapshot->buffer + (size_t)snapshot->offset, req->buf, req->len);
+    snapshot->offset += (off_t)req->len;
+    mem_free(req->buf);
+    mem_free(req);
+    return 0;
+}
+
+int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len)
+{
+    memory_snapshot_t snapshot = {0};
+
+    if (inst == NULL || out_buf == NULL || out_len == NULL)
+        return -1;
+
+    /* 网络快照固定使用逐条 CRC，不能受本地 CHECK_MODE=all 影响。 */
+    if (snapshot_walk(inst, snapshot_memory_append, &snapshot) != 0)
+        goto fail;
+
+    *out_buf = snapshot.buffer;
+    *out_len = (size_t)snapshot.offset;
     return 0;
 
 fail:
-    mem_free(rdb_buf);
+    mem_free(snapshot.buffer);
     return -1;
+}
+
+static int snapshot_file_append(void *context, const char *key,
+                                const char *value)
+{
+    rdb_batch_writer_t *writer = context;
+
+    return rdb_batch_writer_append(writer, key, strlen(key),
+                                   value, strlen(value));
+}
+
+int kvs_sendfile_rdb_create(void *inst, int fd, size_t *out_len)
+{
+    rdb_batch_writer_t writer;
+    int result = -1;
+
+    if (inst == NULL || fd < 0 || out_len == NULL)
+        return -1;
+    if (ftruncate(fd, 0) != 0 ||
+        rdb_batch_writer_init_single(&writer, fd) != 0)
+        return -1;
+    if (snapshot_walk(inst, snapshot_file_append, &writer) != 0 ||
+        rdb_batch_writer_finish(&writer) != 0)
+        goto cleanup;
+    if (writer.next_file_offset < 0 ||
+        (uintmax_t)writer.next_file_offset > SIZE_MAX) {
+        errno = EOVERFLOW;
+        goto cleanup;
+    }
+    *out_len = (size_t)writer.next_file_offset;
+    result = 0;
+
+cleanup:
+    rdb_batch_writer_destroy(&writer);
+    return result;
 }
 
 int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
@@ -110,9 +161,7 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
 
     if(strcmp(g_config.ENGINE, "ARRAY")==0){
         size_t offset = 0;
-        char *tmp_buf = mem_alloc(buf_len);
-        if (buf_len != 0 && tmp_buf == NULL) return -1;
-        if (buf_len != 0) memcpy(tmp_buf, rdb_buf, buf_len);
+        const char *tmp_buf = rdb_buf;
         while(offset < buf_len){
             size_t record_start = offset;
             uint32_t key_len, value_len, saved_crc;
@@ -179,7 +228,6 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             mem_free(key);
             mem_free(value);
         }
-        mem_free(tmp_buf);
         return 0;
     }
 
@@ -254,9 +302,7 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
 
     if(strcmp(g_config.ENGINE, "RBTREE")==0){
         size_t offset = 0;
-        char *tmp_buf = mem_alloc(buf_len);
-        if (buf_len != 0 && tmp_buf == NULL) return -1;
-        if (buf_len != 0) memcpy(tmp_buf, rdb_buf, buf_len);
+        const char *tmp_buf = rdb_buf;
         while(offset < buf_len){
             size_t start = offset, payload_len;
             uint32_t key_len, value_len, saved_crc, calc_crc;
@@ -285,15 +331,12 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             mem_free(key); mem_free(value);
             continue;        
         }
-        mem_free(tmp_buf);
         return 0;
     }
 
     if(strcmp(g_config.ENGINE, "SKIPTABLE")==0){
         size_t offset = 0;
-        char *tmp_buf = mem_alloc(buf_len);
-        if (buf_len != 0 && tmp_buf == NULL) return -1;
-        if (buf_len != 0) memcpy(tmp_buf, rdb_buf, buf_len);
+        const char *tmp_buf = rdb_buf;
         while(offset < buf_len){
             size_t record_start = offset;
             uint32_t key_len, value_len, saved_crc;
@@ -359,7 +402,6 @@ int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len){
             mem_free(key);
             mem_free(value);
         }
-        mem_free(tmp_buf);
         return 0;
     }
 

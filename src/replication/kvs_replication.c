@@ -1385,6 +1385,51 @@ static int tcp_recv_all(int fd, void *buffer, size_t length)
 	return 0;
 }
 
+static void prefault_receive_buffer(void *buffer, size_t length)
+{
+	long configured_page_size;
+	size_t page_size;
+	uintptr_t start;
+	uintptr_t end;
+	uintptr_t address;
+
+	if (buffer == NULL || length == 0)
+		return;
+	configured_page_size = sysconf(_SC_PAGESIZE);
+	page_size = configured_page_size > 0
+		? (size_t)configured_page_size : 4096U;
+	start = (uintptr_t)buffer;
+	if (length > UINTPTR_MAX - start)
+		return;
+	end = start + length;
+
+	/* 先触碰缓冲区首地址，再触碰后续每个虚拟内存页的起始地址。 */
+	*(volatile unsigned char *)start = 0;
+	address = start - start % page_size;
+	if (address > UINTPTR_MAX - page_size)
+		return;
+	address += page_size;
+	while (address < end) {
+		*(volatile unsigned char *)address = 0;
+		if (address > UINTPTR_MAX - page_size)
+			break;
+		address += page_size;
+	}
+}
+
+static int tcp_get_total_retrans(int fd, uint32_t *total_retrans)
+{
+	struct tcp_info info = {0};
+	socklen_t info_len = sizeof(info);
+
+	if (fd < 0 || total_retrans == NULL)
+		return -1;
+	if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &info_len) != 0)
+		return -1;
+	*total_retrans = info.tcpi_total_retrans;
+	return 0;
+}
+
 static uint64_t host_to_net64(uint64_t value)
 {
 	uint32_t high = htonl((uint32_t)(value >> 32));
@@ -1396,6 +1441,14 @@ static uint64_t net_to_host64(uint64_t value)
 {
 	return host_to_net64(value);
 }
+
+enum {
+	SENDFILE_SYNC_READY = 1,
+	SENDFILE_SYNC_START = 2,
+	SENDFILE_SYNC_START_ACK = 3,
+	SENDFILE_SYNC_RECEIVED = 4,
+	SENDFILE_SYNC_ACK = 5
+};
 
 static int connect_tcp_port(const char *ip, int port)
 {
@@ -1422,11 +1475,15 @@ static int sendfile_sync_master(void)
 	const char *stage = "等待从节点全量同步连接";
 	struct sockaddr_in peer = {0};
 	socklen_t peer_len = sizeof(peer);
-	char *snapshot = NULL;
 	size_t snapshot_len = 0;
 	void *inst = sync_engine_instance();
 	repl_forwarder_t forwarder = {.forward_fd = -1};
 	int forwarder_started = 0;
+	int tcp_cork_enabled = 0;
+	uint32_t retrans_before = 0;
+	int retrans_before_valid = 0;
+	struct timespec transfer_start;
+	int transfer_timing_valid = 0;
 
 	client_fd = wait_full_sync_connection(KVS_REPL_FULL_SENDFILE);
 	stage = "读取从节点地址";
@@ -1440,26 +1497,87 @@ static int sendfile_sync_master(void)
 		    start_repl_forwarder(slave_ip, &forwarder) != 0) goto cleanup;
 		forwarder_started = 1;
 	}
-	stage = "生成内存快照";
-	if (inst == NULL || kvs_rdma_rdb_create(inst, &snapshot, &snapshot_len) != 0)
-		goto cleanup;
 	{
 		FILE *tmp = tmpfile();
-		uint64_t net_len = host_to_net64((uint64_t)snapshot_len);
+		uint64_t net_len;
 		off_t offset = 0;
-		stage = "写入临时快照文件";
-		if (tmp == NULL || (snapshot_len != 0 &&
-		    fwrite(snapshot, 1, snapshot_len, tmp) != snapshot_len) ||
-		    fflush(tmp) != 0) {
+		stage = "创建临时快照文件";
+		if (tmp == NULL) {
+			goto cleanup;
+		}
+		stage = "直接生成临时文件快照";
+		if (inst == NULL ||
+		    kvs_sendfile_rdb_create(inst, fileno(tmp), &snapshot_len) != 0) {
 			if (tmp != NULL) fclose(tmp);
 			goto cleanup;
 		}
+		net_len = host_to_net64((uint64_t)snapshot_len);
 		file_fd = dup(fileno(tmp));
 		fclose(tmp);
+		if (file_fd < 0)
+			goto cleanup;
 		stage = "发送快照长度";
-		if (file_fd < 0 || sync_send_all(client_fd, (const char *)&net_len,
-		                            sizeof(net_len)) != 0) goto cleanup;
+		if (sync_send_all(client_fd, (const char *)&net_len,
+		                  sizeof(net_len)) != 0) goto cleanup;
+		stage = "等待从节点 READY";
+		{
+			uint8_t ready;
+
+			if (tcp_recv_all(client_fd, &ready, sizeof(ready)) != 0)
+				goto cleanup;
+			if (ready != SENDFILE_SYNC_READY) {
+				errno = EPROTO;
+				goto cleanup;
+			}
+		}
+		stage = "发送 START";
+		{
+			uint8_t start = SENDFILE_SYNC_START;
+
+			if (sync_send_all(client_fd, &start, sizeof(start)) != 0)
+				goto cleanup;
+		}
+		stage = "等待从节点 START_ACK";
+		{
+			uint8_t start_ack;
+
+			if (tcp_recv_all(client_fd, &start_ack,
+			                 sizeof(start_ack)) != 0)
+				goto cleanup;
+			if (start_ack != SENDFILE_SYNC_START_ACK) {
+				errno = EPROTO;
+				goto cleanup;
+			}
+		}
+		if (tcp_get_total_retrans(client_fd, &retrans_before) == 0) {
+			retrans_before_valid = 1;
+		} else {
+			fprintf(stderr, "主节点: 读取发送前 TCP 重传计数失败: %s\n",
+			        strerror(errno));
+		}
+		transfer_timing_valid =
+			clock_gettime(CLOCK_MONOTONIC, &transfer_start) == 0;
+		if (!transfer_timing_valid)
+			fprintf(stderr, "主节点: 启动端到端传输计时失败: %s\n",
+			        strerror(errno));
+		stage = "启用 TCP_CORK";
+		{
+			int enabled = 1;
+
+			if (setsockopt(client_fd, IPPROTO_TCP, TCP_CORK,
+			               &enabled, sizeof(enabled)) != 0)
+				goto cleanup;
+			tcp_cork_enabled = 1;
+		}
 		stage = "sendfile 发送快照";
+		struct timespec sendfile_start;
+		struct timespec sendfile_end;
+		int sendfile_timing_valid =
+			clock_gettime(CLOCK_MONOTONIC, &sendfile_start) == 0;
+
+		if (!sendfile_timing_valid)
+			fprintf(stderr, "主节点: 启动 sendfile 计时失败: %s\n",
+			        strerror(errno));
 		while ((size_t)offset < snapshot_len) {
 			size_t left = snapshot_len - (size_t)offset;
 			ssize_t sent = sendfile(client_fd, file_fd, &offset, left);
@@ -1474,17 +1592,82 @@ static int sendfile_sync_master(void)
 				goto cleanup;
 			}
 		}
+		if (sendfile_timing_valid) {
+			if (clock_gettime(CLOCK_MONOTONIC, &sendfile_end) == 0) {
+				log_sync_rate("SENDFILE", "master", snapshot_len,
+				              &sendfile_start, &sendfile_end);
+			} else {
+				fprintf(stderr, "主节点: 结束 sendfile 计时失败: %s\n",
+				        strerror(errno));
+			}
+		}
+		stage = "关闭 TCP_CORK";
+		{
+			int enabled = 0;
+
+			if (setsockopt(client_fd, IPPROTO_TCP, TCP_CORK,
+			               &enabled, sizeof(enabled)) != 0)
+				goto cleanup;
+			tcp_cork_enabled = 0;
+		}
 	}
 	{
-		char ack;
+		uint8_t received;
+		stage = "等待从节点 RECEIVED";
+		if (tcp_recv_all(client_fd, &received, sizeof(received)) != 0)
+			goto cleanup;
+		if (received != SENDFILE_SYNC_RECEIVED) {
+			errno = EPROTO;
+			goto cleanup;
+		}
+	}
+	if (transfer_timing_valid) {
+		struct timespec transfer_end;
+
+		if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) == 0) {
+			log_sync_rate("SENDFILE_E2E", "master", snapshot_len,
+			              &transfer_start, &transfer_end);
+		} else {
+			fprintf(stderr, "主节点: 结束端到端传输计时失败: %s\n",
+			        strerror(errno));
+		}
+	}
+	if (retrans_before_valid) {
+		uint32_t retrans_after;
+
+		if (tcp_get_total_retrans(client_fd, &retrans_after) == 0) {
+			fprintf(stderr,
+			        "FULL_SYNC_TCP mode=SENDFILE side=master "
+			        "retrans_before=%u retrans_after=%u retrans_delta=%u\n",
+			        (unsigned int)retrans_before,
+			        (unsigned int)retrans_after,
+			        (unsigned int)(retrans_after - retrans_before));
+		} else {
+			fprintf(stderr, "主节点: 读取发送后 TCP 重传计数失败: %s\n",
+			        strerror(errno));
+		}
+	}
+	{
+		uint8_t ack;
 		stage = "等待从节点快照 ACK";
-		if (tcp_recv_all(client_fd, &ack, 1) != 0 || ack != 1) goto cleanup;
+		if (tcp_recv_all(client_fd, &ack, sizeof(ack)) != 0)
+			goto cleanup;
+		if (ack != SENDFILE_SYNC_ACK) {
+			errno = EPROTO;
+			goto cleanup;
+		}
 	}
 	stage = "运行增量同步";
 	run_repl_forwarder(&forwarder);
 	result = 0;
 cleanup:
 	saved_errno = errno;
+	if (tcp_cork_enabled && client_fd >= 0) {
+		int enabled = 0;
+
+		(void)setsockopt(client_fd, IPPROTO_TCP, TCP_CORK,
+		                 &enabled, sizeof(enabled));
+	}
 	if (result != 0)
 		fprintf(stderr, "主节点 sendfile 同步阶段失败: %s%s%s\n", stage,
 		        saved_errno != 0 ? ": " : "",
@@ -1493,7 +1676,6 @@ cleanup:
 	repl_queue_clear();
 	if (file_fd >= 0) close(file_fd);
 	if (client_fd >= 0) close(client_fd);
-	mem_free(snapshot);
 	return result;
 }
 
@@ -1506,7 +1688,11 @@ static int sendfile_sync_slave(void)
 	struct timespec transfer_start, transfer_end;
 	char *snapshot = NULL;
 	void *inst = sync_engine_instance();
-	char ack = 1;
+	uint8_t ready = SENDFILE_SYNC_READY;
+	uint8_t start;
+	uint8_t start_ack = SENDFILE_SYNC_START_ACK;
+	uint8_t received = SENDFILE_SYNC_RECEIVED;
+	uint8_t ack = SENDFILE_SYNC_ACK;
 	if (fd < 0 || inst == NULL ||
 	    send_repl_handshake(fd, KVS_REPL_FULL_SENDFILE) != 0) {
 		fprintf(stderr, "从节点 sendfile connect %s:%d 失败或引擎无效: %s\n",
@@ -1529,7 +1715,19 @@ static int sendfile_sync_slave(void)
 			errno = ENOMEM;
 			goto fail;
 		}
+		stage = "预触碰快照接收内存";
+		prefault_receive_buffer(snapshot, (size_t)snapshot_len);
 	}
+	stage = "发送 READY";
+	if (sync_send_all(fd, &ready, sizeof(ready)) != 0) goto fail;
+	stage = "等待 START";
+	if (tcp_recv_all(fd, &start, sizeof(start)) != 0) goto fail;
+	if (start != SENDFILE_SYNC_START) {
+		errno = EPROTO;
+		goto fail;
+	}
+	stage = "发送 START_ACK";
+	if (sync_send_all(fd, &start_ack, sizeof(start_ack)) != 0) goto fail;
 	stage = "启动传输计时";
 	if (clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0) goto fail;
 	if (snapshot_len != 0) {
@@ -1539,6 +1737,8 @@ static int sendfile_sync_slave(void)
 	}
 	stage = "结束传输计时";
 	if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0) goto fail;
+	stage = "发送 RECEIVED";
+	if (sync_send_all(fd, &received, sizeof(received)) != 0) goto fail;
 	log_sync_rate("SENDFILE", "slave", (size_t)snapshot_len,
 	              &transfer_start, &transfer_end);
 	if (snapshot_len != 0) {
@@ -1550,7 +1750,7 @@ static int sendfile_sync_slave(void)
 		}
 	}
 	stage = "发送快照 ACK";
-	if (sync_send_all(fd, &ack, 1) != 0) goto fail;
+	if (sync_send_all(fd, &ack, sizeof(ack)) != 0) goto fail;
 	if (snapshot != NULL) mem_free(snapshot);
 	close(fd);
 	return 0;

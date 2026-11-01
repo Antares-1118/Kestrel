@@ -82,6 +82,7 @@ rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset)
 int submit_write(int fd, struct io_uring *ring, rdb_write_req_t *req);
 int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe);
 int rdb_batch_writer_init(rdb_batch_writer_t *writer, int fd);
+int rdb_batch_writer_init_single(rdb_batch_writer_t *writer, int fd);
 int rdb_batch_writer_append(rdb_batch_writer_t *writer,
                             const char *key, size_t key_len,
                             const char *value, size_t value_len);

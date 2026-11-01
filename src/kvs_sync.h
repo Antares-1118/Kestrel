@@ -17,5 +17,6 @@
 
 
 int kvs_rdma_rdb_create(void *inst, char **out_buf, size_t *out_len);
+int kvs_sendfile_rdb_create(void *inst, int fd, size_t *out_len);
 int kvs_rdma_rdb_load(void *inst, const char *rdb_buf, size_t buf_len);
 #endif

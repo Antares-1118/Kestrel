@@ -386,7 +386,8 @@ static int batch_append_bytes(rdb_batch_writer_t *writer,
     return 0;
 }
 
-int rdb_batch_writer_init(rdb_batch_writer_t *writer, int fd)
+static int rdb_batch_writer_init_mode(rdb_batch_writer_t *writer, int fd,
+                                      int check_single, int check_all)
 {
     uint64_t phase_start;
 
@@ -396,8 +397,8 @@ int rdb_batch_writer_init(rdb_batch_writer_t *writer, int fd)
     memset(writer, 0, sizeof(*writer));
     writer->fd = fd;
     writer->buffer_size = KVS_PERSIST_BUFFER_SIZE;
-    writer->check_single = strcmp(g_config.CHECK_MODE, "single") == 0;
-    writer->check_all = strcmp(g_config.CHECK_MODE, "all") == 0;
+    writer->check_single = check_single;
+    writer->check_all = check_all;
     if (!writer->check_single && !writer->check_all) {
         g_rdb_metrics.writer_setup_ns += metrics_elapsed(phase_start);
         return -1;
@@ -425,6 +426,19 @@ int rdb_batch_writer_init(rdb_batch_writer_t *writer, int fd)
 fail:
     rdb_batch_writer_destroy(writer);
     return -1;
+}
+
+int rdb_batch_writer_init(rdb_batch_writer_t *writer, int fd)
+{
+    return rdb_batch_writer_init_mode(
+        writer, fd,
+        strcmp(g_config.CHECK_MODE, "single") == 0,
+        strcmp(g_config.CHECK_MODE, "all") == 0);
+}
+
+int rdb_batch_writer_init_single(rdb_batch_writer_t *writer, int fd)
+{
+    return rdb_batch_writer_init_mode(writer, fd, 1, 0);
 }
 
 int rdb_batch_writer_append(rdb_batch_writer_t *writer,
