@@ -25,10 +25,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#define RDMA_DATA_QP_COUNT 4
+#define RDMA_DATA_QP_COUNT 1
 #define QP_DEPTH 128
 #define CQ_DEPTH 128
-#define RDMA_WRITE_CHUNK_SIZE (64U * 1024U)
+#define RDMA_WRITE_CHUNK_SIZE (256U * 1024U)
 #define RDMA_WRITE_SIGNAL_INTERVAL 32U
 #define REPL_NETWORK_BATCH_BYTES (256U * 1024U)
 #define RDMA_WRITE_WR_LIST_DEPTH \
