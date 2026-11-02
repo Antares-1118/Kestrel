@@ -287,28 +287,17 @@ sudo ./repl_forwarder $(pgrep -n -x kvstore)
 对比iperf3网络基准, ib_write_bw带宽, 与已有数据实际传输速度
 ```
 tcp吞吐测试:
-sudo ip link set dev <ensxx> mtu 4200   #调整MTU以减少Soft-RoCEv2头部开销
-iperf3 -s                               #主节点所在机器运行
-iperf3 -c <ip>                          #从节点所在机器运行
+sudo ip link set dev <ensxx> mtu 4200                          #调整MTU以减少Soft-RoCEv2头部开销
+iperf3 -s -1                                                   #主节点所在机器运行
+iperf3 -c <主节点IP> -R -P 1 -n <快照字节数> -Z                 #从节点所在机器运行
 
-Soft-RoCEv2吞吐测试:
-ib_write_bw -d <device> -q4             #从节点所在机器运行
-ib_write_bw -d <device> -q4 <des-ip>    #主节点所在机器运行
-
-redis已有数据同步性能测试:
-redis-server                            #启动redis主节点
-./test/insert_data <ip> <port> 1 100000 #向redis插入10w条数据
-redis-cli CONFIG SET protected-mode no  #取消保护模式准备向从节点同步数据
-redis-server                            #启动redis从节点
-bash ./test/measure_redis_sync.sh       #在从节点机器运行脚本
 ```
 ##### 测试结果
 |Method|rate|
 |---|---|
 |iperf3|501 MiB/s|
 |sendfile|484 MiB/s|
-|ib_write_bw|214 MiB/s|
-|rdma|188 MiB/s|
+|rdma|200 MiB/s|
 
 ##### 性能优化
 <details>
