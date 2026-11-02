@@ -62,12 +62,6 @@ int recv_buf_append(recv_buf_t *recv_buf, const char *tmp_buf, int recv_len){//�
 	if (recv_buf == NULL || tmp_buf == NULL || recv_len <= 0) return -1;
 	size_t required = (size_t)recv_buf->offset + (size_t)recv_buf->len +
 	                  (size_t)recv_len;
-	if (required > (size_t)recv_buf->capacity && recv_buf->offset > 0) {
-		memmove(recv_buf->buf, recv_buf->buf + recv_buf->offset,
-		        (size_t)recv_buf->len);
-		recv_buf->offset = 0;
-		required = (size_t)recv_buf->len + (size_t)recv_len;
-	}
 	if (required > (size_t)recv_buf->capacity) {
 		//容量不足时按 2 倍增长，减少频繁 realloc 和数据复制。
 		int new_capacity = recv_buf->capacity > 0 ? recv_buf->capacity : CLIENT_READ_BUFFER_SIZE;
@@ -97,15 +91,9 @@ static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)
 		return -1;
 
 	size_t required = (size_t)recv_buf->offset + (size_t)recv_buf->len +
-                  (size_t)extra;
+                  (size_t)extra;//buffer总容量
 	if (required > (size_t)INT_MAX)
 		return -1;
-	if (required > (size_t)recv_buf->capacity && recv_buf->offset > 0) {
-		memmove(recv_buf->buf, recv_buf->buf + recv_buf->offset,
-		        (size_t)recv_buf->len);
-		recv_buf->offset = 0;
-		required = (size_t)recv_buf->len + (size_t)extra;
-	}
 	if (required <= (size_t)recv_buf->capacity)
 		return 0;
 
@@ -357,7 +345,7 @@ void server(void *arg) {
 			perror("client TCP_NODELAY");
 			close(cli_fd);
 			continue;
-		}
+		}//关闭向cli_fd发送时的 Nagle 算法
 
 		//每个客户端连接由独立协程持续处理请求流。
 		reader_arg_t *reader_arg = mem_alloc(sizeof(*reader_arg));
