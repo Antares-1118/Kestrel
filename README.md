@@ -305,9 +305,9 @@ bash ./test/measure_redis_sync.sh       #在从节点机器运行脚本
 ##### 测试结果
 |Method|rate|
 |---|---|
-|iperf3|462 MiB/s|
+|iperf3|501 MiB/s|
+|sendfile|484 MiB/s|
 |ib_write_bw|214 MiB/s|
-|sendfile|420 MiB/s|
 |rdma|188 MiB/s|
 
 ##### 性能优化
@@ -342,7 +342,7 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -t set
 |Method|qps|
 |---|---|
 |uprobe空探针|27555|
-|ebpf|31705|
+|ebpf|24218|
 |network|14371|
 
 ##### 性能优化
