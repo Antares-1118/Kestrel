@@ -225,8 +225,7 @@ int resp_decode_request_inplace_cached(char *buf, size_t buf_len,
                                        char **argv_cache,
                                        size_t *argv_len_cache,
                                        size_t cache_capacity,
-                                       size_t *consumed)
-{
+                                       size_t *consumed){
     size_t p = 0;
     size_t argc;
     int status;

@@ -453,7 +453,7 @@ static int ipc_send_message(int fd, uint32_t type,
 	return 0;
 }
 
-void repl_capture_raw(const void *resp, size_t len)
+void kvs_repl_enqueue_raw_resp(const void *resp, size_t len)
 {
 	const char *source = resp;
 	repl_buffer_t *new_head = NULL;
@@ -860,7 +860,7 @@ void kvs_replication_notify_disconnect(void)
 }
 
 __attribute__((noinline, used))
-void kvs_repl_commit_raw(const void *resp, size_t len)
+void kvs_repl_uprobe_commit_point(const void *resp, size_t len)
 {
 	__asm__ __volatile__("" : : "r"(resp), "r"(len) : "memory");
 }

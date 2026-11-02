@@ -60,7 +60,7 @@ struct {
 } repl_chunk_programs SEC(".maps");
 
 /* 仅用于测量 uprobe 陷入本身的开销，不读取参数或访问 BPF map。 */
-SEC("uprobe/kvs_repl_commit_raw_noop")
+SEC("uprobe/kvs_repl_uprobe_commit_point_noop")
 int uprobe_noop(struct pt_regs *ctx)
 {
     (void)ctx;
@@ -173,7 +173,7 @@ int emit_large_chunk(struct pt_regs *ctx)
 }
 
 /* 调试模式只统计提交次数和字节数，不执行捕获与 ring buffer 操作。 */
-SEC("uprobe/kvs_repl_commit_raw_debug")
+SEC("uprobe/kvs_repl_uprobe_commit_point_debug")
 int count_committed_resp(struct pt_regs *ctx)
 {
     __u64 len = (__u64)PT_REGS_PARM2(ctx);
@@ -189,7 +189,7 @@ int count_committed_resp(struct pt_regs *ctx)
 }
 
 /* 正常模式只在客户端写操作成功提交后捕获原始 RESP。 */
-SEC("uprobe/kvs_repl_commit_raw")
+SEC("uprobe/kvs_repl_uprobe_commit_point")
 int capture_committed_resp(struct pt_regs *ctx)
 {
     const char *resp = (const char *)PT_REGS_PARM1(ctx);

@@ -97,8 +97,7 @@ static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)
 	if (required <= (size_t)recv_buf->capacity)
 		return 0;
 
-	int new_capacity = recv_buf->capacity > 0
-		? recv_buf->capacity : CLIENT_READ_BUFFER_SIZE;
+	int new_capacity = recv_buf->capacity > 0 ? recv_buf->capacity : CLIENT_READ_BUFFER_SIZE;
 	while ((size_t)new_capacity < required) {
 		if (new_capacity > INT_MAX / 2) {
 			new_capacity = (int)required;
@@ -282,17 +281,13 @@ void server_reader(void *arg) {
 				connection_error = 1;
 			} else {
 				/* 捕获修改成功的命令以及键已存在的 SET 命令。 */
-				if (!is_replication &&
-				    ((response_len == 5 &&
-				      memcmp(response.data, "+OK\r\n", 5) == 0) ||
-				     (request.command_id == KVS_CMD_SET &&
-				      response_len == 8 &&
-				      memcmp(response.data, "+EXIST\r\n", 8) == 0))) {
+				if (!is_replication && ((response_len == 5 && memcmp(response.data, "+OK\r\n", 5) == 0) ||
+				     (request.command_id == KVS_CMD_SET && response_len == 8 && memcmp(response.data, "+EXIST\r\n", 8) == 0))) {
 					resp_request_set_delimiters(&request, '\r');
-					repl_capture_raw(recv_buf.buf + recv_buf.offset,
-					                 consumed);
-					kvs_repl_commit_raw(recv_buf.buf + recv_buf.offset,
-					                    consumed);
+					kvs_repl_enqueue_raw_resp(recv_buf.buf + recv_buf.offset,
+					                          consumed);
+					kvs_repl_uprobe_commit_point(recv_buf.buf + recv_buf.offset,
+					                              consumed);
 					resp_request_set_delimiters(&request, '\0');
 				}
 				if (!is_replication &&

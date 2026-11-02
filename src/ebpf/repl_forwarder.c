@@ -665,9 +665,9 @@ int main(int argc, char **argv)
         goto cleanup;
     }
     exe_path[exe_len] = '\0';
-    offset = find_function_offset(exe_path, "kvs_repl_commit_raw");
+    offset = find_function_offset(exe_path, "kvs_repl_uprobe_commit_point");
     if (offset < 0) {
-        fprintf(stderr, "找不到 kvs_repl_commit_raw 符号\n");
+        fprintf(stderr, "找不到 kvs_repl_uprobe_commit_point 符号\n");
         goto cleanup;
     }
 
@@ -749,7 +749,7 @@ int main(int argc, char **argv)
                                            (size_t)offset, &options);
     if (libbpf_get_error(link)) {
         link = NULL;
-        fprintf(stderr, "挂载 kvs_repl_commit_raw uprobe 失败\n");
+        fprintf(stderr, "挂载 kvs_repl_uprobe_commit_point uprobe 失败\n");
         goto cleanup;
     }
     signal(SIGINT, handle_signal);

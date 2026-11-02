@@ -55,7 +55,7 @@ sudo env KVS_REPL_CAPTURE_DEBUG=1 ./repl_forwarder $(pgrep -n -x kvstore)
 ```
 sudo env KVS_REPL_CAPTURE_DEBUG=uprobe ./repl_forwarder $(pgrep -n -x kvstore)
 ```
-该模式在 `kvs_repl_commit_raw()` 上挂载 uprobe，但每次触发时 BPF 程序只立即返回，不读取函数参数、不访问 BPF map、不写入 ring buffer，也不创建主从转发 IPC。
+该模式在 `kvs_repl_uprobe_commit_point()` 上挂载 uprobe，但每次触发时 BPF 程序只立即返回，不读取函数参数、不访问 BPF map、不写入 ring buffer，也不创建主从转发 IPC。
 
 ### 启动从节点
 修改 /kvsotre/config/config.ini 中的 ROLE 的值为 SLAVE
@@ -544,8 +544,8 @@ bash run_long_command_test.sh
 
 **EBPF 模式:**
 
-1. 独立 `repl_forwarder` 加载 BPF 程序，并在 kvstore 的 `kvs_repl_commit_raw()` 上挂载 uprobe。主进程通过 Unix socket 发送从节点地址及 `TARGET/LIVE` 控制消息。
-2. 普通客户端的 `SET/MOD/DEL` 执行成功且返回 `+OK` 后，网络层使用保留的原始 RESP 调用 `kvs_repl_commit_raw()`；复制连接不会触发该通知。
+1. 独立 `repl_forwarder` 加载 BPF 程序，并在 kvstore 的 `kvs_repl_uprobe_commit_point()` 上挂载 uprobe。主进程通过 Unix socket 发送从节点地址及 `TARGET/LIVE` 控制消息。
+2. 普通客户端的 `SET/MOD/DEL` 执行成功且返回 `+OK` 后，网络层使用保留的原始 RESP 调用 `kvs_repl_uprobe_commit_point()`；复制连接不会触发该通知。
 3. BPF 事件根据长度使用 256 B、1 KiB、4 KiB 或 128 KiB 分块，单条命令最大 4 MiB。转发进程校验序号和偏移、重组完整 RESP，并通过 TCP 发送；ring buffer 丢失或读取失败时终止当前会话，避免发送残缺命令。
 4. 收到 `LIVE` 后，`repl_forwarder` 先发送首次同步期间缓存的 FIFO，再批量发送实时事件。
 
