@@ -25,10 +25,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#define RDMA_DATA_QP_COUNT 1
+#define RDMA_DATA_QP_COUNT 2
 #define QP_DEPTH 128
 #define CQ_DEPTH 128
-#define RDMA_WRITE_CHUNK_SIZE (256U * 1024U)
+#define RDMA_WRITE_CHUNK_SIZE (64U * 1024U)
 #define RDMA_WRITE_SIGNAL_INTERVAL 32U
 #define REPL_NETWORK_BATCH_BYTES (256U * 1024U)
 #define RDMA_WRITE_WR_LIST_DEPTH \
@@ -874,7 +874,9 @@ static int rdma_create_snapshot(char **snapshot, size_t *snapshot_len)
 static int rdma_write_segment(rdma_conn_t *conn, const struct ibv_mr *mr,
 	                          const char *snapshot, size_t segment_offset,
 	                          size_t segment_len, uint64_t remote_addr,
-	                          uint32_t remote_rkey)
+	                          uint32_t remote_rkey,
+	                          struct timespec *transfer_start,
+	                          struct timespec *transfer_end)
 {
 	struct ibv_sge sges[RDMA_WRITE_WR_LIST_DEPTH] = {0};
 	struct ibv_send_wr wrs[RDMA_WRITE_WR_LIST_DEPTH] = {0};
@@ -884,6 +886,7 @@ static int rdma_write_segment(rdma_conn_t *conn, const struct ibv_mr *mr,
 	size_t next_offset = segment_offset;
 	size_t segment_end = segment_offset + segment_len;
 	int qp_needs_destroy = 0;
+	int timing_started = 0;
 	int ret = -1;
 
 	if (segment_len == 0)
@@ -926,6 +929,11 @@ static int rdma_write_segment(rdma_conn_t *conn, const struct ibv_mr *mr,
 			}
 			wrs[(slot_tail + wr_count - 1) % RDMA_WRITE_WR_LIST_DEPTH]
 				.send_flags = IBV_SEND_SIGNALED;
+			if (!timing_started) {
+				if (clock_gettime(CLOCK_MONOTONIC, transfer_start) != 0)
+					goto cleanup;
+				timing_started = 1;
+			}
 			if (ibv_post_send(conn->id->qp, &wrs[start], &bad) != 0) {
 				qp_needs_destroy = 1;
 				goto cleanup;
@@ -953,6 +961,9 @@ static int rdma_write_segment(rdma_conn_t *conn, const struct ibv_mr *mr,
 			group_count--;
 		}
 	}
+	if (!timing_started ||
+	    clock_gettime(CLOCK_MONOTONIC, transfer_end) != 0)
+		goto cleanup;
 	ret = 0;
 cleanup:
 	/* 提交部分成功时，先销毁 QP，避免注销仍被在途 WR 引用的 MR。 */
@@ -962,6 +973,14 @@ cleanup:
 }
 
 typedef struct {
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+	unsigned int ready;
+	int start;
+	int abort;
+} rdma_worker_gate_t;
+
+typedef struct {
 	rdma_conn_t *conn;
 	const struct ibv_mr *mr;
 	const char *snapshot;
@@ -969,6 +988,10 @@ typedef struct {
 	size_t length;
 	uint64_t remote_addr;
 	uint32_t remote_rkey;
+	rdma_worker_gate_t *gate;
+	struct timespec start_time;
+	struct timespec end_time;
+	int timing_valid;
 	int result;
 } rdma_write_task_t;
 
@@ -976,31 +999,64 @@ static void *rdma_write_worker(void *arg)
 {
 	rdma_write_task_t *task = arg;
 
+	pthread_mutex_lock(&task->gate->mutex);
+	task->gate->ready++;
+	pthread_cond_broadcast(&task->gate->cond);
+	while (!task->gate->start)
+		pthread_cond_wait(&task->gate->cond, &task->gate->mutex);
+	if (task->gate->abort) {
+		pthread_mutex_unlock(&task->gate->mutex);
+		task->result = -1;
+		return NULL;
+	}
+	pthread_mutex_unlock(&task->gate->mutex);
+
 	task->result = rdma_write_segment(task->conn, task->mr, task->snapshot,
 	                                  task->offset, task->length,
 	                                  task->remote_addr,
-	                                  task->remote_rkey);
+	                                  task->remote_rkey,
+	                                  &task->start_time,
+	                                  &task->end_time);
+	if (task->result == 0)
+		task->timing_valid = 1;
 	return NULL;
+}
+
+static int timespec_before(const struct timespec *left,
+	                       const struct timespec *right)
+{
+	return left->tv_sec < right->tv_sec ||
+	       (left->tv_sec == right->tv_sec && left->tv_nsec < right->tv_nsec);
 }
 
 static int rdma_write_snapshot(rdma_conn_t conns[RDMA_DATA_QP_COUNT],
 	                           const char *snapshot, size_t snapshot_len,
-	                           const rdma_sync_region_t *region)
+	                           const rdma_sync_region_t *region,
+	                           struct timespec *transfer_start,
+	                           struct timespec *transfer_end)
 {
-	struct ibv_mr *mr;
+	struct ibv_mr *mr = NULL;
 	rdma_write_task_t tasks[RDMA_DATA_QP_COUNT] = {0};
 	pthread_t workers[RDMA_DATA_QP_COUNT];
+	rdma_worker_gate_t gate = {0};
 	unsigned int started = 0;
 	size_t segment_size;
+	int timing_set = 0;
 	int ret = -1;
 
-	if (snapshot_len == 0)
-		return 0;
-	if (snapshot == NULL || region == NULL || conns[0].pd == NULL)
+	if (snapshot == NULL || snapshot_len == 0 || region == NULL ||
+	    transfer_start == NULL || transfer_end == NULL ||
+	    conns[0].pd == NULL)
 		return -1;
+	if (pthread_mutex_init(&gate.mutex, NULL) != 0)
+		return -1;
+	if (pthread_cond_init(&gate.cond, NULL) != 0) {
+		pthread_mutex_destroy(&gate.mutex);
+		return -1;
+	}
 	mr = ibv_reg_mr(conns[0].pd, (void *)snapshot, snapshot_len, 0);
 	if (mr == NULL)
-		return -1;
+		goto cleanup;
 	segment_size = (snapshot_len + RDMA_DATA_QP_COUNT - 1) /
 		RDMA_DATA_QP_COUNT;
 	for (unsigned int i = 0; i < RDMA_DATA_QP_COUNT; ++i) {
@@ -1013,22 +1069,49 @@ static int rdma_write_snapshot(rdma_conn_t conns[RDMA_DATA_QP_COUNT],
 			.conn = &conns[i], .mr = mr, .snapshot = snapshot,
 			.offset = offset, .length = length,
 			.remote_addr = region->remote_addr,
-			.remote_rkey = region->remote_rkey, .result = -1
+			.remote_rkey = region->remote_rkey, .gate = &gate,
+			.result = -1
 		};
 		if (pthread_create(&workers[i], NULL, rdma_write_worker,
 		                   &tasks[i]) != 0)
 			break;
 		started++;
 	}
+	pthread_mutex_lock(&gate.mutex);
+	if (started == RDMA_DATA_QP_COUNT) {
+		while (gate.ready < started)
+			pthread_cond_wait(&gate.cond, &gate.mutex);
+	} else {
+		gate.abort = 1;
+	}
+	gate.start = 1;
+	pthread_cond_broadcast(&gate.cond);
+	pthread_mutex_unlock(&gate.mutex);
 	for (unsigned int i = 0; i < started; ++i)
 		pthread_join(workers[i], NULL);
 	if (started == RDMA_DATA_QP_COUNT) {
 		ret = 0;
-		for (unsigned int i = 0; i < RDMA_DATA_QP_COUNT; ++i)
-			if (tasks[i].result != 0)
+		for (unsigned int i = 0; i < RDMA_DATA_QP_COUNT; ++i) {
+			if (tasks[i].result != 0 || !tasks[i].timing_valid) {
 				ret = -1;
+				continue;
+			}
+			if (!timing_set || timespec_before(&tasks[i].start_time,
+			                                        transfer_start))
+				*transfer_start = tasks[i].start_time;
+			if (!timing_set || timespec_before(transfer_end,
+			                                        &tasks[i].end_time))
+				*transfer_end = tasks[i].end_time;
+			timing_set = 1;
+		}
+		if (!timing_set)
+			ret = -1;
 	}
-	ibv_dereg_mr(mr);
+cleanup:
+	if (mr != NULL)
+		ibv_dereg_mr(mr);
+	pthread_cond_destroy(&gate.cond);
+	pthread_mutex_destroy(&gate.mutex);
 	return ret;
 }
 
@@ -1050,6 +1133,8 @@ static int rdma_master_client_session(unsigned short port)
 	struct ibv_mr *ack_mr = NULL;
 	char *snapshot = NULL;
 	size_t snapshot_len = 0;
+	struct timespec transfer_start = {0};
+	struct timespec transfer_end = {0};
 	repl_forwarder_t forwarder = {.forward_fd = -1};
 	int forwarder_started = 0;
 	int ret = -1;
@@ -1109,9 +1194,15 @@ static int rdma_master_client_session(unsigned short port)
 	if (rdma_send(&conns[0], &metadata, sizeof(metadata)) != 0 ||
 	    rdma_post_recv(&conns[0], &region, sizeof(region), &region_mr) != 0 ||
 	    rdma_wait_cq(conns[0].cq) != 0 || region.type != RDMA_SYNC_REGION ||
-	    region.data_len != snapshot_len ||
-	    rdma_write_snapshot(conns, snapshot, snapshot_len, &region) != 0)
+	    region.data_len != snapshot_len)
 		goto cleanup;
+	if (snapshot_len != 0) {
+		if (rdma_write_snapshot(conns, snapshot, snapshot_len, &region,
+		                        &transfer_start, &transfer_end) != 0)
+			goto cleanup;
+		log_sync_rate("RDMA", "master", snapshot_len,
+		              &transfer_start, &transfer_end);
+	}
 	if (rdma_send(&conns[0], &finished, sizeof(finished)) != 0 ||
 	    rdma_post_recv(&conns[0], &ack, sizeof(ack), &ack_mr) != 0 ||
 	    rdma_wait_cq(conns[0].cq) != 0 || ack.type != RDMA_SYNC_ACK ||
@@ -1159,8 +1250,6 @@ static int rdma_slave_server_session(unsigned short port)
 	char *snapshot = NULL;
 	struct ibv_mr *snapshot_mr = NULL;
 	void *inst = NULL;
-	struct timespec transfer_start = {0};
-	struct timespec transfer_end = {0};
 	int ret = -1;
 
 	ec = rdma_create_event_channel();
@@ -1221,14 +1310,9 @@ static int rdma_slave_server_session(unsigned short port)
 	region.remote_rkey = snapshot_mr == NULL ? 0 : snapshot_mr->rkey;
 	if (rdma_send(&conns[0], &region, sizeof(region)) != 0 ||
 	    rdma_post_recv(&conns[0], &result, sizeof(result), &result_mr) != 0 ||
-	    clock_gettime(CLOCK_MONOTONIC, &transfer_start) != 0 ||
 	    rdma_wait_cq(conns[0].cq) != 0 || result.type != RDMA_SYNC_FINISHED ||
 	    result.status != 0)
 		goto cleanup;
-	if (clock_gettime(CLOCK_MONOTONIC, &transfer_end) != 0)
-		goto cleanup;
-	log_sync_rate("RDMA", "slave", (size_t)metadata.data_len,
-	              &transfer_start, &transfer_end);
 	if (strcmp(g_config.ENGINE, "ARRAY") == 0) inst = &global_array;
 	else if (strcmp(g_config.ENGINE, "RBTREE") == 0) inst = &global_rbtree;
 	else if (strcmp(g_config.ENGINE, "HASH") == 0) inst = &global_hash;
