@@ -21,8 +21,8 @@ git submodule update --init
 ```
 加载时遇到网络问题可配置代理:
 ```
-git config --global http.proxy http://x.x.x.1:<port>
-git config --global https.proxy http://x.x.x.1:<port>
+git config --global http.proxy http://x.x.x.x:<port>
+git config --global https.proxy http://x.x.x.x:<port>
 ```
 ### 创建并把软件RDMA实例(rxe0)绑定到底层物理网卡
 ```
@@ -40,17 +40,11 @@ make            #编译kvstore程序/客户端程序
 ```
 sudo ./kvstore
 ```
+### 启动增量转发程序
 当 `REPLICATION_MODE = EBPF` 时，在主节点启动后、从节点启动前, 应在运行主节点的机器运行独立转发转发进程：
 ```
 sudo ./repl_forwarder $(pgrep -n -x kvstore)
 ```
-
-仅统计主节点命令捕获速度时，使用捕获调试模式启动：
-```
-sudo env KVS_REPL_CAPTURE_DEBUG=1 ./repl_forwarder $(pgrep -n -x kvstore)
-```
-捕获调试模式不需要启动或连接从节点。该模式只通过每 CPU 计数器统计命令数和字节数，不会把命令写入 ring buffer，也不创建主从转发 IPC。捕获调试模式与正常转发模式互斥；需要主从同步时，应先停止调试进程，再按普通模式启动转发程序。
-
 仅测量 uprobe 陷入与立即返回的开销时，使用空操作调试模式：
 ```
 sudo env KVS_REPL_CAPTURE_DEBUG=uprobe ./repl_forwarder $(pgrep -n -x kvstore)
@@ -93,13 +87,13 @@ make
 ##### 测试方案
 使用redis-benchmark测试, 切换不同引擎, 插入10w条随机数据并校验
 ```
-redis-benchmark -h <ip> -p <port> -n 100000 -q -t set,get
+redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ```
 ##### 测试结果
 |method|HASH|ARRAY|RBTREE|SKIPTABLE|redis|
 |---|---|---|---|---|---|
-|set_qps|41322|8550|28319|24591|39346|
-|get_qps|41118|6708|29459|23995|39416|
+|set_qps|36114|8550|28319|24591|32884|
+|get_qps|36403|6708|29459|23995|33395|
 
 ##### 性能优化
 <details>
@@ -208,7 +202,7 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 ##### 测试结果
 |method|echo|AOF关闭|AOF开启|
 |---|---|---|---|
-|kvstore|35260|34734|34094|
+|kvstore|36390|36350|35676|
 |redis|34674|32916|14285|
 
 ##### 性能优化
@@ -236,10 +230,10 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 
 |malloc|Start VmRSS|Peak VmRSS|End VmRSS|Start VmSize|Peak VmSize|End VmSize|
 |---|---|---|---|---|---|---|
-|首次插入10w条并删除|1476|10932|8880|9010|98404|96336|
-|删除后重新插入10w条,第2轮|8880|11424|9504|96336|98944|96880|
-|删除后重新插入10w条,第n轮|9504|11424|9504|96880|98944|96880|
-|删除后重新插入10w条,第5轮|9504|11424|9504|96880|98944|96880|
+|首次插入10w条并删除|2608|11048|2776|90004|98328|96264|
+|删除后重新插入10w条,第2轮|2776|11048|2776|96264|98820|96264|
+|删除后重新插入10w条,第n轮|2776|11048|2776|96264|98820|96264|
+|删除后重新插入10w条,第5轮|2776|11048|2776|96264|98820|96264|
 
 |jemalloc|Start VmRSS|Peak VmRSS|End VmRSS|Start VmSize|Peak VmSize|End VmSize|
 |---|---|---|---|---|---|---|
@@ -299,6 +293,8 @@ iperf3 -c <主节点IP> -R -P 1 -n <快照字节数> -Z                 #从节�
 |sendfile|484 MiB/s|
 |rdma|200 MiB/s|
 
+rdma方法的测试环境为Soft-RoCEv2, 由内核态软件实现RoCEv2协议在普通以太网卡上模拟RDMA HCA, CPU开销远大于内核原生sendfile零拷贝, 所以性能并不理想, 如果系统不存在RDMA硬件, 优先考虑使用sendfile转发
+
 ##### 性能优化
 <details>
 <summary>已有数据同步优化</summary>
@@ -330,9 +326,9 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -t set
 ##### 测试结果
 |Method|qps|
 |---|---|
-|uprobe空探针|27555|
-|ebpf|24218|
-|network|14371|
+|uprobe空探针|29744|
+|ebpf|25188|
+|network|20337|
 
 ##### 性能优化
 <details>
