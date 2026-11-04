@@ -58,13 +58,13 @@ void recv_buf_free(recv_buf_t *recv_buf)//释放缓冲区
     recv_buf->len = 0;
 }
 
-int recv_buf_append(recv_buf_t *recv_buf, const char *tmp_buf, int recv_len){//缓冲区扩容
-	if (recv_buf == NULL || tmp_buf == NULL || recv_len <= 0) return -1;
-	size_t required = (size_t)recv_buf->offset + (size_t)recv_buf->len +
+int response_buf_append(recv_buf_t *response_buf, const char *tmp_buf, int recv_len){//缓冲区扩容
+	if (response_buf == NULL || tmp_buf == NULL || recv_len <= 0) return -1;
+	size_t required = (size_t)response_buf->offset + (size_t)response_buf->len +
 	                  (size_t)recv_len;
-	if (required > (size_t)recv_buf->capacity) {
+	if (required > (size_t)response_buf->capacity) {
 		//容量不足时按 2 倍增长，减少频繁 realloc 和数据复制。
-		int new_capacity = recv_buf->capacity > 0 ? recv_buf->capacity : CLIENT_READ_BUFFER_SIZE;
+		int new_capacity = response_buf->capacity > 0 ? response_buf->capacity : CLIENT_READ_BUFFER_SIZE;
 		while ((size_t)new_capacity < required) {
 			if (new_capacity > INT_MAX / 2) {
 				new_capacity = required > (size_t)INT_MAX ? 0 : (int)required;
@@ -73,16 +73,16 @@ int recv_buf_append(recv_buf_t *recv_buf, const char *tmp_buf, int recv_len){//�
 			new_capacity *= 2;
 		}
 		if (new_capacity == 0) return -1;
-		char *new_buf = mem_realloc(recv_buf->buf, (size_t)new_capacity + 1);
+		char *new_buf = mem_realloc(response_buf->buf, (size_t)new_capacity + 1);
 		if (new_buf == NULL) return -1;
-		recv_buf->buf = new_buf;
-		recv_buf->capacity = new_capacity;
+		response_buf->buf = new_buf;
+		response_buf->capacity = new_capacity;
 	}
-	memcpy(recv_buf->buf + recv_buf->offset + recv_buf->len,
+	memcpy(response_buf->buf + response_buf->offset + response_buf->len,
 	       tmp_buf, (size_t)recv_len);
-	recv_buf->len += recv_len;
-	recv_buf->buf[recv_buf->offset + recv_buf->len] = '\0';
-	return recv_buf->len;
+	response_buf->len += recv_len;
+	response_buf->buf[response_buf->offset + response_buf->len] = '\0';
+	return response_buf->len;
 }
 
 static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)
@@ -243,7 +243,7 @@ void server_reader(void *arg) {
 			if (status == RESP_INVALID) {
 				//协议错误后关闭连接,避免在失去帧边界的字节流上继续解析。
 				static const char error[] = "-ERR protocol error\r\n";
-				if (recv_buf_append(&response_buf, error,
+				if (response_buf_append(&response_buf, error,
 				                    sizeof(error) - 1) <= 0)
 					connection_error = 1;
 				resp_request_free(&request);
@@ -264,7 +264,7 @@ void server_reader(void *arg) {
 			//从节点拒绝客户端写请求,但允许主节点复制流写入。
 					if (!is_replication && !is_read_command(&request)) {
 						static const char readonly[] = "-READONLY replica\r\n";
-						if (recv_buf_append(&response_buf, readonly,
+						if (response_buf_append(&response_buf, readonly,
 						                    sizeof(readonly) - 1) <= 0)
 							connection_error = 1;
 					resp_request_free(&request);
@@ -291,7 +291,7 @@ void server_reader(void *arg) {
 					resp_request_set_delimiters(&request, '\0');
 				}
 				if (!is_replication &&
-				    recv_buf_append(&response_buf, response.data,
+				    response_buf_append(&response_buf, response.data,
 				                    response_len) <= 0)
 					connection_error = 1;
 				/* 普通客户端仍然需要命令响应。

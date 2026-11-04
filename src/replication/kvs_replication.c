@@ -74,6 +74,7 @@ static int send_repl_handshake(int fd, uint32_t type)
 }
 
 int kvs_replication_accept_full_sync(int fd, uint32_t type)
+//接收主节点全量同步连接：加锁检查 full_sync_fd 是否空闲；空闲则保存连接 fd 和同步类型，唤醒等待线程并返回 0；已有连接或参数非法则返回 -1
 {
 	int result = 0;
 	int flags;
@@ -98,7 +99,7 @@ int kvs_replication_accept_full_sync(int fd, uint32_t type)
 	return result;
 }
 
-static int wait_full_sync_connection(uint32_t expected_type)
+static int wait_full_sync_connection(uint32_t expected_type)//
 {
 	int fd;
 
@@ -1337,7 +1338,7 @@ static void *rdma_thread_main(void *arg)
 				}
 				/* 首次快照完成后不再重复执行首同步；主节点断开只报告一次。 */
 				wait_for_repl_disconnect(generation);
-				fprintf(stderr, "从节点: 主节点连接已断开，停止 sendfile 重试\n");
+				//fprintf(stderr, "从节点: 主节点连接已断开，停止 sendfile 重试\n");
 			}
 	} else if (strcmp(g_config.FULL_SYNC_MODE, "RDMA") != 0) {
 		fprintf(stderr, "无效的 FULL_SYNC_MODE: %s，必须是 RDMA 或 SENDFILE\n",
