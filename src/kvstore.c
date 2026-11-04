@@ -6,7 +6,6 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <stdarg.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -361,38 +360,48 @@ void dest_kvengine(void){
 }
 
 
-static int set_response(response_buffer_t *response, const char *format, ...)
+static int set_response(response_buffer_t *response,
+                        const char *value, size_t value_len)
 {
-    va_list args;
-    va_list copy;
-    int length;
+    char reversed[sizeof(size_t) * 3];
+    size_t number = value_len;
+    size_t digits = 0;
+    size_t total;
+    size_t offset = 0;
 
-    if (response == NULL || format == NULL)
+    if (response == NULL || value == NULL)
+        return -1;
+    do {
+        reversed[digits++] = (char)('0' + number % 10);
+        number /= 10;
+    } while (number != 0);
+    if (value_len > SIZE_MAX - digits - 5)
+        return -1;
+    total = value_len + digits + 5;
+    if (total > (size_t)INT_MAX)
         return -1;
 
-    va_start(args, format);
-    va_copy(copy, args);
-    length = vsnprintf(response->data, response->capacity, format, copy);
-    va_end(copy);
-    if (length < 0) {
-        va_end(args);
-        return -1;
-    }
-
-    if ((size_t)length >= response->capacity) {
-        char *buffer = mem_alloc((size_t)length + 1);
-        if (buffer == NULL) {
-            va_end(args);
+    if (response->capacity <= total) {
+        char *buffer = mem_alloc(total + 1);
+        if (buffer == NULL)
             return -1;
-        }
-        vsnprintf(buffer, (size_t)length + 1, format, args);
         if (response->data != NULL)
             mem_free(response->data);
         response->data = buffer;
-        response->capacity = (size_t)length + 1;
+        response->capacity = total + 1;
     }
-    va_end(args);
-    return length;
+
+    response->data[offset++] = '$';
+    while (digits != 0)
+        response->data[offset++] = reversed[--digits];
+    response->data[offset++] = '\r';
+    response->data[offset++] = '\n';
+    memcpy(response->data + offset, value, value_len);
+    offset += value_len;
+    response->data[offset++] = '\r';
+    response->data[offset++] = '\n';
+    response->data[offset] = '\0';
+    return (int)offset;
 }
 
 static int set_response_literal(response_buffer_t *response,
@@ -471,16 +480,15 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
 
     if (cmd == KVS_CMD_ECHO) {
         if (request->argc != 2 || key == NULL)
-            return set_response(response,
-                "-ERR wrong number of arguments for 'echo' command\r\n");
-        return set_response(response, "$%zu\r\n%s\r\n",
-                            request->argv_len[1], key);
+            return SET_LITERAL_RESPONSE(
+                response, "-ERR wrong number of arguments for 'echo' command\r\n");
+        return set_response(response, key, request->argv_len[1]);
     }
 
     switch (cmd) {
     case KVS_CMD_SET:
         if (request->argc != 3 || key == NULL || value == NULL)
-            return set_response(response, "-ERR Wrong CMD!\r\n");
+            return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
         ret = active_engine.ops->set(active_engine.instance, key, value);
         if (ret < 0)
             return SET_LITERAL_RESPONSE(
@@ -494,60 +502,60 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
 
     case KVS_CMD_GET:
         if (request->argc != 2 || key == NULL)
-            return set_response(response, "-ERR Wrong CMD!\r\n");
+            return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
         result = active_engine.ops->get(active_engine.instance, key);
         if (result == NULL)
-            return set_response(response, "+NO EXIST\r\n");
-        return set_response(response, "$%zu\r\n%s\r\n",
-                            strlen(result), result);
+            return SET_LITERAL_RESPONSE(response, "+NO EXIST\r\n");
+        return set_response(response, result, strlen(result));
 
     case KVS_CMD_DEL:
         if (request->argc != 2 || key == NULL)
-            return set_response(response, "-ERR Wrong CMD!\r\n");
+            return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
         ret = active_engine.ops->del(active_engine.instance, key);
         if (ret < 0)
-            return set_response(response, "-ERR Delete failed\r\n");
+            return SET_LITERAL_RESPONSE(response, "-ERR Delete failed\r\n");
         if (ret != 0)
-            return set_response(response, "+NO EXIST\r\n");
+            return SET_LITERAL_RESPONSE(response, "+NO EXIST\r\n");
         if (persist_request(request) != 0)
-            return set_response(response, "-ERR WAL write failed\r\n");
-        return set_response(response, "+OK\r\n");
+            return SET_LITERAL_RESPONSE(response, "-ERR WAL write failed\r\n");
+        return SET_LITERAL_RESPONSE(response, "+OK\r\n");
 
     case KVS_CMD_MOD:
         if (request->argc != 3 || key == NULL || value == NULL)
-            return set_response(response, "-ERR Wrong CMD!\r\n");
+            return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
         ret = active_engine.ops->mod(active_engine.instance, key, value);
         if (ret < 0)
-            return set_response(response, "-ERR Mod failed\r\n");
+            return SET_LITERAL_RESPONSE(response, "-ERR Mod failed\r\n");
         if (ret != 0)
-            return set_response(response, "+NO EXIST\r\n");
+            return SET_LITERAL_RESPONSE(response, "+NO EXIST\r\n");
         if (persist_request(request) != 0)
-            return set_response(response, "-ERR WAL write failed\r\n");
-        return set_response(response, "+OK\r\n");
+            return SET_LITERAL_RESPONSE(response, "-ERR WAL write failed\r\n");
+        return SET_LITERAL_RESPONSE(response, "+OK\r\n");
 
     case KVS_CMD_EXIST:
         if (request->argc != 2 || key == NULL)
-            return set_response(response, "-ERR Wrong CMD!\r\n");
+            return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
         ret = active_engine.ops->exist(active_engine.instance, key);
         if (ret == 0)
-            return set_response(response, "+EXIST\r\n");
+            return SET_LITERAL_RESPONSE(response, "+EXIST\r\n");
         if (ret == 1)
-            return set_response(response, "+NO EXIST\r\n");
-        return set_response(response, "-ERR Exist failed\r\n");
+            return SET_LITERAL_RESPONSE(response, "+NO EXIST\r\n");
+        return SET_LITERAL_RESPONSE(response, "-ERR Exist failed\r\n");
 
     case KVS_CMD_SAVE:
         if (request->argc != 1)
-            return set_response(response, "-ERR Wrong CMD!\r\n");
+            return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
         ret = start_bgsave();
         if (ret == 0)
-            return set_response(response, "+Background saving started\r\n");
+            return SET_LITERAL_RESPONSE(response, "+Background saving started\r\n");
         if (ret == 1)
-            return set_response(response,
-                                "-ERR Background save already in progress\r\n");
-        return set_response(response, "-ERR Background save failed to start\r\n");
+            return SET_LITERAL_RESPONSE(
+                response, "-ERR Background save already in progress\r\n");
+        return SET_LITERAL_RESPONSE(
+            response, "-ERR Background save failed to start\r\n");
 
     default:
-        return set_response(response, "-ERR Wrong CMD!\r\n");
+        return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
     }
 }
 
