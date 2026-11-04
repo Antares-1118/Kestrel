@@ -7,6 +7,10 @@
 #include <pthread.h>
 #include "kvstore.h"
 
+#if MEM_BACKEND == MEM_BACKEND_SYSTEM
+#include <malloc.h>
+#endif
+
 #if MEM_BACKEND == MEM_BACKEND_JEMALLOC
 #include <jemalloc/jemalloc.h>
 #endif
@@ -613,7 +617,10 @@ void *mem_realloc(void *ptr, size_t size){
 }
 
 int mem_free(void *ptr){
+    if (ptr == NULL)
+        return 0;
     free(ptr);
+    (void)malloc_trim(0);
     return 0;
 }
 
@@ -622,6 +629,7 @@ int mem_init(void){
 }
 
 int mem_destroy(void){
+    (void)malloc_trim(0);
     return 0;
 }
 
