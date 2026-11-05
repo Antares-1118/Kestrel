@@ -40,16 +40,20 @@ make            #编译kvstore程序/客户端程序
 ```
 sudo ./kvstore
 ```
+
 ### 启动增量转发程序
-当 `REPLICATION_MODE = EBPF` 时，在主节点启动后、从节点启动前, 应在运行主节点的机器运行独立转发转发进程：
+当 `REPLICATION_MODE = EBPF` 时，在主节点启动后、从节点启动前运行转发进程：
 ```
 sudo ./repl_forwarder $(pgrep -n -x kvstore)
 ```
-仅测量 uprobe 陷入与立即返回的开销时，使用空操作调试模式：
+转发器在收到从节点同步请求后开始捕获写命令。全量同步期间命令保存在 FIFO 中，全量同步完成后先发送缓存，再继续实时增量同步。该精简实现只处理不超过 4 KiB 的单条 RESP，不提供断线恢复。
+
+需要定位转发性能瓶颈时，主节点和转发器都启用每秒聚合 profiling：
 ```
-sudo env KVS_REPL_CAPTURE_DEBUG=uprobe ./repl_forwarder $(pgrep -n -x kvstore)
+sudo env KVS_REPL_PROFILE=1 ./kvstore
+sudo env KVS_REPL_PROFILE=1 ./repl_forwarder $(pgrep -n -x kvstore)
 ```
-该模式在 `kvs_repl_uprobe_commit_point()` 上挂载 uprobe，但每次触发时 BPF 程序只立即返回，不读取函数参数、不访问 BPF map、不写入 ring buffer，也不创建主从转发 IPC。
+`SERVER_PROFILE` 分别报告 RESP 解析、命令执行、uprobe 提交点和客户端响应发送耗时；`REPL_PROFILE` 报告 BPF 执行、ring buffer 排队、用户态回调和 TCP 发送耗时。`ring_full` 非零表示转发器消费速度不足，`queued` 表示全量同步期间尚未发送的命令数和字节数。profiling 会增加少量测量开销，正式压测时应关闭。
 
 ### 启动从节点
 修改 /kvsotre/config/config.ini 中的 ROLE 的值为 SLAVE
@@ -540,10 +544,9 @@ bash run_long_command_test.sh
 
 **EBPF 模式:**
 
-1. 独立 `repl_forwarder` 加载 BPF 程序，并在 kvstore 的 `kvs_repl_uprobe_commit_point()` 上挂载 uprobe。主进程通过 Unix socket 发送从节点地址及 `TARGET/LIVE` 控制消息。
+1. 独立 `repl_forwarder` 在 kvstore 的 `kvs_repl_uprobe_commit_point()` 上挂载 uprobe。主进程收到从节点全量同步请求后，通过 Unix socket 下发从节点地址并启用捕获。
 2. 普通客户端的 `SET/MOD/DEL` 执行成功且返回 `+OK` 后，网络层使用保留的原始 RESP 调用 `kvs_repl_uprobe_commit_point()`；复制连接不会触发该通知。
-3. BPF 事件根据长度使用 256 B、1 KiB、4 KiB 或 128 KiB 分块，单条命令最大 4 MiB。转发进程校验序号和偏移、重组完整 RESP，并通过 TCP 发送；ring buffer 丢失或读取失败时终止当前会话，避免发送残缺命令。
-4. 收到 `LIVE` 后，`repl_forwarder` 先发送首次同步期间缓存的 FIFO，再批量发送实时事件。
+3. BPF 将不超过 4 KiB 的 RESP 写入 ring buffer。全量同步期间转发器使用 FIFO 缓存；收到 `LIVE` 后先清空缓存，再直接转发后续命令。超过限制或 ring buffer 已满的事件会被忽略。
 
 **NETWORK 模式:**
 
