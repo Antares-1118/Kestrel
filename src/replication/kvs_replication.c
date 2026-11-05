@@ -440,7 +440,7 @@ static int ipc_read_all(int fd, void *buffer, size_t len)
 }
 
 static int ipc_send_message(int fd, uint32_t type,
-			    const void *payload, size_t len)
+				    const void *payload, size_t len)
 {
 	struct repl_ipc_header header = {
 		.type = type,
@@ -675,41 +675,32 @@ static int start_daemon_forwarder(const char *slave_ip,
 	struct sockaddr_un address = {0};
 	struct repl_ipc_target target = {.port = g_config.port};
 	struct repl_ipc_status status = {.status = -1};
-	int last_errno = ENOENT;
 
 	address.sun_family = AF_UNIX;
 	snprintf(address.sun_path, sizeof(address.sun_path), "%s%d.sock",
 	         REPL_IPC_SOCKET_PREFIX, getpid());
 	snprintf(target.ip, sizeof(target.ip), "%s", slave_ip);
-	/* eBPF 加载和校验发生在 repl_forwarder 创建套接字之前，因此为守护
-	 * 进程预留足够的启动时间，避免固定三秒等待导致 RDMA 握手失败。 */
+
 	for (int retry = 0; retry < 300; retry++) {
 		forwarder->forward_fd = socket(AF_UNIX, SOCK_STREAM, 0);
 		if (forwarder->forward_fd >= 0 &&
 		    connect(forwarder->forward_fd, (struct sockaddr *)&address,
 		            sizeof(address)) == 0)
 			break;
-		if (forwarder->forward_fd >= 0) {
-			last_errno = errno;
+		if (forwarder->forward_fd >= 0)
 			close(forwarder->forward_fd);
-		} else {
-			last_errno = errno;
-		}
 		forwarder->forward_fd = -1;
 		usleep(100000);
 	}
-		if (forwarder->forward_fd < 0) {
-			fprintf(stderr, "EBPF 转发器连接失败: %s\n", strerror(last_errno));
-			fprintf(stderr, "连接 repl_forwarder 失败: %s (%s)\n",
-		        address.sun_path, strerror(last_errno));
+	if (forwarder->forward_fd < 0) {
+		fprintf(stderr, "连接 repl_forwarder 失败: %s\n",
+		        address.sun_path);
 		return -1;
 	}
 	if (ipc_send_message(forwarder->forward_fd, REPL_IPC_TARGET,
 	                     &target, sizeof(target)) != 0 ||
 	    ipc_read_all(forwarder->forward_fd, &status, sizeof(status)) != 0 ||
 	    status.status != 0) {
-		fprintf(stderr, "repl_forwarder 握手失败: %s\n",
-		        status.status < 0 ? strerror(errno) : "目标从节点连接失败");
 		close(forwarder->forward_fd);
 		forwarder->forward_fd = -1;
 		return -1;
@@ -809,6 +800,9 @@ static void run_repl_forwarder(repl_forwarder_t *forwarder)
 			;
 		return;
 	}
+
+	if (forwarder->forward_fd < 0)
+		return;
 
 	while (1) {
 		repl_buffer_t *buffer;

@@ -13,9 +13,12 @@
 #include <errno.h>
 #include <limits.h>
 #include <netinet/tcp.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CLIENT_READ_BUFFER_SIZE 8192
@@ -36,6 +39,99 @@ typedef struct {
 static msg_alloc_handler kvs_handler;
 
 int slave_fd = -1;
+
+struct profile_metric {
+	uint64_t count;
+	uint64_t total_ns;
+	uint64_t max_ns;
+};
+
+static struct {
+	int checked;
+	int enabled;
+	uint64_t started_ns;
+	uint64_t commands;
+	struct profile_metric decode;
+	struct profile_metric execute;
+	struct profile_metric capture;
+	struct profile_metric reply;
+} server_profile;
+
+static uint64_t server_monotonic_ns(void)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return 0;
+	return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+}
+
+static int server_profile_enabled(void)
+{
+	if (!server_profile.checked) {
+		const char *value = getenv("KVS_REPL_PROFILE");
+
+		server_profile.enabled = value != NULL && value[0] != '\0' &&
+		                         strcmp(value, "0") != 0;
+		server_profile.started_ns = server_monotonic_ns();
+		server_profile.checked = 1;
+	}
+	return server_profile.enabled;
+}
+
+static void profile_metric_add(struct profile_metric *metric, uint64_t ns)
+{
+	metric->count++;
+	metric->total_ns += ns;
+	if (ns > metric->max_ns)
+		metric->max_ns = ns;
+}
+
+static double profile_average_us(const struct profile_metric *metric)
+{
+	return metric->count == 0
+		? 0.0 : (double)metric->total_ns / metric->count / 1000.0;
+}
+
+static void server_profile_report(void)
+{
+	uint64_t now_ns;
+	uint64_t elapsed_ns;
+
+	if (!server_profile_enabled())
+		return;
+	now_ns = server_monotonic_ns();
+	elapsed_ns = now_ns - server_profile.started_ns;
+	if (elapsed_ns < 1000000000ULL)
+		return;
+
+	fprintf(stderr,
+	        "SERVER_PROFILE rate=%.0f/s commands=%llu "
+	        "decode_avg_us=%.3f decode_max_us=%.3f "
+	        "execute_avg_us=%.3f execute_max_us=%.3f "
+	        "capture_avg_us=%.3f capture_max_us=%.3f capture_calls=%llu "
+	        "reply_avg_us=%.3f reply_max_us=%.3f\n",
+	        elapsed_ns == 0 ? 0.0
+	                        : (double)server_profile.commands *
+	                              1000000000.0 / elapsed_ns,
+	        (unsigned long long)server_profile.commands,
+	        profile_average_us(&server_profile.decode),
+	        (double)server_profile.decode.max_ns / 1000.0,
+	        profile_average_us(&server_profile.execute),
+	        (double)server_profile.execute.max_ns / 1000.0,
+	        profile_average_us(&server_profile.capture),
+	        (double)server_profile.capture.max_ns / 1000.0,
+	        (unsigned long long)server_profile.capture.count,
+	        profile_average_us(&server_profile.reply),
+	        (double)server_profile.reply.max_ns / 1000.0);
+
+	server_profile.started_ns = now_ns;
+	server_profile.commands = 0;
+	memset(&server_profile.decode, 0, sizeof(server_profile.decode));
+	memset(&server_profile.execute, 0, sizeof(server_profile.execute));
+	memset(&server_profile.capture, 0, sizeof(server_profile.capture));
+	memset(&server_profile.reply, 0, sizeof(server_profile.reply));
+}
 
 //========================================动态缓冲区接口↓=====================================================
 void recv_buf_init(recv_buf_t *recv_buf)//动态缓冲区定义
@@ -178,6 +274,7 @@ void server_reader(void *arg) {
 	int connection_error = 0;
 	int close_fd = 1;
 	int connection_classified = is_replication;
+	int profile = server_profile_enabled();
 
 	while (!connection_error) {//接收请求字节流并扩容缓冲区
 		if (recv_buf_reserve(&recv_buf, CLIENT_READ_BUFFER_SIZE) != 0)
@@ -227,13 +324,17 @@ void server_reader(void *arg) {
 					connection_classified = 1;
 				}
 			}
-			resp_request_t request = {0};
-			size_t consumed = 0;
-			int status = resp_decode_request_inplace_cached(
+				resp_request_t request = {0};
+				size_t consumed = 0;
+				uint64_t decode_started_ns = profile ? server_monotonic_ns() : 0;
+				int status = resp_decode_request_inplace_cached(
 				recv_buf.buf + recv_buf.offset,
 				(size_t)recv_buf.len, &request,
-				argv_cache, argv_len_cache, CLIENT_ARG_CACHE_SIZE,
-				&consumed);
+					argv_cache, argv_len_cache, CLIENT_ARG_CACHE_SIZE,
+					&consumed);
+				if (profile)
+					profile_metric_add(&server_profile.decode,
+					                   server_monotonic_ns() - decode_started_ns);
 
 			if (status == RESP_INCOMPLETE) {
 				//当前请求尚未接收完整,保留缓冲区等待下一批数据。
@@ -257,8 +358,10 @@ void server_reader(void *arg) {
 			}
 			request.raw = recv_buf.buf + recv_buf.offset;
 			request.raw_len = consumed;
-			request.command_id = kvs_identify_command(
-				request.argv[0], request.argv_len[0]);
+				request.command_id = kvs_identify_command(
+					request.argv[0], request.argv_len[0]);
+				if (profile)
+					server_profile.commands++;
 
 			if(strcmp(g_config.ROLE, "SLAVE")==0){
 			//从节点拒绝客户端写请求,但允许主节点复制流写入。
@@ -276,18 +379,28 @@ void server_reader(void *arg) {
 			}
 
 			//执行当前完整请求。普通客户端需要响应，复制连接只负责单向回放。
-			int response_len = execute_request(&request, &response);
+				uint64_t execute_started_ns = profile ? server_monotonic_ns() : 0;
+				int response_len = execute_request(&request, &response);
+				if (profile)
+					profile_metric_add(&server_profile.execute,
+					                   server_monotonic_ns() - execute_started_ns);
 			if (response_len < 0 || response.data == NULL) {
 				connection_error = 1;
 			} else {
 				/* 捕获修改成功的命令以及键已存在的 SET 命令。 */
 				if (!is_replication && ((response_len == 5 && memcmp(response.data, "+OK\r\n", 5) == 0) ||
 				     (request.command_id == KVS_CMD_SET && response_len == 8 && memcmp(response.data, "+EXIST\r\n", 8) == 0))) {
-					resp_request_set_delimiters(&request, '\r');
-					kvs_repl_enqueue_raw_resp(recv_buf.buf + recv_buf.offset,
-					                          consumed);
-					kvs_repl_uprobe_commit_point(recv_buf.buf + recv_buf.offset,
-					                              consumed);
+						resp_request_set_delimiters(&request, '\r');
+						kvs_repl_enqueue_raw_resp(recv_buf.buf + recv_buf.offset,
+						                          consumed);
+						uint64_t capture_started_ns =
+							profile ? server_monotonic_ns() : 0;
+						kvs_repl_uprobe_commit_point(recv_buf.buf + recv_buf.offset,
+						                              consumed);
+						if (profile)
+							profile_metric_add(
+								&server_profile.capture,
+								server_monotonic_ns() - capture_started_ns);
 					resp_request_set_delimiters(&request, '\0');
 				}
 				if (!is_replication &&
@@ -306,12 +419,20 @@ void server_reader(void *arg) {
 				break;
 		}
 
-		if (response_buf.len > 0) {
-			if (send_all(fd, response_buf.buf,
-			             (size_t)response_buf.len) != 0)
-				connection_error = 1;
-			response_buf.len = 0;
-		}
+			if (response_buf.len > 0) {
+				uint64_t reply_started_ns = profile ? server_monotonic_ns() : 0;
+				int send_result = send_all(fd, response_buf.buf,
+				                           (size_t)response_buf.len);
+
+				if (profile)
+					profile_metric_add(&server_profile.reply,
+					                   server_monotonic_ns() - reply_started_ns);
+				if (send_result != 0)
+					connection_error = 1;
+				response_buf.len = 0;
+			}
+			if (profile)
+				server_profile_report();
 	}
 
 	if (close_fd)
