@@ -293,8 +293,8 @@ iperf3 -c <主节点IP> -R -P 1 -n <快照字节数> -Z                 #从节�
 ##### 测试结果
 |Method|rate|
 |---|---|
-|iperf3|501 MiB/s|
-|sendfile|484 MiB/s|
+|iperf3|240 MiB/s|
+|sendfile|230 MiB/s|
 |rdma|200 MiB/s|
 
 rdma方法的测试环境为Soft-RoCEv2, 由内核态软件实现RoCEv2协议在普通以太网卡上模拟RDMA HCA, CPU开销远大于内核原生sendfile零拷贝, 所以性能并不理想, 如果系统不存在RDMA硬件, 优先考虑使用sendfile转发
