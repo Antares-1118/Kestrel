@@ -330,8 +330,8 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -t set
 ##### 测试结果
 |Method|qps|
 |---|---|
-|uprobe空探针|29744|
-|ebpf|25188|
+|uprobe空探针|28042|
+|ebpf|25214|
 |network|20337|
 
 ##### 性能优化
