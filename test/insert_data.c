@@ -327,7 +327,7 @@ int main(int argc, char *argv[])
 
     if (argc != 5 && argc != 6) {
         fprintf(stderr,
-                "usage: %s <master-ip> <master-port> <start> <count>"
+                "usage: %s <server-ip> <server-port> <start> <count>"
                 " [--delete-only|--echo]\n",
                 argv[0]);
         return -1;
@@ -341,7 +341,7 @@ int main(int argc, char *argv[])
     }
 
     if (parse_uint64(argv[2], &port) != 0 || port == 0 || port > 65535) {
-        fprintf(stderr, "invalid master port: %s\n", argv[2]);
+        fprintf(stderr, "invalid server port: %s\n", argv[2]);
         return -1;
     }
 

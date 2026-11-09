@@ -11,7 +11,6 @@
 - 分级页式空闲链表内存池: 对 8 B 至 4KB 的对象采用分级页内分配, 对更大的对象采用页对齐的连续空间分配, 并通过空闲链表实现回收与相邻块合并.
 - RESP2: 支持Redis序列化协议
 - 支持多指令/不限消息长度: 客户端发送RESP2编码后拼接的多命令/超长字节流, 服务端通过双缓冲区机制, 持续将recv到的临时缓冲区的内容搬运到消息缓冲区并动态扩容, 同时解析并消费消息缓冲区中的完整消息.
-- 主从同步: 采用「首次同步」+「增量同步」机制
 
 ## 快速开始
 
@@ -24,45 +23,20 @@ git submodule update --init
 git config --global http.proxy http://x.x.x.x:<port>
 git config --global https.proxy http://x.x.x.x:<port>
 ```
-### 创建并把软件RDMA实例(rxe0)绑定到底层物理网卡
-```
-sudo rdma link add rxe0 type rxe netdev <device>
-```
-### 编译(存储服务,客户端,转发程序)
+### 编译(存储服务和客户端)
 ```
 cd kvstore      #进入项目目录
 make            #编译kvstore程序/客户端程序
 ```
 编译时提供三种内存池(custom, system, jemalloc), 可以通过替换Makefile中MEMORY的值实现, 其中custom表示使用自定义内存池, system表示使用libc提供的内存池, jemalloc表示使用jemalloc
 
-### 启动主节点
-修改 /kvsotre/config/config.ini 中的 ROLE 的值为 MASTER
+### 启动服务
 ```
 sudo ./kvstore
 ```
 
-### 启动增量转发程序
-当 `REPLICATION_MODE = EBPF` 时，在主节点启动后、从节点启动前运行转发进程：
-```
-sudo ./repl_forwarder $(pgrep -n -x kvstore)
-```
-转发器在收到从节点同步请求后开始捕获写命令。全量同步期间命令保存在 FIFO 中，全量同步完成后先发送缓存，再继续实时增量同步。该精简实现只处理不超过 4 KiB 的单条 RESP，不提供断线恢复。
-
-需要定位转发性能瓶颈时，主节点和转发器都启用每秒聚合 profiling：
-```
-sudo env KVS_REPL_PROFILE=1 ./kvstore
-sudo env KVS_REPL_PROFILE=1 ./repl_forwarder $(pgrep -n -x kvstore)
-```
-`SERVER_PROFILE` 分别报告 RESP 解析、命令执行、uprobe 提交点和客户端响应发送耗时；`REPL_PROFILE` 报告 BPF 执行、ring buffer 排队、用户态回调和 TCP 发送耗时。`ring_full` 非零表示转发器消费速度不足，`queued` 表示全量同步期间尚未发送的命令数和字节数。profiling 会增加少量测量开销，正式压测时应关闭。
-
-### 启动从节点
-修改 /kvsotre/config/config.ini 中的 ROLE 的值为 SLAVE
-```
-sudo ./kvstore
-```
-
-### 节点属性配置
-通过修改 /kvsotre/config/config.ini 修改节点属性, 包括**主节点ip, 开放端口, 持久化文件路径, 节点角色, 持久化方式, 同步方式, 存储引擎, 校验模式**
+### 服务属性配置
+通过修改 `/config/config.ini` 修改服务属性，包括开放端口、持久化文件路径、持久化方式、存储引擎和校验模式。
 
 ### 客户端操作
 ```
@@ -122,9 +96,9 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 
 ##### 2.1 功能测试
 ###### 测试方案
-将10w条数值作为kv插入主节点后保存快照, 主节点宕机后, 重新启动并加载快照, 随后校验一致性
+将10w条数值作为kv插入服务后保存快照, 服务宕机后, 重新启动并加载快照, 随后校验一致性
 ```
-以RDB持久化模式启动主节点:
+以RDB持久化模式启动服务:
 ./kvstore
 
 启动脚本插入10w条数据:
@@ -135,9 +109,9 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ```
 ##### 2.2 SAVE指令对性能的测试
 ###### 测试方案
-将10w条数值作为kv插入主节点后保存快照, 计算快照保存的qps
+将10w条数值作为kv插入服务后保存快照, 计算快照保存的qps
 ```
-启动主节点:
+启动服务:
 ./kvstore
 
 启动脚本插入数据并记录不同数据规模下SAVE的qps:
@@ -179,9 +153,9 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 
 ##### 3.1 功能测试
 ##### 测试方案
-将10w条数值作为kv插入主节点, 主节点宕机后, 重新启动并加载操作日志, 随后校验一致性
+将10w条数值作为kv插入服务, 服务宕机后, 重新启动并加载操作日志, 随后校验一致性
 ```
-以AOF持久化模式启动主节点:
+以AOF持久化模式启动服务:
 ./kvstore
 
 启动脚本插入10w条数据:
@@ -194,7 +168,7 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ##### 测试方案
 对比echo/AOF开启/关闭状态下的插入qps
 ```
-以AOF持久化模式启动主节点:
+以AOF持久化模式启动服务:
 ./kvstore
 
 使用redis-benchmark进行echo
@@ -255,106 +229,15 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 3. 新增统一mem_calloc(), mem_realloc()
 </details>
 
-#### 5.主从同步测试
-
-##### 5.1功能测试
-###### 测试方案
-分两次插入共计10w条连续数据, 首先启动主节点并插入前5w条数据, 从节点连接主节点进行首次同步, 随后向主节点插入后5w条数据(增量同步), 随后向从节点发送GET请求, 校验数据一致性
-```
-启动主节点:
-./kvstore
-
-启动转发程序:
-sudo ./repl_forwarder $(pgrep -n -x kvstore)
-
-启动脚本插入前5w条数据:
-./test/insert_data <ip> <port> 1 50000
-
-启动从节点:
-./kvstore                      #config中ROLE的值修改为SLAVE
-
-启动脚本插入后5w条数据:
-./test/insert_data <ip> <port> 50001 50000
-
-校验数据:
-./test/get_data <ip> <port>
-```
-
-##### 5.2已有数据同步性能测试
-##### 测试方案
-对比iperf3网络基准, ib_write_bw带宽, 与已有数据实际传输速度
-```
-tcp吞吐测试:
-sudo ip link set dev <ensxx> mtu 4200                          #调整MTU以减少Soft-RoCEv2头部开销
-iperf3 -s -1                                                   #主节点所在机器运行
-iperf3 -c <主节点IP> -R -P 1 -n <快照字节数> -Z                 #从节点所在机器运行
-
-```
-##### 测试结果
-|Method|rate|
-|---|---|
-|iperf3|240 MiB/s|
-|sendfile|230 MiB/s|
-|rdma|200 MiB/s|
-
-rdma方法的测试环境为Soft-RoCEv2, 由内核态软件实现RoCEv2协议在普通以太网卡上模拟RDMA HCA, CPU开销远大于内核原生sendfile零拷贝, 所以性能并不理想, 如果系统不存在RDMA硬件, 优先考虑使用sendfile转发
-
-##### 性能优化
-<details>
-<summary>已有数据同步优化</summary>
-1. 移除 RDMA 路径中的临时文件: 取消了生成并传输临时文件的逻辑, 直接生成内存快照
-2. 快照缓冲区改为指数扩容
-3. 多个 RDMA Write 组成 WR list 一次提交: 将多个 ibv_send_wr通过 next 串成链表, 然后只调用一次ibv_post_send(qp, &wrs[0], &bad), 一次提交多个 RDMA Write, 减少ibv_post_send()调用次数
-4. 不再为每个 WR 生成 CQE: 最初 WR list 中每个 RDMA Write 都设置IBV_SEND_SIGNALED, 如果一次提交 256 个 WR，就会产生 256 个 CQE，CPU 必须轮询和处理所有完成项, 当前每组只对最后一个 WR设置, 减少CQE 数量/CQ 轮询次数/CPU 构造下一组 WR 的时间/单批次之间的空闲间隔
-5. 调整 QP、CQ 深度和 chunk 大小
-6. 四个 QP、多线程并行传输, QP 共享保护域和快照 MR
-7. 调整MTU
-</details>
-
-##### 5.3增量同步性能测试
-##### 测试方案
-对比ebpf转发和network转发的qps
-```
-启动主节点:
-./kvstore
-
-启动转发程序:
-sudo ./repl_forwarder $(pgrep -n -x kvstore)
-
-启动从节点:
-./kvstore                      #config中ROLE的值修改为SLAVE
-
-使用redis-benchmark向主节点插入10w条数据:
-redis-benchmark -h <ip> -p <port> -n 100000 -q -t set 
-```
-##### 测试结果
-|Method|qps|
-|---|---|
-|uprobe空探针|28042|
-|ebpf|25214|
-|network|20337|
-
-##### 性能优化
-<details>
-<summary>增量同步优化</summary>
-1. eBPF 事件提交不再逐条唤醒用户态(降低高并发写入时的通知和调度成本): 旧实现中, 每捕获一条写命令, eBPF 都使用bpf_ringbuf_submit(event, 0), 如果每条 SET/MOD/DEL 都产生一次唤醒，会产生大量内核到用户态通知/poll()唤醒/上下文切换epoll/ring buffer事件处理, 现在改为bpf_ringbuf_submit(event, BPF_RB_NO_WAKEUP); eBPF 只把事件写入 ring buffer，不再为每条命令主动唤醒转发器。转发器每 1 ms主动消费一次
-2. 转发器从逐命令 send 改成批量 sendmsg(减少系统调用)
-3. 实时阶段不再为每条命令分配重组缓冲区
-4. 直接捕获成功写命令的原始 RESP
-5. 主节点 RESP 原地解析降低复制开启时的额外开销
-6. 从节点接收缓冲区直接 recv, 接收缓冲区按2倍扩容
-7. 响应缓冲区按连接复用
-</details>
-
-#### 6.批量指令/超长指令测试
+#### 5.批量指令/超长指令测试
 
 ##### 6.1批量指令-测试方案
 测试插入10w条数据时, 不同batch(1/10/20/40/80/160S)的SET命令qps
 ```
-启动主节点:
+启动服务:
 ./kvstore
 
-使用redis-benchmark向主节点插入10w条数据:
+使用redis-benchmark向服务插入10w条数据:
 redis-benchmark -h <ip> -p <port> -n 100000 -q -P <batch-size> -t set
 ```
 ##### 批量指令-测试结果
@@ -496,70 +379,159 @@ bash run_long_command_test.sh
 
 3. **循环解帧:** 原地解析器返回 `RESP_COMPLETE` 时执行并消费一条命令，然后继续解析剩余数据；返回 `RESP_INCOMPLETE` 时保留数据等待下一次接收；返回 `RESP_INVALID` 时返回协议错误并关闭连接。
 
-4. **合并响应:** 当前接收批次内产生的普通客户端响应先追加到响应缓冲区，命令处理完成后通过 `send_all()` 一次性发送。复制连接只负责单向回放，不返回命令响应。
+4. **合并响应:** 当前接收批次内产生的客户端响应先追加到响应缓冲区，命令处理完成后通过 `send_all()` 一次性发送。
 
 **关键代码:** `src/network/kvs_ntyco.c`、`src/RESP2/kvs_resp.c`
 
 </details>
 
-<details>
-<summary>主从同步->首次同步的实现</summary>
+## 主从同步
 
-**功能解决的问题:** 从节点首次连接主节点时，先获取当前全量快照，再进入增量命令同步阶段。
+从节点启动时通过主节点的客户端端口建立 TCP 控制连接，发送八字节身份消息
+`KVSYNC01`。主节点将连接归类为同步连接并回复确认；从节点收到确认后发送
+带魔数、版本、传输方式、引擎名称和校验模式的同步请求。同步连接不会进入 RESP 解析器。
 
-**功能入口:** `kvs_replication_start()` 在独立 pthread 中根据 `FULL_SYNC_MODE` 选择 `RDMA` 或 `SENDFILE`，避免阻塞 NtyCo 调度线程。
+主节点在引擎所属的网络线程中执行 `fork()`，子进程将当时的内存数据保存为独立的
+RDB 临时快照。父进程等待期间通过协程让出执行权，继续处理普通请求。快照成功后
+启动传输线程，避免直接在线程间并发遍历内存引擎，也不会覆盖常规持久化文件。
 
-**公共流程:** 主节点通过 `kvs_rdma_rdb_create()` 从当前引擎生成内存快照；从节点接收后调用 `kvs_rdma_rdb_load()` 解析到当前引擎。增量转发在生成快照前启动捕获，并在从节点确认快照加载完成后切换到实时发送。
+- `sendfile`：主节点发送文件长度和 CRC32，然后通过 `sendfile()` 发送文件内容。
+- `rdma`：从节点先启动 RDMA 服务线程，建立 TCP 控制连接，根据本地地址自动选择
+  RDMA 设备、端口和 GID，再创建 RC 队列对并注册 1 MiB 接收窗口后发送身份消息。
+  双方通过该连接交换 QPN、GID、LID、远端地址和 rkey。
+  主节点的 RDMA 客户端线程使用 `IBV_WR_RDMA_WRITE` 分块写入从节点窗口。
+  每次等待完成队列确认后，通过 TCP 通知从节点写入文件；从节点确认后才复用窗口。
+  此实现使用 verbs 和 TCP 交换连接参数，不需要单独的 RDMA CM 监听端口。
 
-**RDMA 模式:**
+从节点校验完整文件后，将快照加载到新建引擎实例，加载成功才替换旧实例并发送同步
+完成消息；收到主节点确认后开放客户端服务。传输或加载失败会导致从节点启动失败。
+保留 TCP 连接用于后续增量转发；RDMA 资源和临时文件在全量阶段结束后释放。
 
-1. 从节点先在服务端口上通过握手标识 RDMA 首次同步；统一监听器把该连接交给同步线程。随后从节点监听同一服务号的 RDMA CM 连接，主节点建立 4 条 RC QP。
-2. 主节点生成快照；从节点分配并注册接收缓冲区，将远端地址和 rkey 发给主节点。
-3. 主节点把快照分为 4 段，由 4 个工作线程使用 `IBV_WR_RDMA_WRITE` 并行写入从节点内存。每个 WR 最大 64 KiB，并按组产生完成事件。
-4. 主节点发送完成消息，从节点解析快照并返回 ACK；收到 ACK 后才进入实时增量转发。
+默认构建同时包含 sendfile 和 RDMA，编译需要安装 libibverbs 开发库。
+同步配置默认角色为主节点：
 
-**SENDFILE 模式:**
+```sh
+make kvstore
+./kvstore config/config.ini
+```
 
-1. 从节点在服务端口上通过握手标识 SENDFILE 首次同步，统一监听器把连接交给主节点同步线程；主节点使用双缓冲批量写入器把逐条 CRC 快照直接生成到匿名临时文件，避免先构造整块内存快照再复制到文件。
-2. 主节点先发送快照长度；从节点分配并预触碰接收内存后返回 `READY`。主节点单独发送 `START`，收到从节点的 `START_ACK` 后才启用 `TCP_CORK` 并用 `sendfile()` 传输临时文件。
-3. 从节点发送 `START_ACK` 后开始统计传输时间，完整接收快照后立即返回 `RECEIVED`；随后直接从接收缓冲区解析快照，不再额外复制整块数据，解析完成后返回最终 ACK。主节点收到最终 ACK 后进入实时增量转发。
-4. 从节点在完整接收快照后使用 `FULL_SYNC` 日志记录传输耗时和速率；主节点不输出同步速度日志。
+主从节点各使用独立配置文件。例如从节点配置：
 
-**关键代码:** `src/replication/kvs_replication.c`、`src/kvs_sync.c`
+```ini
+port = 2001
+file_path = slave.rdb
+PERSISTENCE_MODE = RDB
+ENGINE = HASH
+CHECK_MODE = single
+role = slave
+master_host = 127.0.0.1
+master_port = 2000
+sync_transport = sendfile
+```
 
-</details>
+```sh
+./kvstore config/slave.ini
+```
 
-<details>
-<summary>主从同步->增量同步的实现</summary>
+切换 RDMA 时，将从节点的 `sync_transport` 改为 `rdma` 并重启，无需重新编译。
+使用 sendfile 时不会初始化 RDMA 设备，因此不要求机器具有 RDMA 网卡。
+设备、端口和 GID 无需配置。RoCE 自动匹配同步 TCP 连接的本地 IPv4 地址，优先选择
+RoCE v2；原生 InfiniBand 选择可用活动端口。启动日志会打印自动选中的设备和索引。
+使用 RoCE 时，`master_host` 应为 RDMA 网卡上的 IPv4 地址，不能用回环地址代替。
+未找到匹配设备时同步失败，不会静默降级为 sendfile。
 
-**功能解决的问题:** 在全量快照生成和传输期间缓存后续写命令，并在快照加载完成后按序发送到从节点。
+从节点目前要求 RDB 模式，主节点可使用 RDB
+或 AOF，但传输快照统一使用 RDB。双方的 `ENGINE`、`CHECK_MODE` 必须相同，快照
+记录沿用现有本机字节序格式，因此节点需使用相同字节序。同步后的数据首先保存在
+从节点内存中，可通过现有 `SAVE` / `BGSAVE` 保存到从节点的持久化文件。
+主节点同时只处理一个全量同步请求，忙时关闭新的同步连接；网络传输和完成确认
+采用 30 秒超时，因此超大快照生成或加载超过该时间时会同步失败。
 
-**功能入口:** `start_repl_forwarder()` 根据 `REPLICATION_MODE` 选择 `EBPF` 或 `NETWORK`；转发器连接从节点服务端口并发送增量握手，统一监听器随后在该连接上单向回放 RESP 命令。
+### 增量同步
 
-**公共行为:**
+主节点配置 `replication_mode = network`（默认）或 `ebpf`。
+没有从节点同步会话时，不编码、缓存或捕获增量命令；从节点开始全量同步时自动开启，
+最后一个从节点断开并被检测到后自动停止。无需单独设置启停开关。
+`sync_transport` 只选择全量快照的传输方式，增量命令统一走原有 TCP 控制连接。
+从节点按主节点的握手信息接收增量，无需配置相同的转发方式。
 
-1. 从节点拒绝普通客户端的写命令，只允许 `GET/EXIST`；复制连接可以执行写命令，且不会再次触发复制，避免形成循环。
-2. 主节点在生成首次同步快照前连接增量通道。快照加载完成并收到 ACK 后，先发送同步期间缓存的命令，再实时转发新命令。
-3. 增量通道断开时会通知首次同步线程结束当前会话并清理队列。
+两种模式均只捕获客户端执行成功的 `SET`、`MOD`、`DEL`，不转发查询、失败写入或
+`SAVE`。主节点在同一网络线程中连续完成“开启缓存 → fork()”，中间不让出协程。
+因此无需写入序号区分快照和增量，快照之后的成功写入按原顺序进入缓存。
+全量同步期间只缓存，不发送增量；收到从节点的加载完成消息后，按顺序发送缓存并
+继续转发新写入。旧缓存和新写入共用同一 FIFO，不会在切换时交错重排。
 
-**EBPF 模式:**
+- `network`：主节点复制成功写入的 RESP 命令到每个从节点的队列，全量同步完成后
+  启动独立转发协程。转发协程使用非阻塞发送和确认，不在客户端请求路径等待从节点。
+- `ebpf`：独立的 `kvs_forwarder` 进程通过 uprobe 探测 `kvs_repl_probe()`。
+  主节点在写成功后调用这个稳定探针入口，长命令按 4 KiB 分块捕获。开始缓存标记
+  与写入数据使用同一 BPF ring buffer，转发进程消费到该标记才开始为对应从节点缓存。
+  全量同步完成后，主节点通过 Unix 套接字和 `SCM_RIGHTS` 将 TCP 连接交给转发进程，
+  后续缓存、发送和确认都由该进程负责。标记中的 cookie 仅用于区分从节点会话，
+  不是写入序号。
 
-1. 独立 `repl_forwarder` 在 kvstore 的 `kvs_repl_uprobe_commit_point()` 上挂载 uprobe。主进程收到从节点全量同步请求后，通过 Unix socket 下发从节点地址并启用捕获。
-2. 普通客户端的 `SET/MOD/DEL` 执行成功且返回 `+OK` 后，网络层使用保留的原始 RESP 调用 `kvs_repl_uprobe_commit_point()`；复制连接不会触发该通知。
-3. BPF 将不超过 4 KiB 的 RESP 写入 ring buffer。全量同步期间转发器使用 FIFO 缓存；收到 `LIVE` 后先清空缓存，再直接转发后续命令。超过限制或 ring buffer 已满的事件会被忽略。
+eBPF 普通数据使用 `BPF_RB_NO_WAKEUP` 提交，开始缓存标记使用
+`BPF_RB_FORCE_WAKEUP` 立即通知。转发进程在有从节点同步会话时启用 5 毫秒周期的
+`timerfd`，批量消费事件并推进发送；没有会话时停用定时器，阻塞等待控制连接等事件，
+不再进行 1 毫秒轮询。定时消费会增加通常为 0～5 毫秒的排队等待，实际延迟还受
+调度和从节点确认速度影响。
 
-**NETWORK 模式:**
+从节点完成全量同步后，将主节点连接直接交给现有 `server_reader`，复用 RESP 解析、
+命令执行和批量回复，不再使用专用增量接收协程，也不在每条命令后休眠。
+发送端按最多 64 条或 256 KiB 拼接普通 RESP 命令（超大单条命令单独发送），
+发送过程中同时读取回复，收齐本批所有 `+OK` 后再发送下一批。接收端仍按原来的
+接收批次合并回复，不引入新的批量确认命令。空闲心跳使用普通 `ECHO OK`。
+主节点连接由网络层标记为可信回放来源，普通客户端不能设置该标记。
+回放与查询共用同一调度线程，避免多个线程并发修改引擎。从节点拒绝客户端直接执行写命令，仍允许查询和
+保存快照。增量复制是异步的，客户端收到主节点成功响应时，从节点可能仍在追赶。
 
-1. 不需要启动外部 `repl_forwarder`。主进程直接连接从节点的增量同步端口，并启用应用层捕获。
-2. 命令执行并返回成功响应后，网络层直接复制请求中的原始 RESP 并加入内存队列，不再重新编码参数。
-3. 首次同步收到 ACK 后，主节点批量摘取队列中的命令，并按最多 64 条、约 256 KiB 一组使用 `sendmsg` 顺序发送；连接存活期间继续实时转发。
+普通 `make` 会编译服务端、客户端、独立转发程序和 BPF 对象，额外需要 clang 的 BPF
+后端、libbpf 和 libelf 开发库。编译不会自动加载探针。network 模式按原来的顺序启动
+主节点和从节点即可，不需要运行转发程序。
 
-**关键代码:** `src/network/kvs_ntyco.c`、`src/replication/kvs_replication.c`、`src/ebpf/repl_bpf.c`、`src/ebpf/repl_forwarder.c`
+eBPF 模式在主节点配置中设置：
 
-</details>
+```ini
+replication_mode = ebpf
+```
+
+按以下顺序分别启动，转发程序持续运行在独立终端：
+
+```sh
+# 先编译，再启动转发程序；加载 uprobe 和 BPF 程序需要相应权限
+make
+sudo ./kvs_forwarder
+```
+
+```sh
+# 转发程序显示 ready 后启动主节点
+./kvstore config/master.ini
+```
+
+```sh
+# 最后在从节点启动，配置主节点的地址、端口和相同引擎及校验模式
+./kvstore config/slave.ini
+```
+
+转发程序通过主节点启动握手设置 PID 过滤，只捕获该主节点的事件。Unix 套接字仅
+允许启动转发程序的用户连接；通过 sudo 启动时使用 `SUDO_UID` 对应用户。
+内部使用固定的 `/tmp/kvstore-forwarder.sock`，无需配置或传入套接字路径。
+eBPF 模式仍需先启动转发程序，但没有从节点时不会触发写成功探针或生成转发队列。
+程序从 ELF 符号表定位探针，不要 strip `kvstore`；重新编译后需重新启动转发程序
+和主节点。主节点选择 ebpf 却无法连接转发程序时会拒绝启动。
+
+每个从节点的待确认队列上限为 64 MiB，最多支持 16 个增量会话；全量快照仍串行
+生成。空闲连接每秒发送心跳，发送或确认超时为 30 秒。队列溢出、BPF 事件丢失、
+回放失败或连接中断都不会静默丢弃命令后继续同步：相关同步连接会失败，从节点停止
+服务，需重启从节点重新全量同步。BPF 捕获失效时转发程序退出，需要按上述顺序重启。
+当前不提供自动重连、断点续传或故障切换。
+同步协议已升级为版本 3，增量数据改为普通 RESP 字节流，主从节点及 eBPF 转发程序
+需要一起更新并重启后再连接。
+
+实现入口：`src/replication/incremental.c`（主从接入及转发协程）、`stream.c`
+（FIFO 与非阻塞发送）、`capture.bpf.c`（uprobe）、`forwarder.c`（独立转发进程）。
 
 ## 面试题
 <details>
 <summary>面试题</summary>recv
-1. 方案选型: 为什么用ebpf/rdma做增量同步/首次同步?
 </details>

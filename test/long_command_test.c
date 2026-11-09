@@ -234,13 +234,13 @@ int main(int argc, char **argv)
 
     if (argc != 3 && argc != 5) {
         fprintf(stderr,
-                "usage: %s <master-ip> <master-port> "
+                "usage: %s <server-ip> <server-port> "
                 "[payload-bytes fragment-bytes]\n",
                 argv[0]);
         return 1;
     }
     if (parse_size(argv[2], &parsed_port) != 0 || parsed_port > 65535) {
-        fprintf(stderr, "invalid master port: %s\n", argv[2]);
+        fprintf(stderr, "invalid server port: %s\n", argv[2]);
         return 1;
     }
     if (argc == 5 &&

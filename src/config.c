@@ -66,10 +66,7 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
         key = trim(key);
         value = trim(value);
 
-        if(strcmp(key, "server_ip") == 0){
-            snprintf(config->server_ip, sizeof(config->server_ip), "%s", value);
-        }
-        if(strcmp(key, "port") == 0 || strcmp(key, "master_port") == 0){
+        if(strcmp(key, "port") == 0){
             config->port = (int)strtol(value, NULL, 10);
         }
         if(strcmp(key, "log_level") == 0){
@@ -77,9 +74,6 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
         }
         if(strcmp(key, "file_path") == 0){
             snprintf(config->file_path, sizeof(config->file_path), "%s", value);
-        }
-        if(strcmp(key, "ROLE") == 0){
-            snprintf(config->ROLE, sizeof(config->ROLE), "%s", value);
         }
         if(strcmp(key, "PERSISTENCE_MODE") == 0){
             snprintf(config->PERSISTENCE_MODE, sizeof(config->PERSISTENCE_MODE), "%s", value);
@@ -90,13 +84,15 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
         if(strcmp(key, "CHECK_MODE") == 0){
             snprintf(config->CHECK_MODE, sizeof(config->CHECK_MODE), "%s", value);
         }
-        if(strcmp(key, "REPLICATION_MODE") == 0){
-            snprintf(config->REPLICATION_MODE,
-                     sizeof(config->REPLICATION_MODE), "%s", value);
-        }
-        if(strcmp(key, "FULL_SYNC_MODE") == 0){
-            snprintf(config->FULL_SYNC_MODE, sizeof(config->FULL_SYNC_MODE), "%s", value);
-        }
+        if(strcmp(key, "role") == 0)
+            snprintf(config->role, sizeof(config->role), "%s", value);
+        if(strcmp(key, "master_host") == 0)
+            snprintf(config->master_host, sizeof(config->master_host), "%s", value);
+        if(strcmp(key, "master_port") == 0) config->master_port = atoi(value);
+        if(strcmp(key, "sync_transport") == 0)
+            snprintf(config->sync_transport, sizeof(config->sync_transport), "%s", value);
+        if(strcmp(key, "replication_mode") == 0)
+            snprintf(config->replication_mode, sizeof(config->replication_mode), "%s", value);
     }
 
     fclose(fp);
@@ -107,14 +103,15 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
 
 void config_init(AppConfig *config){
 
-    strcpy(config->server_ip, "127.0.0.1");
     config->port = 2000;
     strcpy(config->log_level, "WARN");
     strcpy(config->file_path, "kvs_file");
-    strcpy(config->ROLE, "ROLE_MASTER");
     strcpy(config->PERSISTENCE_MODE, "RDB");
     strcpy(config->ENGINE, "skiptable");
     strcpy(config->CHECK_MODE, "single");
-    strcpy(config->REPLICATION_MODE, "EBPF");
-    strcpy(config->FULL_SYNC_MODE, "RDMA");
+    strcpy(config->role, "master");
+    strcpy(config->master_host, "127.0.0.1");
+    config->master_port = 2000;
+    strcpy(config->sync_transport, "sendfile");
+    strcpy(config->replication_mode, "network");
 }

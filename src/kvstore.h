@@ -9,10 +9,6 @@
 #define KVS_MAX_CMDS			1024
 
 #define ENABLE_MEM_TRACK		1
-#ifndef ROLE_MASTER
-#define ROLE_MASTER             1
-#endif
-
 #define MEM_BACKEND_CUSTOM  1
 #define MEM_BACKEND_SYSTEM  2
 #define MEM_BACKEND_JEMALLOC 3
@@ -41,7 +37,6 @@ typedef struct response_buffer {
 
 extern char *file_path;
 extern char *log_path;
-extern int slave_fd;
 
 typedef int (*msg_handler)(char *rmsg, int length, char *kvs_response);
 typedef int (*msg_alloc_handler)(resp_request_t *request,
@@ -183,12 +178,6 @@ int mem_destroy();
 //================SKIPTABLE===================
 
 #define MAX_LEVEL 	8
-#ifndef FULL_SYNC
-#define FULL_SYNC 	1
-#endif
-#ifndef DELTA_SYNC
-#define DELTA_SYNC  0
-#endif
 typedef struct st_node_s{
     char *key;
     char *value;
@@ -221,7 +210,6 @@ int kvs_st_set(kvs_skiptable_t *inst, char *key, char *value);
 int kvs_st_delete(kvs_skiptable_t *inst, char *key);
 int kvs_st_mod(kvs_skiptable_t *inst, char *key, char *value);
 int kvs_st_exist(kvs_skiptable_t *inst, char *key);
-int kvs_psync(int fd, char* path, char* response, size_t response_size);
 int execute_request(resp_request_t *request, response_buffer_t *response);
 
 #endif

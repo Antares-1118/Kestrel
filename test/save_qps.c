@@ -255,7 +255,7 @@ int main(int argc, char *argv[])
     if (argc < argument_base + 3 || argc > argument_base + 4 ||
         (mode != MODE_KVSTORE && argc != argument_base + 3)) {
         fprintf(stderr, "usage: %s [kvstore|redis-save|redis-bgsave] "
-                        "<master-ip> <master-port> <record-count> "
+                        "<server-ip> <server-port> <record-count> "
                         "[status-file]\n", argv[0]);
         fprintf(stderr, "record-count: 1000000, 100000, 10000 or 1000\n");
         return -1;
@@ -267,7 +267,7 @@ int main(int argc, char *argv[])
 
     if (parse_uint64(argv[argument_base + 1], &port) != 0 ||
         port == 0 || port > 65535) {
-        fprintf(stderr, "invalid master port: %s\n", argv[argument_base + 1]);
+        fprintf(stderr, "invalid server port: %s\n", argv[argument_base + 1]);
         return -1;
     }
     if (parse_uint64(argv[argument_base + 2], &record_count) != 0 ||

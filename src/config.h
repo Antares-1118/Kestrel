@@ -3,16 +3,17 @@
 
 typedef struct{
 
-    char server_ip[64];
     int port;
     char log_level[16];
     char file_path[256];
-    char ROLE[16];
     char PERSISTENCE_MODE[8];
     char ENGINE[16];
     char CHECK_MODE[8];
-    char REPLICATION_MODE[16];
-    char FULL_SYNC_MODE[16];
+    char role[16];
+    char master_host[64];
+    int master_port;
+    char sync_transport[16];
+    char replication_mode[16];
     
 }AppConfig;
 

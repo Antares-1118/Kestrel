@@ -2,8 +2,6 @@ CC = gcc
 CLANG ?= clang
 TARGET_SERVER = kvstore
 TARGET_CLIENT = kvs_client
-TARGET_FORWARDER = repl_forwarder
-BPF_OBJ = src/ebpf/repl_bpf.o
 
 #内存池控制
 MEMORY ?= custom
@@ -20,35 +18,39 @@ else
 $(error Unsupported MEMORY=$(MEMORY))
 endif
 
-SRCS =   ./src/kvs_sync.c ./src/persist/kvs_pers.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c ./src/network/kvs_ntyco.c ./src/replication/kvs_replication.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c
+SRCS =   ./src/persist/kvs_pers.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c ./src/network/kvs_ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c
 CLI_SRCS = src/client/kvs_client.c src/RESP2/kvs_resp.c src/kvs_mempool.c
 INC = -I NtyCo/core -I./src -I./src/RESP2
 CFLAGS += $(MEM_CFLAGS) -g -O3 -march=native -flto -DNDEBUG
-SERVER_LIBS = -L NtyCo -lntyco -luring -lrdmacm -libverbs -lpthread -ldl -lz $(MEM_LIBS)
+SERVER_LIBS = -L NtyCo -lntyco -luring -lpthread -ldl -lz $(MEM_LIBS)
 CLIENT_LIBS = $(MEM_LIBS)
-FORWARDER_LIBS = -lbpf -lelf
+SRCS += src/replication/fullsync.c src/replication/rdma_write.c src/replication/incremental.c src/replication/stream.c
+SERVER_LIBS += -libverbs
 
 .PHONY: all ntyco clean
 
-all: $(TARGET_SERVER) $(TARGET_CLIENT) $(TARGET_FORWARDER)
+all: $(TARGET_SERVER) $(TARGET_CLIENT) kvs_forwarder src/replication/capture.bpf.o
+
+# eBPF 转发进程与服务端分别运行，编译不会加载或挂载探针。
+BPF_ARCH := $(shell uname -m | sed 's/x86_64/x86/;s/aarch64/arm64/')
+BPF_INC := -I/usr/include/$(shell $(CC) -dumpmachine)
+
+src/replication/capture.bpf.o: src/replication/capture.bpf.c src/replication/probe.h
+	$(CLANG) -target bpf -D__TARGET_ARCH_$(BPF_ARCH) -O2 -g $(BPF_INC) -c $< -o $@
+
+kvs_forwarder: src/replication/forwarder.c src/replication/stream.c src/replication/stream.h src/replication/probe.h
+	$(CC) -O2 -g -Wall -Wextra src/replication/forwarder.c src/replication/stream.c -o $@ -lbpf -lelf -lz
 
 ntyco:
 	$(MAKE) -C NtyCo
 
-$(BPF_OBJ): src/ebpf/repl_bpf.c src/ebpf/repl_common.h
-	$(CLANG) -O2 -g -target bpf -D__TARGET_ARCH_x86 \
-		-I/usr/include/x86_64-linux-gnu -c $< -o $@
-
-$(TARGET_SERVER): ntyco $(SRCS)
+$(TARGET_SERVER): ntyco $(SRCS) $(wildcard src/replication/*.h) src/config.h
 	$(CC) $(CFLAGS) $(INC) $(SRCS) -o $(TARGET_SERVER) $(SERVER_LIBS)
 
 $(TARGET_CLIENT):  $(CLI_SRCS)
 	$(CC) $(CFLAGS) $(INC) $(CLI_SRCS) -o $(TARGET_CLIENT) $(CLIENT_LIBS)
 
-$(TARGET_FORWARDER): src/ebpf/repl_forwarder.c src/ebpf/repl_ipc.h $(BPF_OBJ)
-	$(CC) $(CFLAGS) -I./src/ebpf src/ebpf/repl_forwarder.c \
-		-o $(TARGET_FORWARDER) $(FORWARDER_LIBS)
-
 clean: 
-	rm -rf $(TARGET_SERVER) $(TARGET_CLIENT) $(TARGET_FORWARDER) $(BPF_OBJ)
+	rm -rf $(TARGET_SERVER) $(TARGET_CLIENT)
+	rm -f kvs_forwarder src/replication/capture.bpf.o
 	$(MAKE) -C NtyCo clean

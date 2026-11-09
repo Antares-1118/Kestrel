@@ -1,23 +1,22 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "kvstore.h"
-#include "replication/kvs_replication.h"
 #include "RESP2/kvs_resp.h"
 #include "kvs_wal.h"
-#include <sys/socket.h>
-#include <sys/types.h>
 #include "config.h"
 #include "./persist/kvs_pers.h"
-#include "kvs_sync.h"
+#include "replication/fullsync.h"
+#include "replication/incremental.h"
+#include <signal.h>
 
 extern int config_load(const char *filename, AppConfig *config);
 extern void config_init(AppConfig *config);
@@ -144,6 +143,34 @@ static const kvs_engine_t engines[] = {
 };
 
 static kvs_engine_t active_engine;
+
+pid_t kvs_sync_snapshot(const char *path)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        /* 关闭常规持久化文件的缓存描述符，防止临时快照覆盖正式文件。 */
+        rdb_snapshot_fd_destroy();
+        strcpy(g_config.PERSISTENCE_MODE, "RDB");
+        int rc = active_engine.ops->save(active_engine.instance, path);
+        _exit(rc == 0 ? 0 : 1);
+    }
+    return child;
+}
+
+int kvs_sync_install(const char *path)
+{
+    void *replacement = mem_calloc(1, active_engine.instance_size);
+    if (!replacement) return -1;
+    int rc = active_engine.ops->create(replacement, path);
+    if (rc == 0) {
+        active_engine.ops->destroy(active_engine.instance);
+        memcpy(active_engine.instance, replacement, active_engine.instance_size);
+    } else {
+        active_engine.ops->destroy(replacement);
+    }
+    mem_free(replacement);
+    return rc;
+}
 
 static pid_t bgsave_pid = -1;
 static char bgsave_status_path[PATH_MAX];
@@ -563,30 +590,85 @@ int execute_request(resp_request_t *request, response_buffer_t *response){
 	if(request == NULL || response == NULL || request->argc <= 0 ||
 	   request->argv == NULL)
 		return -1;
+	int cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
+	int writing = cmd == KVS_CMD_SET || cmd == KVS_CMD_MOD || cmd == KVS_CMD_DEL;
+	if (request->from_master && !writing && cmd != KVS_CMD_ECHO)
+		return SET_LITERAL_RESPONSE(response, "-ERR invalid replication command\r\n");
+	if (writing && !request->from_master && !strcmp(g_config.role, "slave"))
+		return SET_LITERAL_RESPONSE(response, "-READONLY replica rejects client writes\r\n");
 	int ret = kvs_filter_protocol(request->argv, request->argc,
 	                              response, request);
+	/* 仅在写入和既有持久化处理成功后捕获，不转发失败命令或从节点回放。 */
+	if (writing && ret == 5 && response->data && !memcmp(response->data, "+OK\r\n", 5) &&
+	    !strcmp(g_config.role, "master") && kvs_repl_active()) {
+		char *data = NULL;
+		size_t len = 0;
+		if (resp_encode_stream(request, &data, &len) == 0)
+			kvs_repl_publish(data, len);
+		else kvs_repl_invalidate();
+		if (data) mem_free(data);
+	}
 	return ret;
 }
 
+static void *network_thread_main(void *arg)
+{
+    int port = *(int *)arg;
 
-//port, kvs_protocol
-int main(){
+    return (void *)(intptr_t)ntyco_start(port, execute_request);
+}
+
+
+//加载配置、初始化引擎并启动网络服务
+int main(int argc, char **argv){
+
+    pthread_t network_thread;
+    void *network_result = NULL;
 
     mem_init();
+    signal(SIGPIPE, SIG_IGN);
 
     config_init(&g_config);
 
-    int ret = config_load("./config/config.ini", &g_config);
+    if (argc > 2 || config_load(argc == 2 ? argv[1] : "./config/config.ini", &g_config) != 0 ||
+        kvs_sync_config_check() != 0) {
+        mem_destroy();
+        return 1;
+    }
 
     if(init_kvengine() != 0){
         mem_destroy();
         return 1;
     }
 
-    ntyco_start(g_config.port, execute_request);
+    if (kvs_repl_init() != 0) {
+        dest_kvengine();
+        mem_destroy();
+        return 1;
+    }
+
+    if (kvs_sync_slave_start() != 0) {
+        kvs_repl_cleanup();
+        dest_kvengine();
+        mem_destroy();
+        return 1;
+    }
+
+    if (pthread_create(&network_thread, NULL, network_thread_main,
+                       &g_config.port) != 0) {
+        perror("pthread_create network");
+        kvs_repl_cleanup();
+        dest_kvengine();
+        mem_destroy();
+        return 1;
+    }
+    pthread_join(network_thread, &network_result);
+
+    kvs_repl_cleanup();
 
     dest_kvengine();
 
     mem_destroy();
+    return (int)(intptr_t)network_result;
 
 }
