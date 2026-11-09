@@ -82,14 +82,16 @@ static int ipc_request(int fd, unsigned op, uint64_t *cookie, int tcp)
     return 0;
 }
 
-int kvs_repl_init(void)
+/* 收到同步请求后才连接转发程序，主节点启动不依赖转发程序。 */
+static int connect_forwarder(void)
 {
-    if (strcmp(g_config.role, "master") || strcmp(g_config.replication_mode, "ebpf")) return 0;
+    if (guard_fd >= 0) return 0;
     guard_fd = ipc_connect();
     uint64_t pid = getpid();
     if (guard_fd < 0 || ipc_request(guard_fd, REPL_HELLO, &pid, -1)) {
-        fprintf(stderr, "replication: start kvs_forwarder before the eBPF master\n");
-        kvs_repl_cleanup();
+        fprintf(stderr, "replication: eBPF forwarder unavailable; rejecting slave sync\n");
+        if (guard_fd >= 0) close(guard_fd);
+        guard_fd = -1;
         return -1;
     }
     return 0;
@@ -113,8 +115,13 @@ struct repl_session *kvs_repl_prepare(int fd)
     repl_stream_init(&s->stream, fd);
     s->ipc = -1;
     if (!strcmp(g_config.replication_mode, "ebpf")) {
+        if (connect_forwarder()) {
+            free(s);
+            return NULL;
+        }
         s->ipc = ipc_connect();
         if (s->ipc < 0 || ipc_request(s->ipc, REPL_REGISTER, &s->cookie, -1) || !s->cookie) {
+            fprintf(stderr, "replication: eBPF registration failed; rejecting slave sync\n");
             if (s->ipc >= 0) close(s->ipc);
             free(s);
             return NULL;

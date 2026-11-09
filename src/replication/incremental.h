@@ -3,7 +3,6 @@
 #include <stddef.h>
 #include <stdint.h>
 struct repl_session;
-int kvs_repl_init(void);
 int kvs_repl_active(void);
 void kvs_repl_cleanup(void);
 struct repl_session *kvs_repl_prepare(int fd);

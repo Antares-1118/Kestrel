@@ -279,7 +279,7 @@ int main(int argc, char **argv)
     if (bind(listener, (struct sockaddr *)&addr, sizeof(addr))) goto out;
     bound = 1;
     if ((geteuid() == 0 && chown(socket_path, allowed_uid, -1)) || listen(listener, 16)) goto out;
-    fprintf(stderr, "forwarder: ready on %s; start master next\n", socket_path);
+    fprintf(stderr, "forwarder: ready on %s; waiting for slave sync requests\n", socket_path);
     if (capture_only)
         fprintf(stderr, "forwarder: capture-only mode; BPF returns immediately, no data copied or submitted\n");
     while (!stopping) {

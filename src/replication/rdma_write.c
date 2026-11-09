@@ -1,6 +1,7 @@
 #include "rdma_write.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -172,6 +173,10 @@ int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t size, in
 {
     uint32_t peer[10];
     if (connect_qp(r, tcp, peer)) return -1;
+    /* 仅主节点计时，包含文件读写和逐块确认，不包含建连与加载。 */
+    const uint64_t file_bytes = size;
+    struct timespec started, finished;
+    int timed = sending && clock_gettime(CLOCK_MONOTONIC_RAW, &started) == 0;
     while (size) {
         size_t n = size < WINDOW ? (size_t)size : WINDOW;
         uint32_t notice = htonl(n), ack;
@@ -198,6 +203,16 @@ int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t size, in
             if (sync_io(tcp, &notice, 4, 1)) return -1;
         }
         size -= n;
+    }
+    /* 只有全部传输成功才输出速率，避免把计划大小当作已传输字节数。 */
+    if (timed && clock_gettime(CLOCK_MONOTONIC_RAW, &finished) == 0) {
+        double seconds = (double)(finished.tv_sec - started.tv_sec) +
+                         (finished.tv_nsec - started.tv_nsec) / 1e9;
+        if (seconds > 0)
+            fprintf(stderr, "fullsync: RDMA file transfer bytes=%" PRIu64
+                    " elapsed=%.6f s throughput=%.3f MiB/s (%.3f Gbit/s)\n",
+                    file_bytes, seconds, file_bytes / seconds / 1048576.0,
+                    file_bytes / seconds * 8.0 / 1e9);
     }
     return 0;
 }
