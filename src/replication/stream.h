@@ -9,16 +9,17 @@
 #define REPL_QUEUE_LIMIT (64U * 1024U * 1024U)
 #define REPL_MAX_SLAVES 16
 
-struct repl_message {
-    struct repl_message *next;
-    size_t len;
+struct repl_batch {
+    struct repl_batch *next;
+    size_t len, capacity;
+    unsigned count;
     char data[];
 };
 
 /* 两种转发方式共用队列和非阻塞发送状态机，队列包含尚未确认的数据。 */
 struct repl_stream {
     int fd, failed, active;
-    struct repl_message *head, *tail;
+    struct repl_batch *head, *tail;
     size_t bytes, length, body_sent, ack_read, ack_length;
     unsigned batch_count;
     char *batch;

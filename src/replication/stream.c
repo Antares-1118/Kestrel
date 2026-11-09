@@ -24,33 +24,41 @@ void repl_stream_init(struct repl_stream *s, int fd)
 
 static void pop(struct repl_stream *s)
 {
-    struct repl_message *m = s->head;
+    struct repl_batch *m = s->head;
     s->head = m->next;
     if (!s->head) s->tail = NULL;
-    s->bytes -= sizeof(*m) + m->len;
+    s->bytes -= sizeof(*m) + m->capacity;
     free(m);
 }
 
 void repl_stream_clear(struct repl_stream *s)
 {
     while (s->head) pop(s);
-    free(s->batch);
     s->batch = NULL;
 }
 
 int repl_enqueue(struct repl_stream *s, const void *data, size_t len)
 {
     if (s->failed) return -1;
-    if (!len || len > REPL_MAX_MESSAGE ||
-        s->bytes + sizeof(struct repl_message) + len > REPL_QUEUE_LIMIT) goto fail;
-    struct repl_message *m = malloc(sizeof(*m) + len);
-    if (!m) goto fail;
-    m->next = NULL; m->len = len;
-    memcpy(m->data, data, len);
-    if (s->tail) s->tail->next = m;
-    else s->head = m;
-    s->tail = m;
-    s->bytes += sizeof(*m) + len;
+    if (!len || len > REPL_MAX_MESSAGE) goto fail;
+    struct repl_batch *m = s->tail;
+    /* 正在发送的批次保持不变，新命令只追加到未发送的尾批次。 */
+    if (!m || (s->active && s->batch_count && m == s->head) ||
+        m->count == REPL_BATCH_COMMANDS || len > m->capacity - m->len) {
+        size_t capacity = len > REPL_BATCH_BYTES ? len : REPL_BATCH_BYTES;
+        /* 按实际保留容量计算上限，避免大量未填满批次突破内存限制。 */
+        if (sizeof(*m) + capacity > REPL_QUEUE_LIMIT - s->bytes) goto fail;
+        m = malloc(sizeof(*m) + capacity);
+        if (!m) goto fail;
+        m->next = NULL; m->len = 0; m->capacity = capacity; m->count = 0;
+        if (s->tail) s->tail->next = m;
+        else s->head = m;
+        s->tail = m;
+        s->bytes += sizeof(*m) + capacity;
+    }
+    memcpy(m->data + m->len, data, len);
+    m->len += len;
+    ++m->count;
     return 0;
 fail:
     s->failed = 1;
@@ -75,26 +83,11 @@ int repl_stream_step(struct repl_stream *s)
     if (s->failed) return -1;
     if (!s->active) {
         if (!s->head && now < s->heartbeat) return 0;
-        s->batch_count = 0;
-        s->length = 0;
-        /* 直接拼接普通 RESP 命令，让 server_reader 使用现有批量回复机制。 */
-        for (struct repl_message *m = s->head; m; m = m->next) {
-            if (s->batch_count == REPL_BATCH_COMMANDS ||
-                (s->batch_count && s->length + m->len > REPL_BATCH_BYTES)) break;
-            s->length += m->len;
-            ++s->batch_count;
-        }
-        static const char heartbeat[] = "*2\r\n$4\r\nECHO\r\n$2\r\nOK\r\n";
-        if (!s->batch_count) s->length = sizeof(heartbeat) - 1;
-        s->batch = malloc(s->length);
-        if (!s->batch) return -1;
-        size_t offset = 0;
-        struct repl_message *m = s->head;
-        for (unsigned i = 0; i < s->batch_count; ++i, m = m->next) {
-            memcpy(s->batch + offset, m->data, m->len);
-            offset += m->len;
-        }
-        if (!s->batch_count) memcpy(s->batch, heartbeat, s->length);
+        static char heartbeat[] = "*2\r\n$4\r\nECHO\r\n$2\r\nOK\r\n";
+        /* 入队时已完成拼接，直接发送队列内存，确认后才释放整个批次。 */
+        s->batch_count = s->head ? s->head->count : 0;
+        s->length = s->head ? s->head->len : sizeof(heartbeat) - 1;
+        s->batch = s->head ? s->head->data : heartbeat;
         s->ack_length = s->batch_count ? s->batch_count * 5 : 8;
         s->body_sent = s->ack_read = 0;
         s->deadline = now + 30000;
@@ -118,8 +111,7 @@ int repl_stream_step(struct repl_stream *s)
         }
     }
     if (s->body_sent < s->length || s->ack_read < s->ack_length) return progress;
-    for (unsigned i = 0; i < s->batch_count; ++i) pop(s);
-    free(s->batch);
+    if (s->batch_count) pop(s);
     s->batch = NULL;
     s->active = 0;
     s->heartbeat = now + 1000;

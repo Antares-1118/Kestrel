@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <pthread.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -601,29 +600,30 @@ int execute_request(resp_request_t *request, response_buffer_t *response){
 	/* 仅在写入和既有持久化处理成功后捕获，不转发失败命令或从节点回放。 */
 	if (writing && ret == 5 && response->data && !memcmp(response->data, "+OK\r\n", 5) &&
 	    !strcmp(g_config.role, "master") && kvs_repl_active()) {
-		char *data = NULL;
-		size_t len = 0;
-		if (resp_encode_stream(request, &data, &len) == 0)
-			kvs_repl_publish(data, len);
-		else kvs_repl_invalidate();
-		if (data) mem_free(data);
+		if (request->raw && request->raw_len) {
+			/* 临时恢复原地解析修改的分隔符，发布函数在返回前完成复制或探针捕获。 */
+			if (request->argv_inplace)
+				for (int i = 0; i < request->argc; ++i)
+					request->argv[i][request->argv_len[i]] = '\r';
+			kvs_repl_publish(request->raw, request->raw_len);
+			if (request->argv_inplace)
+				for (int i = 0; i < request->argc; ++i)
+					request->argv[i][request->argv_len[i]] = '\0';
+		} else {
+			/* 仅无原始报文的非网络调用保留编码兜底。 */
+			char *data = NULL;
+			size_t len = 0;
+			if (resp_encode_stream(request, &data, &len) == 0)
+				kvs_repl_publish(data, len);
+			else kvs_repl_invalidate();
+			if (data) mem_free(data);
+		}
 	}
 	return ret;
 }
 
-static void *network_thread_main(void *arg)
-{
-    int port = *(int *)arg;
-
-    return (void *)(intptr_t)ntyco_start(port, execute_request);
-}
-
-
 //加载配置、初始化引擎并启动网络服务
 int main(int argc, char **argv){
-
-    pthread_t network_thread;
-    void *network_result = NULL;
 
     mem_init();
     signal(SIGPIPE, SIG_IGN);
@@ -636,39 +636,18 @@ int main(int argc, char **argv){
         return 1;
     }
 
-    if(init_kvengine() != 0){
-        mem_destroy();
-        return 1;
-    }
+    init_kvengine();
 
-    if (kvs_repl_init() != 0) {
-        dest_kvengine();
-        mem_destroy();
-        return 1;
-    }
+    kvs_repl_init();
 
-    if (kvs_sync_slave_start() != 0) {
-        kvs_repl_cleanup();
-        dest_kvengine();
-        mem_destroy();
-        return 1;
-    }
+    kvs_sync_slave_start();
 
-    if (pthread_create(&network_thread, NULL, network_thread_main,
-                       &g_config.port) != 0) {
-        perror("pthread_create network");
-        kvs_repl_cleanup();
-        dest_kvengine();
-        mem_destroy();
-        return 1;
-    }
-    pthread_join(network_thread, &network_result);
+    ntyco_start(g_config.port, execute_request);
 
     kvs_repl_cleanup();
 
     dest_kvengine();
 
     mem_destroy();
-    return (int)(intptr_t)network_result;
 
 }

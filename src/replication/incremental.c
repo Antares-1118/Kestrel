@@ -20,6 +20,8 @@ struct repl_session {
     struct repl_session *next;
     struct repl_stream stream;
     int ipc, capturing;
+    nty_coroutine *sender;
+    int idle;
     uint64_t cookie;
 };
 
@@ -142,34 +144,55 @@ void kvs_repl_abort(struct repl_session *s)
     free(s);
 }
 
+/* 只将空闲发送协程加入就绪队列，连续入队的命令共用一次唤醒。 */
+static void wake_sender(struct repl_session *s)
+{
+    if (!s->idle) return;
+    s->idle = 0;
+    TAILQ_INSERT_TAIL(&s->sender->sched->ready, s->sender, ready_next);
+}
+
+static int wait_stream(struct repl_session *s)
+{
+    nty_coroutine *co = s->sender;
+    struct epoll_event ev = {.events = EPOLLIN, .data.fd = s->stream.fd};
+    if (s->stream.body_sent < s->stream.length) ev.events |= EPOLLOUT;
+    if (epoll_ctl(co->sched->poller_fd, EPOLL_CTL_ADD, s->stream.fd, &ev)) return -1;
+    /* 超时为零只登记事件等待，不添加休眠定时器。 */
+    nty_schedule_sched_wait(co, s->stream.fd,
+                           POLLIN | ((ev.events & EPOLLOUT) ? POLLOUT : 0), 0);
+    nty_coroutine_yield(co);
+    epoll_ctl(co->sched->poller_fd, EPOLL_CTL_DEL, s->stream.fd, NULL);
+    nty_schedule_desched_wait(s->stream.fd);
+    return 0;
+}
+
 static void network_forward(void *arg)
 {
     struct repl_session *s = arg;
-    for (;;) {
+    while (!s->stream.failed) {
+        if (!s->stream.active && !s->stream.head) {
+            /* 空队列不发心跳、不检查连接，由下一次入队恢复执行。 */
+            s->idle = 1;
+            nty_coroutine_yield(s->sender);
+            continue;
+        }
         int rc = 0;
         for (int i = 0; i < 64; ++i) {
             rc = repl_stream_step(&s->stream);
-            if (rc <= 0) break;
+            if (rc <= 0 || (!s->stream.active && !s->stream.head)) break;
         }
         if (rc < 0) break;
-        kvs_sync_pause(1);
+        if (!s->stream.active && !s->stream.head) continue;
+        if (!rc) {
+            if (wait_stream(s)) break;
+        } else {
+            /* 持续有数据时让其他就绪协程运行，不设置定时器。 */
+            nty_coroutine_sleep(0);
+        }
     }
     fprintf(stderr, "replication: slave fd=%d disconnected; full resync required\n", s->stream.fd);
     close(s->stream.fd);
-    kvs_repl_abort(s);
-}
-
-static void watch_forwarder(void *arg)
-{
-    struct repl_session *s = arg;
-    /* 保留控制连接跟踪已移交的从节点，断开后主节点停止为它触发探针。 */
-    while (!s->stream.failed) {
-        char byte;
-        ssize_t n = syscall(SYS_recvfrom, s->ipc, &byte, 1,
-                            MSG_PEEK | MSG_DONTWAIT, NULL, NULL);
-        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
-        kvs_sync_pause(2);
-    }
     kvs_repl_abort(s);
 }
 
@@ -185,14 +208,11 @@ int kvs_repl_ready(struct repl_session *s)
     if (!s || s->stream.failed) return -1;
     if (s->ipc >= 0) {
         if (ipc_request(s->ipc, REPL_READY, &s->cookie, s->stream.fd)) return -1;
-        nty_coroutine *co;
-        if (nty_coroutine_create(&co, watch_forwarder, s)) return -1;
         fprintf(stderr, "replication: fd=%d handed to eBPF forwarder\n", s->stream.fd);
         close(s->stream.fd);
         s->stream.fd = -1;
     } else {
-        nty_coroutine *co;
-        if (nty_coroutine_create(&co, network_forward, s)) return -1;
+        if (nty_coroutine_create(&s->sender, network_forward, s)) return -1;
         fprintf(stderr, "replication: fd=%d network forwarding started\n", s->stream.fd);
     }
     return 0;
@@ -200,7 +220,11 @@ int kvs_repl_ready(struct repl_session *s)
 
 void kvs_repl_invalidate(void)
 {
-    for (struct repl_session *s = sessions; s; s = s->next) s->stream.failed = 1;
+    for (struct repl_session *s = sessions; s; s = s->next) {
+        s->stream.failed = 1;
+        wake_sender(s);
+        if (s->sender) shutdown(s->stream.fd, SHUT_RDWR);
+    }
     if (!strcmp(g_config.replication_mode, "ebpf"))
         kvs_repl_probe(0, NULL, 0, 0, UINT32_MAX);
 }
@@ -219,6 +243,7 @@ void kvs_repl_publish(const void *data, size_t len)
             /* 使全量传输中的线程也能感知失败，不能继续确认一个缺失增量的快照。 */
             shutdown(s->stream.fd, SHUT_RDWR);
         }
+        wake_sender(s);
     }
 }
 

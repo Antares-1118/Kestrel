@@ -34,6 +34,7 @@ static uint64_t next_cookie, seen_lost;
 static char *assembly;
 static size_t assembled, total;
 static volatile sig_atomic_t stopping;
+static int capture_only;
 static struct stat executable_stat;
 
 static void stop(int sig) { (void)sig; stopping = 1; }
@@ -105,6 +106,7 @@ static int on_event(void *ctx, void *data, size_t size)
 
 static int consume_events(void)
 {
+    if (capture_only) return 0;
     unsigned key = 0;
     uint64_t dropped;
     /* 同时清理 epoll 中的通知，避免消费后残留的就绪事件造成重复唤醒。 */
@@ -181,6 +183,8 @@ static int process_ipc(struct client *c)
     } else if (request.op == REPL_REGISTER && owner == c->pid && !c->guard &&
                !c->cookie && received < 0) {
         c->cookie = ++next_cookie;
+        /* 测试模式的探针不产生开始标记，直接允许全量完成后的连接交接。 */
+        if (capture_only) c->capturing = 1;
         request.cookie = c->cookie;
     } else if (request.op == REPL_READY && owner == c->pid && c->cookie &&
                request.cookie == c->cookie && received >= 0 && !c->ready) {
@@ -199,6 +203,11 @@ fail:
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "--capture-only")) {
+        capture_only = 1;
+        --argc;
+        ++argv;
+    }
     const char *binary = argc > 1 ? argv[1] : "./kvstore";
     const char *object_path = argc > 2 ? argv[2] : "./src/replication/capture.bpf.o";
     const char *socket_path = REPL_SOCKET_PATH;
@@ -215,11 +224,41 @@ int main(int argc, char **argv)
     allowed_uid = getenv("SUDO_UID") ? strtoul(getenv("SUDO_UID"), NULL, 10) : getuid();
     struct rlimit limit = {RLIM_INFINITY, RLIM_INFINITY};
     (void)setrlimit(RLIMIT_MEMLOCK, &limit);
-    if (elf_version(EV_CURRENT) == EV_NONE || stat(binary, &executable_stat)) goto out;
+    if (elf_version(EV_CURRENT) == EV_NONE) goto out;
+    if (stat(binary, &executable_stat)) {
+        fprintf(stderr, "forwarder: cannot access executable %s\n", binary);
+        goto out;
+    }
     long offset = probe_offset(binary);
     if (offset < 0) { fprintf(stderr, "forwarder: probe symbol not found\n"); goto out; }
     object = bpf_object__open_file(object_path, NULL);
-    if (libbpf_get_error(object)) { object = NULL; goto out; }
+    if (libbpf_get_error(object)) {
+        fprintf(stderr, "forwarder: cannot open BPF object %s\n", object_path);
+        object = NULL;
+        goto out;
+    }
+    unsigned int probe_only = capture_only;
+    struct bpf_map *settings = NULL, *map;
+    /* 旧版 libbpf 会为内部只读映射加上对象名前缀，不能用 ELF 节名直接查找。 */
+    bpf_object__for_each_map(map, object) {
+        const char *name = bpf_map__name(map);
+        size_t len = strlen(name);
+        if (bpf_map__is_internal(map) && len >= 7 && !strcmp(name + len - 7, ".rodata")) {
+            settings = map;
+            break;
+        }
+    }
+    if (!settings) {
+        fprintf(stderr, "forwarder: BPF read-only settings missing; rebuild %s\n", object_path);
+        errno = ENOENT;
+        goto out;
+    }
+    int settings_error = bpf_map__set_initial_value(settings, &probe_only, sizeof(probe_only));
+    if (settings_error) {
+        fprintf(stderr, "forwarder: cannot initialize BPF settings map %s\n", bpf_map__name(settings));
+        errno = -settings_error;
+        goto out;
+    }
     if (bpf_object__load(object)) goto out;
     struct bpf_program *program = bpf_object__find_program_by_name(object, "capture");
     if (!program) goto out;
@@ -227,8 +266,9 @@ int main(int argc, char **argv)
     if (libbpf_get_error(link)) { link = NULL; goto out; }
     pid_map = bpf_object__find_map_fd_by_name(object, "master_pid");
     lost_map = bpf_object__find_map_fd_by_name(object, "lost");
-    ring = ring_buffer__new(bpf_object__find_map_fd_by_name(object, "events"), on_event, NULL, NULL);
-    if (!ring || pid_map < 0 || lost_map < 0) goto out;
+    if (!capture_only)
+        ring = ring_buffer__new(bpf_object__find_map_fd_by_name(object, "events"), on_event, NULL, NULL);
+    if ((!capture_only && !ring) || pid_map < 0 || lost_map < 0) goto out;
     timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (timer < 0) goto out;
     listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -240,6 +280,8 @@ int main(int argc, char **argv)
     bound = 1;
     if ((geteuid() == 0 && chown(socket_path, allowed_uid, -1)) || listen(listener, 16)) goto out;
     fprintf(stderr, "forwarder: ready on %s; start master next\n", socket_path);
+    if (capture_only)
+        fprintf(stderr, "forwarder: capture-only mode; BPF returns immediately, no data copied or submitted\n");
     while (!stopping) {
         if (consume_events()) goto out;
         int fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -279,7 +321,7 @@ int main(int argc, char **argv)
         struct pollfd p[REPL_MAX_SLAVES + 4];
         nfds_t count = 0;
         p[count++] = (struct pollfd){listener, POLLIN, 0};
-        p[count++] = (struct pollfd){ring_buffer__epoll_fd(ring), POLLIN, 0};
+        p[count++] = (struct pollfd){ring ? ring_buffer__epoll_fd(ring) : -1, POLLIN, 0};
         p[count++] = (struct pollfd){timer, POLLIN, 0};
         for (size_t i = 0; i < REPL_MAX_SLAVES + 1; ++i) {
             struct client *c = &clients[i];

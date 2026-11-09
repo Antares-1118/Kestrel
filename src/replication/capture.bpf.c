@@ -4,6 +4,9 @@
 #include <bpf/bpf_tracing.h>
 #include "probe.h"
 
+/* 加载前设置，只测探针入口时不执行过滤、拷贝或环形缓冲区操作。 */
+const volatile unsigned int capture_only = 0;
+
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 16 * 1024 * 1024);
@@ -33,6 +36,7 @@ static __always_inline void record_loss(void)
 SEC("uprobe/kvs_repl_probe")
 int capture(struct pt_regs *ctx)
 {
+    if (capture_only) return 0;
     unsigned int key = 0;
     unsigned int *pid = bpf_map_lookup_elem(&master_pid, &key);
     if (!pid || !*pid || *pid != (bpf_get_current_pid_tgid() >> 32)) return 0;
