@@ -235,6 +235,8 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 
 #### 5.主从同步测试
 
+当前实现的数据流、控制消息和完整时序见 [主从同步流程图](主从同步流程.md)。
+
 ##### 5.1功能测试
 ###### 测试方案
 分两次插入共计10w条连续数据, 首先启动主节点并插入前5w条数据, 从节点连接主节点进行首次同步, 随后向主节点插入后5w条数据(增量同步), 随后向从节点发送GET请求, 校验数据一致性
@@ -289,11 +291,11 @@ rdma传输测试:
 ##### 测试方案
 对比ebpf转发和network转发的qps
 ```
+启动转发程序:
+sudo ./kvs_forwarder
+
 启动主节点:
 ./kvstore
-
-启动转发程序:
-sudo ./repl_forwarder $(pgrep -n -x kvstore)
 
 启动从节点:
 ./kvstore                      #config中ROLE的值修改为SLAVE
@@ -304,9 +306,9 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -t set
 ##### 测试结果
 |Method|qps|
 |---|---|
-|uprobe空探针|28042|
-|ebpf|25214|
-|network|20337|
+|uprobe空探针|36376|
+|ebpf|35637|
+|network|35701|
 
 
 #### 6.批量指令/超长指令测试
@@ -465,8 +467,9 @@ bash run_long_command_test.sh
 
 </details>
 
-## 主从同步
 
+<details>
+<summary>主从同步</summary>
 从节点启动时通过主节点的客户端端口建立 TCP 控制连接，发送八字节身份消息
 `KVSYNC01`。主节点将连接归类为同步连接并回复确认；从节点收到确认后发送
 带魔数、传输方式、引擎名称和校验模式的同步请求。同步连接不会进入 RESP 解析器。
@@ -642,6 +645,7 @@ sudo ./kvs_forwarder
 
 实现入口：`src/replication/incremental.c`（主从接入及转发协程）、`stream.c`
 （FIFO 与非阻塞发送）、`capture.bpf.c`（uprobe）、`forwarder.c`（独立转发进程）。
+</details>
 
 ## 面试题
 <details>
