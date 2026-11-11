@@ -75,6 +75,7 @@ void rdb_save_metrics_add_close(uint64_t elapsed_ns);
 int rdb_snapshot_fd_init(const char *path);
 void rdb_snapshot_fd_destroy(void);
 int rdb_snapshot_fd_prepare(const char *path);
+int rdb_snapshot_fd_commit(int fd, const char *path);
 void rdb_snapshot_fd_release(int fd);
 
 rdb_write_req_t *build_record(const char*key, const char*value, off_t offset);

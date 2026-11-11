@@ -7,6 +7,7 @@
 #include <zlib.h>
 #include "../config.h"
 #include <fcntl.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -19,6 +20,7 @@ static uint64_t g_serialize_start_ns;
 static uint64_t g_serialize_io_wait_start_ns;
 static uint64_t g_serialize_writer_init_start_ns;
 static int g_rdb_snapshot_fd = -1;
+static _Thread_local char g_rdb_temp_path[PATH_MAX];
 
 int rdb_snapshot_fd_init(const char *path)
 {
@@ -47,22 +49,45 @@ void rdb_snapshot_fd_destroy(void)
 
 int rdb_snapshot_fd_prepare(const char *path)
 {
-    int fd;
-
-    if (g_rdb_snapshot_fd >= 0) {
-        if (ftruncate(g_rdb_snapshot_fd, 0) != 0)
-            return -1;
-        return g_rdb_snapshot_fd;
+    /* 临时文件与目标位于同一目录，保存失败时不会破坏旧快照。 */
+    if (!path) { errno = EINVAL; return -1; }
+    int n = snprintf(g_rdb_temp_path, sizeof(g_rdb_temp_path), "%s.tmp-XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(g_rdb_temp_path)) {
+        g_rdb_temp_path[0] = '\0';
+        errno = ENAMETOOLONG;
+        return -1;
     }
-
-    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int fd = mkstemp(g_rdb_temp_path);
+    if (fd < 0) g_rdb_temp_path[0] = '\0';
     return fd;
+}
+
+int rdb_snapshot_fd_commit(int fd, const char *path)
+{
+    /* 调用方已收齐全部写完成事件，先同步文件，再原子替换旧快照。 */
+    uint64_t start = rdb_metrics_now_ns();
+    int rc;
+    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    /* 保留状态文件字段布局，该字段现在记录 fsync 耗时。 */
+    g_rdb_metrics.fdatasync_ns += rdb_metrics_now_ns() - start;
+    if (rc < 0) return -1;
+    start = rdb_metrics_now_ns();
+    rc = rename(g_rdb_temp_path, path);
+    g_rdb_metrics.rename_ns += rdb_metrics_now_ns() - start;
+    if (rc == 0) g_rdb_temp_path[0] = '\0';
+    return rc;
 }
 
 void rdb_snapshot_fd_release(int fd)
 {
+    int saved = errno;
     if (fd >= 0 && fd != g_rdb_snapshot_fd)
         close(fd);
+    if (g_rdb_temp_path[0]) {
+        unlink(g_rdb_temp_path);
+        g_rdb_temp_path[0] = '\0';
+    }
+    errno = saved;
 }
 
 uint64_t rdb_metrics_now_ns(void)

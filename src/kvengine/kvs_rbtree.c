@@ -767,7 +767,7 @@ static int rbtree_rdb_save(kvs_rbtree_t *inst, const char *path)
 	}
 	rdb_save_metrics_serialize_end();
 	serializing = 0;
-	if(rdb_batch_writer_finish(&writer) == 0) ret = 0;
+	if(rdb_batch_writer_finish(&writer) == 0 && rdb_snapshot_fd_commit(fd, path) == 0) ret = 0;
 cleanup:
 	if(serializing) rdb_save_metrics_serialize_end();
 	if(writer_initialized) {

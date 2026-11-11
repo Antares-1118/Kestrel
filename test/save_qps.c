@@ -241,9 +241,9 @@ int main(int argc, char *argv[])
     save_metrics_t metrics = {0};
     uint64_t port;
     uint64_t record_count;
-    uint64_t save_qps;
+    uint64_t total_qps;
     uint64_t save_time_ns;
-    uint64_t save_time_us;
+    uint64_t total_time_us;
     const char *status_path;
     const char *server_ip;
     int argument_base = 1;
@@ -283,6 +283,9 @@ int main(int argc, char *argv[])
     if (connfd < 0)
         goto out_mem;
 
+    /* 从第一条插入前开始计时，直到确认全量保存完成。 */
+    uint64_t insert_started_ns = monotonic_ns();
+    if (!insert_started_ns) goto out_socket;
     for (uint64_t value = 1; value <= record_count; value++) {
         char command[64];
 
@@ -313,15 +316,16 @@ int main(int argc, char *argv[])
         save_time_ns = monotonic_ns() - start_ns;
     }
 
-    save_time_us = save_time_ns / UINT64_C(1000);
-    if (save_time_us == 0)
-        save_time_us = 1;
-    save_qps = record_count * UINT64_C(1000000) /
-               (uint64_t)save_time_us;
+    uint64_t completed_ns = monotonic_ns();
+    if (!completed_ns || completed_ns < insert_started_ns) goto out_socket;
+    total_time_us = (completed_ns - insert_started_ns) / UINT64_C(1000);
+    if (total_time_us == 0)
+        total_time_us = 1;
+    total_qps = record_count * UINT64_C(1000000) / total_time_us;
 
-    printf("records=%" PRIu64 ", save time=%" PRIu64
-           " us, save_qps=%" PRIu64 "\n",
-           record_count, save_time_us, save_qps);
+    printf("records=%" PRIu64 ", insert_and_save_time=%" PRIu64
+           " us, qps=%" PRIu64 "\n",
+           record_count, total_time_us, total_qps);
     if (mode == MODE_KVSTORE) {
         uint64_t writer_init_parts_ns = metrics.writer_setup_ns +
                                         metrics.buffer_alloc_ns +
@@ -344,7 +348,7 @@ int main(int argc, char *argv[])
         printf("stages_us: open=%" PRIu64 ", writer_init=%" PRIu64
                ", serialize=%" PRIu64 ", io_wait=%" PRIu64
                ", buffer_wait=%" PRIu64
-               ", fdatasync=%" PRIu64 ", rename=%" PRIu64
+               ", fsync=%" PRIu64 ", rename=%" PRIu64
                ", writer_destroy=%" PRIu64 ", close=%" PRIu64
                ", other=%" PRIu64 "\n",
                metrics.open_ns / UINT64_C(1000),
@@ -370,7 +374,6 @@ int main(int argc, char *argv[])
     if (mode == MODE_KVSTORE) {
         remove(status_path);
     }
-    remove("./kvs_file");
     ret = 0;
 
 out_socket:

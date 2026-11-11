@@ -572,7 +572,7 @@ static int kvs_st_rdb_save(kvs_skiptable_t *inst, const char* file_path){
     }
     rdb_save_metrics_serialize_end();
     serializing = 0;
-    if (rdb_batch_writer_finish(&writer) == 0)
+    if (rdb_batch_writer_finish(&writer) == 0 && rdb_snapshot_fd_commit(fd, file_path) == 0)
         result = 0;
 
 save_cleanup:
