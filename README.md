@@ -134,6 +134,7 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 |1w|27103|24842|21435|
 |1k|25038|22164|10928|
 
+
 <details>
 <summary>save数据量不同时,每次save操作各步骤平均占比：</summary>
 ![save_size: 1](./test/test_result/2/2.2/pie-1.png)
@@ -232,7 +233,83 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 3. 新增统一mem_calloc(), mem_realloc()
 </details>
 
-#### 5.批量指令/超长指令测试
+#### 5.主从同步测试
+
+##### 5.1功能测试
+###### 测试方案
+分两次插入共计10w条连续数据, 首先启动主节点并插入前5w条数据, 从节点连接主节点进行首次同步, 随后向主节点插入后5w条数据(增量同步), 随后向从节点发送GET请求, 校验数据一致性
+```
+启动主节点:
+./kvstore
+
+启动转发程序:
+sudo ./repl_forwarder $(pgrep -n -x kvstore)
+
+启动脚本插入前5w条数据:
+./test/insert_data <ip> <port> 1 50000
+
+启动从节点:
+./kvstore                      #config中ROLE的值修改为SLAVE
+
+启动脚本插入后5w条数据:
+./test/insert_data <ip> <port> 50001 50000
+
+校验数据:
+./test/get_data <ip> <port>
+```
+
+##### 5.2已有数据同步性能测试
+##### 测试方案
+使用iperf3测试tcp吞吐, 使用与存储程序相同的sendfile与rdma传输机制测试 1GB文件 传输速度
+```
+tcp吞吐测试:
+sudo ip link set dev <ensxx> mtu 4200    #调整MTU以减少Soft-RoCEv2头部开销
+iperf3 -s                                #主节点所在机器运行
+iperf3 -c <主节点IP>                      #从节点所在机器运行
+```
+```
+sendfile传输测试: 
+./sendfile_bench.c server <server-ip> <port>              #从节点运行
+./sendfile_bench.c client <server-ip> <port> "file_path"  #主节点运行
+```
+```
+rdma传输测试: 
+./rdma_bench.c server <server-ip> <port>                  #从节点运行
+./rdma_bench.c client <server-ip> <port> "file_path"      #主节点运行
+```
+
+##### 测试结果
+|Method|rate|
+|---|---|
+|iperf3|550 MiB/s|
+|sendfile|537 MiB/s|
+|rdma|197 MiB/s|
+
+##### 5.3增量同步性能测试
+##### 测试方案
+对比ebpf转发和network转发的qps
+```
+启动主节点:
+./kvstore
+
+启动转发程序:
+sudo ./repl_forwarder $(pgrep -n -x kvstore)
+
+启动从节点:
+./kvstore                      #config中ROLE的值修改为SLAVE
+
+使用redis-benchmark向主节点插入10w条数据:
+redis-benchmark -h <ip> -p <port> -n 100000 -q -t set 
+```
+##### 测试结果
+|Method|qps|
+|---|---|
+|uprobe空探针|28042|
+|ebpf|25214|
+|network|20337|
+
+
+#### 6.批量指令/超长指令测试
 
 ##### 6.1批量指令-测试方案
 测试插入10w条数据时, 不同batch(1/10/20/40/80/160S)的SET命令qps
