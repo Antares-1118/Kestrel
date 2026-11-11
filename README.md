@@ -125,7 +125,6 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ./test/save_qps redis-bgsave <ip> <port> <record-count>
 ```
 ###### 测试结果
-以下为旧版仅保存阶段的历史结果，不代表当前插入加保存的整体 QPS：
 
 |Data|kvstore|redis-save|redis-bgsave|
 |---|---|---|---|
