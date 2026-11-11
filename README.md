@@ -26,17 +26,20 @@ git config --global https.proxy http://x.x.x.x:<port>
 ### 编译(存储服务和客户端)
 ```
 cd kvstore      #进入项目目录
-make            #编译kvstore程序/客户端程序
+make            #编译kvstore程序/转发程序/客户端程序
 ```
 编译时提供三种内存池(custom, system, jemalloc), 可以通过替换Makefile中MEMORY的值实现, 其中custom表示使用自定义内存池, system表示使用libc提供的内存池, jemalloc表示使用jemalloc
 
-### 启动服务
-```
-sudo ./kvstore
-```
-
 ### 服务属性配置
 通过修改 `/config/config.ini` 修改服务属性，包括开放端口、持久化文件路径、持久化方式、存储引擎和校验模式。
+
+### 主节点
+```
+sudo ./kvs_forward      #主节点所在机器启动转发程序
+./kvstore               #启动主节点
+```
+### 从节点
+./kvstore               #将 kvstore/config/config.ini 中的 role 更改为 master 后, 启动从节点
 
 ### 客户端操作
 ```
@@ -50,10 +53,6 @@ ECHO                     #原样返回传入的字符串
 SAVE                     #全量持久化
 ```
 ## 性能测试
-所有性能测试均在以下配置完成: 
-CPU: 4核心4线程(3.5 GHz)
-MEM: 8GB 3200 MT/s
-SSD: KIOXIA-EXCERIA G2 1TB
 
 ### 编译测试文件
 ```
@@ -109,12 +108,14 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ```
 ##### 2.2 SAVE指令对性能的测试
 ###### 测试方案
-将10w条数值作为kv插入服务后保存快照, 计算快照保存的qps
+将指定数量的记录插入服务后保存快照，QPS = 插入记录数 / 从开始插入到确认保存完成的总秒数。
+三种模式均使用客户端单调时钟计时，包含插入、保存请求及等待保存完成的时间，不包含建连。
+后台保存模式包含完成状态的轮询检测延迟；不再计算仅保存阶段的 QPS。
 ```
 启动服务:
 ./kvstore
 
-启动脚本插入数据并记录不同数据规模下SAVE的qps:
+运行测速程序，记录不同数据规模下插入加保存的整体 QPS:
 ./test/save_qps [kvstore|redis-save|redis-bgsave] <ip> <port> <record-count>
 
 # 不指定模式时默认使用 kvstore
@@ -124,12 +125,14 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ./test/save_qps redis-bgsave <ip> <port> <record-count>
 ```
 ###### 测试结果
-|Data|kvstore|redis|
+以下为旧版仅保存阶段的历史结果，不代表当前插入加保存的整体 QPS：
+
+|Data|kvstore|redis-save|redis-bgsave|
 |---|---|---|
-|100w|6,874,600|1,647,328|
-|10w|6,692,544|2,868,648|
-|1w|6,816,632|2,756,940|
-|1k|3,095,975|525,663|
+|100w|26690|25160|24579|
+|10w|26533|24448|23880|
+|1w|27103|24842|21435|
+|1k|25038|22164|10928|
 
 <details>
 <summary>save数据量不同时,每次save操作各步骤平均占比：</summary>
@@ -146,7 +149,7 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 2. SAVE 统一使用两个4MiB缓冲区和 io_uring；快照超过单个缓冲区后，CPU填充一个缓冲区时内核可异步写入另一个缓冲区，实现序列化与写入重叠
 3. 消除逐记录临时内存分配，并为缓冲区内可容纳的完整记录提供连续序列化和单次CRC计算快速路径
 4. 来自上游HASH引擎改进(HASH 节点缓存 key/value 长度, HASH 节点改为连续内存布局)带来了收益
-5. RDB 文件描述符由父进程长期持有并由 BGSAVE 子进程继承复用，每次保存仅执行 ftruncate，避免重复 open/close；fork 前会校验 fd 与当前文件路径仍指向同一 inode
+5. RDB 保存写入同目录临时文件，等待所有异步写完成后执行 fsync，再通过 rename 原子替换旧快照；写入或 fsync 失败时保留旧快照。
 </details>
 
 #### 3.增量持久化测试
@@ -292,7 +295,7 @@ bash run_long_command_test.sh
 
 **核心步骤:**
 
-1. **保存快照:** 以截断方式打开快照文件，初始化 `io_uring`，遍历当前引擎的数据并构造 `key_len + key + value_len + value` 记录，按队列深度批量提交异步写请求，完成后执行 `fsync()`。
+1. **保存快照:** 创建同目录临时文件，初始化 `io_uring`，遍历当前引擎的数据并构造 `key_len + key + value_len + value` 记录，按队列深度批量提交异步写请求。收齐所有写完成事件后执行 `fsync()`，成功后 `rename()` 覆盖旧 RDB，最后报告保存完成。
 
 2. **校验模式:** `CHECK_MODE = single` 时每条记录末尾保存一个 CRC32；`CHECK_MODE = all` 时不保存逐条 CRC，而是在文件末尾保存整个数据区的 CRC32。
 
