@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <liburing.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -19,10 +20,11 @@
 
 /* 仅标识测速协议，不包含版本协商。 */
 #define BENCH_MAGIC 0x5346424eU
-/* 接收端只接收并丢弃数据，确认不表示文件写入完成。 */
-#define SYNC_DATA_DISCARDED 0x4b564432U
+/* 内存接收确认与文件写入结果分别发送。 */
+#define SYNC_MEMORY_RECEIVED 0x4b564433U
 #define SYNC_TIMEOUT 30000
 #define RECEIVE_BYTES (1024U * 1024U)
+#define BATCH_WR 8U
 
 static int64_t milliseconds(void)
 {
@@ -114,7 +116,7 @@ static int send_file(int tcp, int file, uint64_t size)
     uint32_t ack;
     if (sync_io(tcp, &ack, sizeof(ack), 0)) return -1;
     ack = ntohl(ack);
-    if (ack != SYNC_DATA_DISCARDED) {
+    if (ack != SYNC_MEMORY_RECEIVED) {
         errno = EPROTO;
         return -1;
     }
@@ -123,7 +125,7 @@ static int send_file(int tcp, int file, uint64_t size)
         double seconds = (double)(finished.tv_sec - started.tv_sec) +
                          (finished.tv_nsec - started.tv_nsec) / 1e9;
         if (seconds > 0)
-            fprintf(stderr, "sendfile: receive-only (no file write) bytes=%" PRIu64
+            fprintf(stderr, "sendfile: memory receive (file write excluded) bytes=%" PRIu64
                     " elapsed=%.6f s throughput=%.3f MiB/s (%.3f Gbit/s)\n",
                     file_bytes, seconds, file_bytes / seconds / 1048576.0,
                     file_bytes / seconds * 8.0 / 1e9);
@@ -131,11 +133,67 @@ static int send_file(int tcp, int file, uint64_t size)
     fprintf(stderr, "sendfile-client: stats sendfile_calls=%" PRIu64
             " sent_bytes=%" PRIu64 " writable_wait=%.6f s ack_wait=%.6f s\n",
             calls, sent, writable_ns / 1e9, ack_ns / 1e9);
+    /* 写文件另行确认，不计入网络吞吐，但写失败不能报告整体成功。 */
+    uint32_t status;
+    if (sync_io(tcp, &status, sizeof(status), 0)) return -1;
+    if (ntohl(status) != 1) { errno = EIO; return -1; }
     return 0;
 }
 
-static int receive_data(int tcp, uint64_t size, char *buf)
+/* 每轮最多八个带文件偏移的写请求；短写继续补齐，出错也收齐已提交请求。 */
+static int write_memory_file(struct io_uring *ring, int file, unsigned char *buffer, uint64_t size)
 {
+    uint64_t position = 0;
+    while (position < size) {
+        uint64_t offsets[BATCH_WR];
+        unsigned lengths[BATCH_WR] = {0};
+        for (unsigned i = 0; i < BATCH_WR && position < size; ++i) {
+            offsets[i] = position;
+            lengths[i] = size - position < RECEIVE_BYTES ? (unsigned)(size - position) : RECEIVE_BYTES;
+            position += lengths[i];
+        }
+        for (;;) {
+            unsigned queued = 0, submitted = 0;
+            int error = 0;
+            for (unsigned i = 0; i < BATCH_WR; ++i) {
+                if (!lengths[i]) continue;
+                struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+                if (!sqe) { errno = EIO; return -1; }
+                io_uring_prep_write(sqe, file, buffer + offsets[i], lengths[i], offsets[i]);
+                sqe->user_data = i;
+                ++queued;
+            }
+            if (!queued) break;
+            while (submitted < queued) {
+                int rc = io_uring_submit(ring);
+                if (rc == -EINTR) continue;
+                if (rc <= 0) { error = rc < 0 ? -rc : EIO; break; }
+                submitted += (unsigned)rc;
+            }
+            for (unsigned j = 0; j < submitted; ++j) {
+                struct io_uring_cqe *cqe;
+                int rc;
+                do { rc = io_uring_wait_cqe(ring, &cqe); } while (rc == -EINTR);
+                if (rc < 0) { errno = -rc; return -1; }
+                unsigned i = cqe->user_data;
+                if (i >= BATCH_WR || cqe->res <= 0 || (unsigned)cqe->res > lengths[i]) {
+                    if (!error) error = cqe->res < 0 ? -cqe->res : EIO;
+                } else {
+                    offsets[i] += cqe->res;
+                    lengths[i] -= cqe->res;
+                }
+                io_uring_cqe_seen(ring, cqe);
+            }
+            if (error) { errno = error; return -1; }
+        }
+    }
+    return 0;
+}
+
+static int receive_data(int tcp, int file, uint64_t size, char *buf, struct io_uring *ring)
+{
+    const uint64_t file_bytes = size;
+    uint64_t started = now_ns();
     uint64_t calls = 0, readable_ns = 0;
     while (size) {
         size_t capacity = size < RECEIVE_BYTES ? (size_t)size : RECEIVE_BYTES;
@@ -144,7 +202,7 @@ static int receive_data(int tcp, uint64_t size, char *buf)
         /* 按实际接收字节数推进，不等待缓冲区填满；无数据时等待可读事件。 */
         for (;;) {
             ++calls;
-            received = recv(tcp, buf, capacity, MSG_DONTWAIT);
+            received = recv(tcp, buf + (file_bytes - size), capacity, MSG_DONTWAIT);
             if (received > 0) break;
             if (!received) { errno = ECONNRESET; return -1; }
             if (errno == EINTR) continue;
@@ -158,12 +216,24 @@ static int receive_data(int tcp, uint64_t size, char *buf)
         }
         size -= (uint64_t)received;
     }
-    /* 收齐全部数据后确认，不创建或写入接收文件。 */
-    if (token(tcp, SYNC_DATA_DISCARDED, 1)) return -1;
-    /* 先发送完成确认再打印，避免日志耗时计入发送端的 ACK 等待。 */
+    /* 先确认内存接收完成，再写临时文件，避免将写文件耗时计入网络测速。 */
+    if (token(tcp, SYNC_MEMORY_RECEIVED, 1)) return -1;
+    uint64_t receive_ns = elapsed_ns(started);
+    uint64_t write_started = now_ns();
+    int result = write_memory_file(ring, file, (unsigned char *)buf, file_bytes);
+    int saved = errno;
+    uint64_t write_ns = elapsed_ns(write_started);
+    uint32_t status = htonl(result ? 0 : 1);
+    if (sync_io(tcp, &status, sizeof(status), 1)) return -1;
+    if (result) { errno = saved; return -1; }
     fprintf(stderr, "sendfile-server: stats recv_calls=%" PRIu64
-            " readable_wait=%.6f s mode=receive-only\n",
+            " readable_wait=%.6f s mode=full-memory\n",
             calls, readable_ns / 1e9);
+    fprintf(stderr, "sendfile-server: memory_receive=%.6f s file_write=%.6f s"
+            " write_throughput=%.3f MiB/s receive_and_write=%.6f s (no fsync)\n",
+            receive_ns / 1e9, write_ns / 1e9,
+            write_ns ? file_bytes / 1048576.0 / (write_ns / 1e9) : 0.0,
+            (receive_ns + write_ns) / 1e9);
     return 0;
 }
 
@@ -191,6 +261,8 @@ int main(int argc, char **argv)
     addr.sin_port = htons((uint16_t)port);
     int tcp = -1, listener = -1, file = -1, result = 1;
     char *buffer = NULL;
+    struct io_uring ring;
+    int ring_ready = 0;
     uint64_t size = 0;
     uint32_t header[3];
     if (sending) {
@@ -207,9 +279,9 @@ int main(int argc, char **argv)
         header[1] = htonl(size >> 32);
         header[2] = htonl(size);
         if (sync_io(tcp, header, sizeof(header), 1)) goto out;
+        /* 接收端准备好完整内存和文件后才开始传输计时。 */
+        if (token(tcp, BENCH_MAGIC, 0)) goto out;
     } else {
-        buffer = malloc(RECEIVE_BYTES);
-        if (!buffer) goto out;
         listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         int reuse = 1;
         if (listener < 0 || setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
@@ -222,16 +294,28 @@ int main(int argc, char **argv)
         if (ntohl(header[0]) != BENCH_MAGIC || !size || size > INT64_MAX) {
             errno = EINVAL; goto out;
         }
-        fprintf(stderr, "sendfile-server: 仅接收并丢弃数据，不写文件\n");
+        if (size > SIZE_MAX) { errno = EOVERFLOW; goto out; }
+        buffer = malloc((size_t)size);
+        if (!buffer) goto out;
+        char path[] = "/tmp/kvs-sendfile-bench-XXXXXX";
+        file = mkstemp(path);
+        if (file < 0 || unlink(path)) goto out;
+        int rc = io_uring_queue_init(BATCH_WR, &ring, 0);
+        if (rc < 0) { errno = -rc; goto out; }
+        ring_ready = 1;
+        fprintf(stderr, "sendfile-server: 完整内存接收，结束后通过 io_uring 写临时文件\n");
+        if (token(tcp, BENCH_MAGIC, 1)) goto out;
     }
     fprintf(stderr, "sendfile-%s: 文件大小=%" PRIu64 " 字节\n", argv[1], size);
-    int rc = sending ? send_file(tcp, file, size) : receive_data(tcp, size, buffer);
+    int rc = sending ? send_file(tcp, file, size) : receive_data(tcp, file, size, buffer, &ring);
     if (rc) goto out;
     fprintf(stderr, "sendfile-%s: 传输完成\n", argv[1]);
     result = 0;
 out:
     if (result) fprintf(stderr, "sendfile-%s: 失败（%s），请同时检查两端日志\n",
                         argv[1], strerror(errno));
+    /* 先关闭队列，再释放写请求引用的文件和内存。 */
+    if (ring_ready) io_uring_queue_exit(&ring);
     if (file >= 0) close(file);
     if (tcp >= 0) close(tcp);
     if (listener >= 0) close(listener);

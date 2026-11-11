@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <liburing.h>
 #include <infiniband/verbs.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -125,7 +126,7 @@ static int select_device(struct sync_rdma *r, int tcp)
     return 0;
 }
 
-static struct sync_rdma *sync_rdma_open(int tcp)
+static struct sync_rdma *sync_rdma_open(int tcp, size_t buffer_bytes)
 {
     struct sync_rdma *r = calloc(1, sizeof(*r));
     if (!r || select_device(r, tcp)) goto fail;
@@ -135,10 +136,17 @@ static struct sync_rdma *sync_rdma_open(int tcp)
     int flags = fcntl(r->channel->fd, F_GETFL);
     if (flags < 0 || fcntl(r->channel->fd, F_SETFL, flags | O_NONBLOCK)) goto fail;
     r->cq = ibv_create_cq(r->ctx, BATCH_WR * 2, NULL, r->channel, 0);
-    if (!r->pd || !r->cq || posix_memalign((void **)&r->buf, 4096, BATCH_BYTES)) goto fail;
-    r->mr = ibv_reg_mr(r->pd, r->buf, BATCH_BYTES,
+    if (!r->pd || !r->cq) goto fail;
+    int allocation_error = posix_memalign((void **)&r->buf, 4096, buffer_bytes);
+    if (allocation_error) { errno = allocation_error; goto fail; }
+    r->mr = ibv_reg_mr(r->pd, r->buf, buffer_bytes,
                        IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-    if (!r->mr) goto fail;
+    if (!r->mr) {
+        int saved = errno;
+        fprintf(stderr, "rdma: 注册 %zu 字节内存失败：%s\n", buffer_bytes, strerror(saved));
+        errno = saved;
+        goto fail;
+    }
     struct ibv_qp_init_attr init = {
         .send_cq = r->cq, .recv_cq = r->cq, .qp_type = IBV_QPT_RC,
         .cap = {.max_send_wr = BATCH_WR, .max_recv_wr = 4,
@@ -153,8 +161,11 @@ static struct sync_rdma *sync_rdma_open(int tcp)
                       IBV_QP_PKEY_INDEX | IBV_QP_ACCESS_FLAGS)) goto fail;
     return r;
 fail:
+    ;
+    int saved = errno;
     sync_rdma_close(r);
     fprintf(stderr, "fullsync: RDMA device/port/GID initialization failed\n");
+    errno = saved;
     return NULL;
 }
 
@@ -206,7 +217,7 @@ static int consume_cq_events(struct sync_rdma *r)
     }
 }
 
-static int write_batch(struct sync_rdma *r, uint32_t peer[10], size_t n)
+static int write_batch(struct sync_rdma *r, uint32_t peer[10], size_t n, uint64_t file_offset)
 {
     struct ibv_sge sg[BATCH_WR] = {0};
     struct ibv_send_wr wr[BATCH_WR] = {0}, *bad;
@@ -220,7 +231,7 @@ static int write_batch(struct sync_rdma *r, uint32_t peer[10], size_t n)
         wr[i] = (struct ibv_send_wr){.wr_id = i + 1, .sg_list = &sg[i],
             .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE, .send_flags = IBV_SEND_SIGNALED,
             .next = i + 1 < count ? &wr[i + 1] : NULL};
-        wr[i].wr.rdma.remote_addr = remote + offset;
+        wr[i].wr.rdma.remote_addr = remote + file_offset + offset;
         wr[i].wr.rdma.rkey = ntohl(peer[1]);
     }
     int posted = ibv_post_send(r->qp, wr, &bad);
@@ -289,14 +300,66 @@ static void account_stage(uint64_t *total, uint64_t *previous)
     *previous = now;
 }
 
-static int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t size, int sending)
+/* 每轮最多八个带文件偏移的写请求；短写继续补齐，出错也收齐已提交请求。 */
+static int write_memory_file(struct io_uring *ring, int file, unsigned char *buffer, uint64_t size)
+{
+    uint64_t position = 0;
+    while (position < size) {
+        uint64_t offsets[BATCH_WR];
+        unsigned lengths[BATCH_WR] = {0};
+        for (unsigned i = 0; i < BATCH_WR && position < size; ++i) {
+            offsets[i] = position;
+            lengths[i] = size - position < WINDOW ? (unsigned)(size - position) : WINDOW;
+            position += lengths[i];
+        }
+        for (;;) {
+            unsigned queued = 0, submitted = 0;
+            int error = 0;
+            for (unsigned i = 0; i < BATCH_WR; ++i) {
+                if (!lengths[i]) continue;
+                struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+                if (!sqe) { errno = EIO; return -1; }
+                io_uring_prep_write(sqe, file, buffer + offsets[i], lengths[i], offsets[i]);
+                sqe->user_data = i;
+                ++queued;
+            }
+            if (!queued) break;
+            while (submitted < queued) {
+                int rc = io_uring_submit(ring);
+                if (rc == -EINTR) continue;
+                if (rc <= 0) { error = rc < 0 ? -rc : EIO; break; }
+                submitted += (unsigned)rc;
+            }
+            for (unsigned j = 0; j < submitted; ++j) {
+                struct io_uring_cqe *cqe;
+                int rc;
+                do { rc = io_uring_wait_cqe(ring, &cqe); } while (rc == -EINTR);
+                if (rc < 0) { errno = -rc; return -1; }
+                unsigned i = cqe->user_data;
+                if (i >= BATCH_WR || cqe->res <= 0 || (unsigned)cqe->res > lengths[i]) {
+                    if (!error) error = cqe->res < 0 ? -cqe->res : EIO;
+                } else {
+                    offsets[i] += cqe->res;
+                    lengths[i] -= cqe->res;
+                }
+                io_uring_cqe_seen(ring, cqe);
+            }
+            if (error) { errno = error; return -1; }
+        }
+    }
+    return 0;
+}
+
+static int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t size,
+                              int sending, struct io_uring *ring)
 {
     uint32_t peer[10];
     if (connect_qp(r, tcp, peer)) return -1;
-    /* 仅发送端计时，包含文件读写和逐批确认，不包含建连与加载。 */
+    /* 接收端保留完整文件，内存接收计时与后续文件写入分开。 */
     const uint64_t file_bytes = size;
     struct timespec started, finished;
     int timed = sending && clock_gettime(CLOCK_MONOTONIC_RAW, &started) == 0;
+    uint64_t receive_started = transfer_now_ns();
     uint64_t file_ns = 0, rdma_ns = 0, notice_ns = 0, ack_ns = 0, blocks = 0, batches = 0;
     while (size) {
         size_t n = size < BATCH_BYTES ? (size_t)size : BATCH_BYTES;
@@ -311,7 +374,7 @@ static int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t s
                 done += rc;
             }
             account_stage(&file_ns, &previous);
-            if (write_batch(r, peer, n)) return -1;
+            if (write_batch(r, peer, n, file_bytes - size)) return -1;
             account_stage(&rdma_ns, &previous);
             if (sync_io(tcp, &notice, 4, 1)) return -1;
             account_stage(&notice_ns, &previous);
@@ -320,15 +383,7 @@ static int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t s
         } else {
             if (sync_io(tcp, &ack, 4, 0) || ack != notice) return -1;
             account_stage(&notice_ns, &previous);
-            size_t done = 0;
-            while (done < n) {
-                ssize_t rc = write(file, r->buf + done, n - done);
-                if (rc < 0 && errno == EINTR) continue;
-                if (rc <= 0) return -1;
-                done += rc;
-            }
-            account_stage(&file_ns, &previous);
-            /* 整批写入文件后才确认，收到确认后发送端才能覆盖这批槽位。 */
+            /* 数据已进入完整缓冲区的对应偏移，后续批次不会覆盖。 */
             if (sync_io(tcp, &notice, 4, 1)) return -1;
             account_stage(&ack_ns, &previous);
         }
@@ -336,12 +391,31 @@ static int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t s
         blocks += (n + WINDOW - 1) / WINDOW;
         ++batches;
     }
+    uint64_t receive_finished = transfer_now_ns();
+    uint64_t write_ns = 0;
+    int write_result = 0;
+    if (!sending) {
+        write_result = write_memory_file(ring, file, r->buf, file_bytes);
+        uint64_t finished_ns = transfer_now_ns();
+        write_ns = finished_ns - receive_finished;
+        /* 写入状态与逐批接收确认独立，失败时客户端不能报告整体成功。 */
+        uint32_t status = htonl(write_result ? 0 : 1);
+        int saved = errno;
+        if (sync_io(tcp, &status, sizeof(status), 1)) return -1;
+        if (write_result) { errno = saved; return -1; }
+        fprintf(stderr, "rdma-server: write_mode=io_uring memory_receive=%.6f s file_write=%.6f s"
+                " write_throughput=%.3f MiB/s"
+                " receive_and_write=%.6f s (no fsync)\n",
+                (receive_finished - receive_started) / 1e9, write_ns / 1e9,
+                write_ns ? file_bytes / 1048576.0 / (write_ns / 1e9) : 0.0,
+                (finished_ns - receive_started) / 1e9);
+    }
     /* 只有全部传输成功才输出速率，避免把计划大小当作已传输字节数。 */
     if (timed && clock_gettime(CLOCK_MONOTONIC_RAW, &finished) == 0) {
         double seconds = (double)(finished.tv_sec - started.tv_sec) +
                          (finished.tv_nsec - started.tv_nsec) / 1e9;
         if (seconds > 0)
-            fprintf(stderr, "fullsync: RDMA file transfer bytes=%" PRIu64
+            fprintf(stderr, "rdma: memory receive (file write excluded) bytes=%" PRIu64
                     " elapsed=%.6f s throughput=%.3f MiB/s (%.3f Gbit/s)\n",
                     file_bytes, seconds, file_bytes / seconds / 1048576.0,
                     file_bytes / seconds * 8.0 / 1e9);
@@ -355,8 +429,13 @@ static int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t s
     else
         fprintf(stderr, "fullsync: RDMA receiver stages blocks=%" PRIu64
                 " batches=%" PRIu64
-                " tcp_notice_wait=%.6f s file_write=%.6f s tcp_ack_send=%.6f s\n",
-                blocks, batches, notice_ns / 1e9, file_ns / 1e9, ack_ns / 1e9);
+                " tcp_notice_wait=%.6f s tcp_ack_send=%.6f s mode=full-memory\n",
+                blocks, batches, notice_ns / 1e9, ack_ns / 1e9);
+    if (sending) {
+        uint32_t status;
+        if (sync_io(tcp, &status, sizeof(status), 0)) return -1;
+        if (ntohl(status) != 1) { errno = EIO; return -1; }
+    }
     return 0;
 }
 
@@ -381,6 +460,8 @@ int main(int argc, char **argv)
     addr.sin_port = htons((uint16_t)port);
     int tcp = -1, listener = -1, file = -1, result = 1;
     struct sync_rdma *rdma = NULL;
+    struct io_uring ring;
+    int ring_ready = 0;
     uint64_t size = 0;
     uint32_t header[3];
     if (sending) {
@@ -408,23 +489,29 @@ int main(int argc, char **argv)
         if (ntohl(header[0]) != BENCH_MAGIC || !size || size > INT64_MAX) {
             errno = EINVAL; goto out;
         }
-        /* 临时接收文件立即解除目录引用，进程退出后自动释放。 */
+        if (size > SIZE_MAX) { errno = EOVERFLOW; goto out; }
         char path[] = "/tmp/kvs-rdma-bench-XXXXXX";
         file = mkstemp(path);
         if (file < 0) goto out;
         if (unlink(path)) goto out;
+        int rc = io_uring_queue_init(BATCH_WR, &ring, 0);
+        if (rc < 0) { errno = -rc; goto out; }
+        ring_ready = 1;
+        fprintf(stderr, "rdma-server: 完整内存接收，结束后通过 io_uring 写临时文件\n");
     }
-    rdma = sync_rdma_open(tcp);
+    rdma = sync_rdma_open(tcp, sending ? BATCH_BYTES : (size_t)size);
     if (!rdma) goto out;
     fprintf(stderr, "rdma-%s: 文件大小=%" PRIu64 " 字节\n", argv[1], size);
     fprintf(stderr, "rdma-%s: 单 QP，每批最多 %u 个 WR，每个槽位 %u 字节\n",
             argv[1], BATCH_WR, WINDOW);
-    if (sync_rdma_transfer(rdma, tcp, file, size, sending)) goto out;
+    if (sync_rdma_transfer(rdma, tcp, file, size, sending, ring_ready ? &ring : NULL)) goto out;
     fprintf(stderr, "rdma-%s: 传输完成\n", argv[1]);
     result = 0;
 out:
     if (result) fprintf(stderr, "rdma-%s: 失败（%s），请同时检查两端日志\n",
                         argv[1], strerror(errno));
+    /* 先关闭 io_uring，再释放其写请求引用的接收缓冲区。 */
+    if (ring_ready) io_uring_queue_exit(&ring);
     sync_rdma_close(rdma);
     if (file >= 0) close(file);
     if (tcp >= 0) close(tcp);

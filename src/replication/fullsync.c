@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <liburing.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -26,8 +27,11 @@
 #include <zlib.h>
 
 #define SYNC_MAGIC 0x4b565331U
-/* 文件接收完成与引擎加载完成使用不同消息，避免混淆计时边界。 */
-#define SYNC_FILE_RECEIVED 0x4b564631U
+/* 接收就绪、内存接收完成和引擎加载完成分别确认。 */
+#define SYNC_RECEIVE_READY 0x4b565232U
+#define SYNC_MEMORY_RECEIVED 0x4b564433U
+#define RECEIVE_BYTES (1024U * 1024U)
+#define BATCH_WR 8U
 #define SENDFILE_MODE 1U
 #define RDMA_MODE 2U
 #define SYNC_TIMEOUT 30000
@@ -136,6 +140,8 @@ static int file_crc(int fd, uint32_t *crc)
 
 static int send_file(int tcp, int file, uint64_t size)
 {
+    /* 内存及文件写入队列准备完成后再开始网络传输计时。 */
+    if (token(tcp, SYNC_RECEIVE_READY, 0)) return -1;
     const uint64_t file_bytes = size;
     struct timespec started, finished;
     int timed = clock_gettime(CLOCK_MONOTONIC_RAW, &started) == 0;
@@ -149,37 +155,118 @@ static int send_file(int tcp, int file, uint64_t size)
             wait_socket(tcp, POLLOUT, deadline) == 0) continue;
         return -1;
     }
-    /* sendfile 返回不代表远端已写完，必须等到文件接收确认后停止计时。 */
-    if (token(tcp, SYNC_FILE_RECEIVED, 0)) return -1;
+    /* sendfile 返回不代表远端已收齐，内存接收确认才是测速终点。 */
+    if (token(tcp, SYNC_MEMORY_RECEIVED, 0)) return -1;
     if (timed && clock_gettime(CLOCK_MONOTONIC_RAW, &finished) == 0) {
         double seconds = (double)(finished.tv_sec - started.tv_sec) +
                          (finished.tv_nsec - started.tv_nsec) / 1e9;
         if (seconds > 0)
-            fprintf(stderr, "fullsync: sendfile file transfer bytes=%" PRIu64
-                    " elapsed=%.6f s throughput=%.3f MiB/s (%.3f Gbit/s)\n",
-                    file_bytes, seconds, file_bytes / seconds / 1048576.0,
+            fprintf(stderr, "fullsync: sendfile bytes=%" PRIu64
+                    " throughput=%.3f MiB/s (%.3f Gbit/s)\n",
+                    file_bytes, file_bytes / seconds / 1048576.0,
                     file_bytes / seconds * 8.0 / 1e9);
+    }
+    /* 文件写入结果独立于内存接收确认，失败时不进入加载完成握手。 */
+    uint32_t status;
+    if (sync_io(tcp, &status, sizeof(status), 0)) return -1;
+    if (ntohl(status) != 1) { errno = EIO; return -1; }
+    return 0;
+}
+
+/* 每轮最多八个带文件偏移的写请求；短写继续补齐，出错也收齐已提交请求。 */
+static int write_memory_file(struct io_uring *ring, int file, unsigned char *buffer, uint64_t size)
+{
+    uint64_t position = 0;
+    while (position < size) {
+        uint64_t offsets[BATCH_WR];
+        unsigned lengths[BATCH_WR] = {0};
+        for (unsigned i = 0; i < BATCH_WR && position < size; ++i) {
+            offsets[i] = position;
+            lengths[i] = size - position < RECEIVE_BYTES ? (unsigned)(size - position) : RECEIVE_BYTES;
+            position += lengths[i];
+        }
+        for (;;) {
+            unsigned queued = 0, submitted = 0;
+            int error = 0;
+            for (unsigned i = 0; i < BATCH_WR; ++i) {
+                if (!lengths[i]) continue;
+                struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+                if (!sqe) { errno = EIO; return -1; }
+                io_uring_prep_write(sqe, file, buffer + offsets[i], lengths[i], offsets[i]);
+                sqe->user_data = i;
+                ++queued;
+            }
+            if (!queued) break;
+            while (submitted < queued) {
+                int rc = io_uring_submit(ring);
+                if (rc == -EINTR) continue;
+                if (rc <= 0) { error = rc < 0 ? -rc : EIO; break; }
+                submitted += (unsigned)rc;
+            }
+            for (unsigned j = 0; j < submitted; ++j) {
+                struct io_uring_cqe *cqe;
+                int rc;
+                do { rc = io_uring_wait_cqe(ring, &cqe); } while (rc == -EINTR);
+                if (rc < 0) { errno = -rc; return -1; }
+                unsigned i = cqe->user_data;
+                if (i >= BATCH_WR || cqe->res <= 0 || (unsigned)cqe->res > lengths[i]) {
+                    if (!error) error = cqe->res < 0 ? -cqe->res : EIO;
+                } else {
+                    offsets[i] += cqe->res;
+                    lengths[i] -= cqe->res;
+                }
+                io_uring_cqe_seen(ring, cqe);
+            }
+            if (error) { errno = error; return -1; }
+        }
     }
     return 0;
 }
 
 static int receive_file(int tcp, int file, uint64_t size)
 {
-    char buf[65536];
-    while (size) {
-        size_t n = size < sizeof(buf) ? (size_t)size : sizeof(buf);
-        if (sync_io(tcp, buf, n, 0)) return -1;
-        size_t done = 0;
-        while (done < n) {
-            ssize_t rc = write(file, buf + done, n - done);
-            if (rc < 0 && errno == EINTR) continue;
-            if (rc <= 0) return -1;
-            done += rc;
+    if (size > SIZE_MAX || size > INT64_MAX) { errno = EOVERFLOW; return -1; }
+    unsigned char *buffer = malloc(size ? (size_t)size : 1);
+    if (!buffer) return -1;
+    struct io_uring ring;
+    int rc = io_uring_queue_init(BATCH_WR, &ring, 0);
+    if (rc < 0) { free(buffer); errno = -rc; return -1; }
+    int result = -1;
+    uint64_t received = 0;
+    if (token(tcp, SYNC_RECEIVE_READY, 1)) goto out;
+    int64_t deadline = milliseconds() + SYNC_TIMEOUT;
+    while (received < size) {
+        size_t capacity = size - received < RECEIVE_BYTES ?
+                          (size_t)(size - received) : RECEIVE_BYTES;
+        /* 后台线程直接接收，按实际长度推进，不等待一兆字节缓冲区填满。 */
+        ssize_t n = syscall(SYS_recvfrom, tcp, buffer + received, capacity,
+                            MSG_DONTWAIT, NULL, NULL);
+        if (n > 0) {
+            received += (uint64_t)n;
+            deadline = milliseconds() + SYNC_TIMEOUT;
+            continue;
         }
-        size -= n;
+        if (!n) { errno = ECONNRESET; goto out; }
+        if (errno == EINTR) continue;
+        if ((errno == EAGAIN || errno == EWOULDBLOCK) &&
+            wait_socket(tcp, POLLIN, deadline) == 0) continue;
+        goto out;
     }
-    /* 仅确认接收及 write 完成，后续 fsync、校验和引擎加载不计入传输耗时。 */
-    return token(tcp, SYNC_FILE_RECEIVED, 1);
+    if (token(tcp, SYNC_MEMORY_RECEIVED, 1)) goto out;
+    rc = write_memory_file(&ring, file, buffer, size);
+    int write_error = errno;
+    uint32_t status = htonl(rc ? 0 : 1);
+    if (sync_io(tcp, &status, sizeof(status), 1)) goto out;
+    if (rc) { errno = write_error; goto out; }
+    result = 0;
+out:
+    ;
+    int saved = errno;
+    /* 写请求引用完整接收内存，先关闭队列，再释放缓冲区。 */
+    io_uring_queue_exit(&ring);
+    free(buffer);
+    errno = saved;
+    return result;
 }
 
 struct transfer {
@@ -265,7 +352,8 @@ int kvs_sync_master(int fd)
     while (!atomic_load(&transfer->done)) kvs_sync_pause(10);
     pthread_join(worker, NULL);
     success = transfer->result == 0;
-    fprintf(stderr, "fullsync: fd=%d transport=%s %s\n", fd,
+    if (!success)
+        fprintf(stderr, "fullsync: fd=%d transport=%s %s\n", fd,
             mode == RDMA_MODE ? "rdma-write" : "sendfile",
             transfer->result ? "failed" : "loaded and acknowledged");
     free(transfer);
@@ -302,7 +390,7 @@ static void *slave_receive(void *arg)
         socklen_t len = sizeof(error);
         if (getsockopt(t->tcp, SOL_SOCKET, SO_ERROR, &error, &len) || error) goto out;
     }
-    /* 服务线程根据 TCP 本地地址选择 RDMA 设备，在发送身份消息前注册接收窗口。 */
+    /* 先按 TCP 本地地址选择 RDMA 设备，收到文件大小后再注册完整接收内存。 */
     if (use_rdma && !(rdma = sync_rdma_open(t->tcp))) goto out;
     char identity[] = KVS_SYNC_ID;
     if (sync_io(t->tcp, identity, 8, 1) || token(t->tcp, SYNC_MAGIC, 0)) goto out;
@@ -348,6 +436,7 @@ out:
     if (t.tcp >= 0) close(t.tcp);
     close(t.file);
     unlink(path);
-    fprintf(stderr, "fullsync: slave %s\n", result ? "failed (not serving clients)" : "loaded and acknowledged");
+    if (result)
+        fprintf(stderr, "fullsync: slave %s\n", result ? "failed (not serving clients)" : "loaded and acknowledged");
     return result;
 }

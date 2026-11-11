@@ -26,10 +26,10 @@ mem_test: mem_test.c insert_data
 
 # 测速程序独立编译，输出到当前 test 目录。
 rdma_bench: rdma_bench.c
-	$(CC) $(CFLAGS) -g $< -o $@ -libverbs
+	$(CC) $(CFLAGS) -g $< -o $@ -libverbs -luring
 
 sendfile_bench: sendfile_bench.c
-	$(CC) $(CFLAGS) -g $< -o $@
+	$(CC) $(CFLAGS) -g $< -o $@ -luring
 
 clean:
 	rm -f $(TARGETS)
