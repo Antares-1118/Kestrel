@@ -2,6 +2,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,9 +13,12 @@
 
 #include <infiniband/verbs.h>
 #define WINDOW (1024U * 1024U)
+#define BATCH_WR 8U
+#define BATCH_BYTES (WINDOW * BATCH_WR)
 struct sync_rdma {
     struct ibv_context *ctx;
     struct ibv_pd *pd;
+    struct ibv_comp_channel *channel;
     struct ibv_cq *cq;
     struct ibv_qp *qp;
     struct ibv_mr *mr;
@@ -29,6 +34,7 @@ void sync_rdma_close(struct sync_rdma *r)
     if (r->qp) ibv_destroy_qp(r->qp);
     if (r->mr) ibv_dereg_mr(r->mr);
     if (r->cq) ibv_destroy_cq(r->cq);
+    if (r->channel) ibv_destroy_comp_channel(r->channel);
     if (r->pd) ibv_dealloc_pd(r->pd);
     if (r->ctx) ibv_close_device(r->ctx);
     free(r->buf);
@@ -91,14 +97,18 @@ struct sync_rdma *sync_rdma_open(int tcp)
     struct sync_rdma *r = calloc(1, sizeof(*r));
     if (!r || select_device(r, tcp)) goto fail;
     r->pd = ibv_alloc_pd(r->ctx);
-    r->cq = ibv_create_cq(r->ctx, 8, NULL, NULL, 0);
-    if (!r->pd || !r->cq || posix_memalign((void **)&r->buf, 4096, WINDOW)) goto fail;
-    r->mr = ibv_reg_mr(r->pd, r->buf, WINDOW,
+    r->channel = ibv_create_comp_channel(r->ctx);
+    if (!r->channel) goto fail;
+    int flags = fcntl(r->channel->fd, F_GETFL);
+    if (flags < 0 || fcntl(r->channel->fd, F_SETFL, flags | O_NONBLOCK)) goto fail;
+    r->cq = ibv_create_cq(r->ctx, BATCH_WR * 2, NULL, r->channel, 0);
+    if (!r->pd || !r->cq || posix_memalign((void **)&r->buf, 4096, BATCH_BYTES)) goto fail;
+    r->mr = ibv_reg_mr(r->pd, r->buf, BATCH_BYTES,
                        IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     if (!r->mr) goto fail;
     struct ibv_qp_init_attr init = {
         .send_cq = r->cq, .recv_cq = r->cq, .qp_type = IBV_QPT_RC,
-        .cap = {.max_send_wr = 4, .max_recv_wr = 4,
+        .cap = {.max_send_wr = BATCH_WR, .max_recv_wr = 4,
                 .max_send_sge = 1, .max_recv_sge = 1}
     };
     r->qp = ibv_create_qp(r->pd, &init);
@@ -148,38 +158,117 @@ static int connect_qp(struct sync_rdma *r, int fd, uint32_t peer[10])
     return sync_io(fd, &ready, 4, 1) || sync_io(fd, &ack, 4, 0) || ack != ready ? -1 : 0;
 }
 
-static int write_window(struct sync_rdma *r, uint32_t peer[10], size_t n)
+/* 通知可能在 CQ 已被取空后到达，因此允许没有对应完成项的事件。 */
+static int consume_cq_events(struct sync_rdma *r)
 {
-    struct ibv_sge sg = {.addr = (uintptr_t)r->buf, .length = n, .lkey = r->mr->lkey};
-    struct ibv_send_wr wr = {.wr_id = 1, .sg_list = &sg, .num_sge = 1,
-        .opcode = IBV_WR_RDMA_WRITE, .send_flags = IBV_SEND_SIGNALED}, *bad;
-    wr.wr.rdma.remote_addr = ((uint64_t)ntohl(peer[2]) << 32) | ntohl(peer[3]);
-    wr.wr.rdma.rkey = ntohl(peer[1]);
-    if (ibv_post_send(r->qp, &wr, &bad)) return -1;
-    struct timespec start, now, pause = {.tv_nsec = 1000000};
-    clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
-        struct ibv_wc wc;
-        int rc = ibv_poll_cq(r->cq, 1, &wc);
-        if (rc < 0) return -1;
-        if (rc) return wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 ? 0 : -1;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if (now.tv_sec - start.tv_sec >= 30) return -1;
-        nanosleep(&pause, NULL);
+        struct ibv_cq *cq;
+        void *context;
+        if (ibv_get_cq_event(r->channel, &cq, &context)) {
+            if (errno == EINTR) continue;
+            return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+        }
+        ibv_ack_cq_events(cq, 1);
+        if (cq != r->cq) return -1;
     }
+}
+
+static int write_batch(struct sync_rdma *r, uint32_t peer[10], size_t n)
+{
+    struct ibv_sge sg[BATCH_WR] = {0};
+    struct ibv_send_wr wr[BATCH_WR] = {0}, *bad;
+    unsigned count = (n + WINDOW - 1) / WINDOW;
+    uint64_t remote = ((uint64_t)ntohl(peer[2]) << 32) | ntohl(peer[3]);
+    /* 每个请求使用独立槽位，通过链表一次提交整批 WR。 */
+    for (unsigned i = 0; i < count; ++i) {
+        size_t offset = (size_t)i * WINDOW;
+        sg[i] = (struct ibv_sge){.addr = (uintptr_t)(r->buf + offset),
+            .length = n - offset < WINDOW ? n - offset : WINDOW, .lkey = r->mr->lkey};
+        wr[i] = (struct ibv_send_wr){.wr_id = i + 1, .sg_list = &sg[i],
+            .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE, .send_flags = IBV_SEND_SIGNALED,
+            .next = i + 1 < count ? &wr[i + 1] : NULL};
+        wr[i].wr.rdma.remote_addr = remote + offset;
+        wr[i].wr.rdma.rkey = ntohl(peer[1]);
+    }
+    int posted = ibv_post_send(r->qp, wr, &bad);
+    if (posted) { errno = posted; return -1; }
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int armed = 0;
+    unsigned completed = 0;
+    unsigned seen = 0;
+    for (;;) {
+        struct ibv_wc wc[BATCH_WR];
+        int rc = ibv_poll_cq(r->cq, BATCH_WR, wc);
+        if (rc < 0) return -1;
+        /* 一次最多收割整批 CQE，逐项校验，不能收到首个完成就复用缓冲区。 */
+        for (int i = 0; i < rc; ++i) {
+            if (wc[i].status != IBV_WC_SUCCESS || wc[i].opcode != IBV_WC_RDMA_WRITE ||
+                wc[i].wr_id < 1 || wc[i].wr_id > count) { errno = EIO; return -1; }
+            if (wc[i].qp_num != r->qp->qp_num) { errno = EIO; return -1; }
+            unsigned bit = 1U << (wc[i].wr_id - 1);
+            if (seen & bit) { errno = EIO; return -1; }
+            seen |= bit;
+            ++completed;
+        }
+        if (completed == count) {
+            if (consume_cq_events(r)) return -1;
+            return 0;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t elapsed = (int64_t)(now.tv_sec - start.tv_sec) * 1000000000LL +
+                          now.tv_nsec - start.tv_nsec;
+        if (elapsed >= 30000000000LL) { errno = ETIMEDOUT; return -1; }
+        /* 先主动轮询 50 微秒，之后等待完成事件，不再定时休眠。 */
+        if (rc || elapsed < 50000) continue;
+        if (!armed) {
+            if (ibv_req_notify_cq(r->cq, 0)) return -1;
+            armed = 1;
+            /* 订阅后重新检查 CQ，避免完成发生在检查与订阅之间而漏唤醒。 */
+            continue;
+        }
+        struct pollfd p = {.fd = r->channel->fd, .events = POLLIN};
+        int timeout = (int)((30000000000LL - elapsed + 999999) / 1000000);
+        rc = poll(&p, 1, timeout);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (!rc) { errno = ETIMEDOUT; return -1; }
+        if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+        if (consume_cq_events(r)) return -1;
+        armed = 0;
+    }
+}
+
+static uint64_t transfer_now_ns(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &t)) return 0;
+    return (uint64_t)t.tv_sec * 1000000000ULL + t.tv_nsec;
+}
+
+/* 每个阶段只累计耗时，不在逐块传输路径打印日志。 */
+static void account_stage(uint64_t *total, uint64_t *previous)
+{
+    uint64_t now = transfer_now_ns();
+    if (*previous && now >= *previous) *total += now - *previous;
+    *previous = now;
 }
 
 int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t size, int sending)
 {
     uint32_t peer[10];
     if (connect_qp(r, tcp, peer)) return -1;
-    /* 仅主节点计时，包含文件读写和逐块确认，不包含建连与加载。 */
+    /* 仅发送端计时，包含文件读写和逐批确认，不包含建连与加载。 */
     const uint64_t file_bytes = size;
     struct timespec started, finished;
     int timed = sending && clock_gettime(CLOCK_MONOTONIC_RAW, &started) == 0;
+    uint64_t file_ns = 0, rdma_ns = 0, notice_ns = 0, ack_ns = 0, blocks = 0, batches = 0;
     while (size) {
-        size_t n = size < WINDOW ? (size_t)size : WINDOW;
+        size_t n = size < BATCH_BYTES ? (size_t)size : BATCH_BYTES;
         uint32_t notice = htonl(n), ack;
+        uint64_t previous = transfer_now_ns();
         if (sending) {
             size_t done = 0;
             while (done < n) {
@@ -188,10 +277,16 @@ int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t size, in
                 if (rc <= 0) return -1;
                 done += rc;
             }
-            if (write_window(r, peer, n) || sync_io(tcp, &notice, 4, 1) ||
-                sync_io(tcp, &ack, 4, 0) || ack != notice) return -1;
+            account_stage(&file_ns, &previous);
+            if (write_batch(r, peer, n)) return -1;
+            account_stage(&rdma_ns, &previous);
+            if (sync_io(tcp, &notice, 4, 1)) return -1;
+            account_stage(&notice_ns, &previous);
+            if (sync_io(tcp, &ack, 4, 0) || ack != notice) return -1;
+            account_stage(&ack_ns, &previous);
         } else {
             if (sync_io(tcp, &ack, 4, 0) || ack != notice) return -1;
+            account_stage(&notice_ns, &previous);
             size_t done = 0;
             while (done < n) {
                 ssize_t rc = write(file, r->buf + done, n - done);
@@ -199,10 +294,14 @@ int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t size, in
                 if (rc <= 0) return -1;
                 done += rc;
             }
-            /* 接收窗口写入文件后才确认，发送端收到确认后才能覆盖该窗口。 */
+            account_stage(&file_ns, &previous);
+            /* 整批写入文件后才确认，收到确认后发送端才能覆盖这批槽位。 */
             if (sync_io(tcp, &notice, 4, 1)) return -1;
+            account_stage(&ack_ns, &previous);
         }
         size -= n;
+        blocks += (n + WINDOW - 1) / WINDOW;
+        ++batches;
     }
     /* 只有全部传输成功才输出速率，避免把计划大小当作已传输字节数。 */
     if (timed && clock_gettime(CLOCK_MONOTONIC_RAW, &finished) == 0) {
@@ -214,5 +313,16 @@ int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t size, in
                     file_bytes, seconds, file_bytes / seconds / 1048576.0,
                     file_bytes / seconds * 8.0 / 1e9);
     }
+    if (sending)
+        fprintf(stderr, "fullsync: RDMA sender stages blocks=%" PRIu64
+                " batches=%" PRIu64
+                " file_read=%.6f s rdma_write_wait=%.6f s"
+                " tcp_notice_send=%.6f s tcp_ack_wait=%.6f s\n",
+                blocks, batches, file_ns / 1e9, rdma_ns / 1e9, notice_ns / 1e9, ack_ns / 1e9);
+    else
+        fprintf(stderr, "fullsync: RDMA receiver stages blocks=%" PRIu64
+                " batches=%" PRIu64
+                " tcp_notice_wait=%.6f s file_write=%.6f s tcp_ack_send=%.6f s\n",
+                blocks, batches, notice_ns / 1e9, file_ns / 1e9, ack_ns / 1e9);
     return 0;
 }

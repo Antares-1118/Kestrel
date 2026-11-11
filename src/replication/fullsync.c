@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
@@ -25,18 +26,20 @@
 #include <zlib.h>
 
 #define SYNC_MAGIC 0x4b565331U
+/* 文件接收完成与引擎加载完成使用不同消息，避免混淆计时边界。 */
+#define SYNC_FILE_RECEIVED 0x4b564631U
 #define SENDFILE_MODE 1U
 #define RDMA_MODE 2U
 #define SYNC_TIMEOUT 30000
 /* 固定线协议布局：整数使用网络字节序，不传递指针或本机长度类型。 */
 struct sync_request {
-    uint32_t magic, version, mode, reserved;
+    uint32_t magic, mode, reserved;
     char engine[16], check[8];
 };
 struct sync_file {
     uint32_t magic, size_hi, size_lo, crc, incremental;
 };
-_Static_assert(sizeof(struct sync_request) == 40, "request wire layout");
+_Static_assert(sizeof(struct sync_request) == 36, "request wire layout");
 _Static_assert(sizeof(struct sync_file) == 20, "file wire layout");
 
 static int64_t milliseconds(void)
@@ -133,6 +136,9 @@ static int file_crc(int fd, uint32_t *crc)
 
 static int send_file(int tcp, int file, uint64_t size)
 {
+    const uint64_t file_bytes = size;
+    struct timespec started, finished;
+    int timed = clock_gettime(CLOCK_MONOTONIC_RAW, &started) == 0;
     off_t offset = 0;
     int64_t deadline = milliseconds() + SYNC_TIMEOUT;
     while (size) {
@@ -142,6 +148,17 @@ static int send_file(int tcp, int file, uint64_t size)
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
             wait_socket(tcp, POLLOUT, deadline) == 0) continue;
         return -1;
+    }
+    /* sendfile 返回不代表远端已写完，必须等到文件接收确认后停止计时。 */
+    if (token(tcp, SYNC_FILE_RECEIVED, 0)) return -1;
+    if (timed && clock_gettime(CLOCK_MONOTONIC_RAW, &finished) == 0) {
+        double seconds = (double)(finished.tv_sec - started.tv_sec) +
+                         (finished.tv_nsec - started.tv_nsec) / 1e9;
+        if (seconds > 0)
+            fprintf(stderr, "fullsync: sendfile file transfer bytes=%" PRIu64
+                    " elapsed=%.6f s throughput=%.3f MiB/s (%.3f Gbit/s)\n",
+                    file_bytes, seconds, file_bytes / seconds / 1048576.0,
+                    file_bytes / seconds * 8.0 / 1e9);
     }
     return 0;
 }
@@ -161,7 +178,8 @@ static int receive_file(int tcp, int file, uint64_t size)
         }
         size -= n;
     }
-    return 0;
+    /* 仅确认接收及 write 完成，后续 fsync、校验和引擎加载不计入传输耗时。 */
+    return token(tcp, SYNC_FILE_RECEIVED, 1);
 }
 
 struct transfer {
@@ -208,7 +226,7 @@ int kvs_sync_master(int fd)
     busy = 1;
     if (token(fd, SYNC_MAGIC, 1) || sync_io(fd, &req, sizeof(req), 0)) goto out;
     uint32_t mode = ntohl(req.mode);
-    if (ntohl(req.magic) != SYNC_MAGIC || ntohl(req.version) != 3 || req.reserved ||
+    if (ntohl(req.magic) != SYNC_MAGIC || req.reserved ||
         (mode != SENDFILE_MODE && mode != RDMA_MODE) ||
         memcmp(req.engine, g_config.ENGINE, sizeof(req.engine)) ||
         memcmp(req.check, g_config.CHECK_MODE, sizeof(req.check))) goto out;
@@ -288,7 +306,7 @@ static void *slave_receive(void *arg)
     if (use_rdma && !(rdma = sync_rdma_open(t->tcp))) goto out;
     char identity[] = KVS_SYNC_ID;
     if (sync_io(t->tcp, identity, 8, 1) || token(t->tcp, SYNC_MAGIC, 0)) goto out;
-    struct sync_request req = {.magic = htonl(SYNC_MAGIC), .version = htonl(3),
+    struct sync_request req = {.magic = htonl(SYNC_MAGIC),
                                .mode = htonl(use_rdma ? RDMA_MODE : SENDFILE_MODE)};
     memcpy(req.engine, g_config.ENGINE, sizeof(req.engine));
     memcpy(req.check, g_config.CHECK_MODE, sizeof(req.check));
