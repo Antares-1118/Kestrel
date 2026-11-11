@@ -88,7 +88,6 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
             snprintf(config->role, sizeof(config->role), "%s", value);
         if(strcmp(key, "master_host") == 0)
             snprintf(config->master_host, sizeof(config->master_host), "%s", value);
-        if(strcmp(key, "master_port") == 0) config->master_port = atoi(value);
         if(strcmp(key, "sync_transport") == 0)
             snprintf(config->sync_transport, sizeof(config->sync_transport), "%s", value);
         if(strcmp(key, "replication_mode") == 0)
@@ -111,7 +110,6 @@ void config_init(AppConfig *config){
     strcpy(config->CHECK_MODE, "single");
     strcpy(config->role, "master");
     strcpy(config->master_host, "127.0.0.1");
-    config->master_port = 2000;
     strcpy(config->sync_transport, "sendfile");
     strcpy(config->replication_mode, "network");
 }

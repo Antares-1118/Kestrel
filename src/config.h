@@ -11,7 +11,6 @@ typedef struct{
     char CHECK_MODE[8];
     char role[16];
     char master_host[64];
-    int master_port;
     char sync_transport[16];
     char replication_mode[16];
     

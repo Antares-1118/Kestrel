@@ -115,7 +115,7 @@ int kvs_sync_config_check(void)
     if ((strcmp(g_config.role, "master") && strcmp(g_config.role, "slave")) ||
         (strcmp(g_config.replication_mode, "network") && strcmp(g_config.replication_mode, "ebpf")) ||
         (strcmp(g_config.sync_transport, "sendfile") && strcmp(g_config.sync_transport, "rdma")) ||
-        g_config.master_port < 1 || g_config.master_port > 65535 ||
+        g_config.port < 1 || g_config.port > 65535 ||
         inet_pton(AF_INET, g_config.master_host, &addr.sin_addr) != 1) {
         fprintf(stderr, "fullsync: invalid role/transport/replication mode/IPv4 address/port\n");
         return -1;
@@ -382,7 +382,7 @@ static void *slave_receive(void *arg)
     t->result = -1;
     t->tcp = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (t->tcp < 0) goto out;
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(g_config.master_port)};
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(g_config.port)};
     inet_pton(AF_INET, g_config.master_host, &addr.sin_addr);
     if (connect(t->tcp, (struct sockaddr *)&addr, sizeof(addr))) {
         if (errno != EINPROGRESS || wait_socket(t->tcp, POLLOUT, milliseconds() + SYNC_TIMEOUT)) goto out;
