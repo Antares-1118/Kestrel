@@ -10,7 +10,9 @@
 typedef enum {
     MODE_KVSTORE,
     MODE_REDIS_SAVE,
-    MODE_REDIS_BGSAVE
+    MODE_REDIS_BGSAVE,
+    MODE_ECHO,
+    MODE_INSERT
 } save_mode_t;
 
 typedef struct {
@@ -157,6 +159,10 @@ static int parse_mode(const char *text, save_mode_t *mode)
         *mode = MODE_REDIS_SAVE;
     else if (strcmp(text, "redis-bgsave") == 0)
         *mode = MODE_REDIS_BGSAVE;
+    else if (strcmp(text, "echo") == 0)
+        *mode = MODE_ECHO;
+    else if (strcmp(text, "insert") == 0)
+        *mode = MODE_INSERT;
     else
         return -1;
     return 0;
@@ -254,10 +260,10 @@ int main(int argc, char *argv[])
         argument_base = 2;
     if (argc < argument_base + 3 || argc > argument_base + 4 ||
         (mode != MODE_KVSTORE && argc != argument_base + 3)) {
-        fprintf(stderr, "usage: %s [kvstore|redis-save|redis-bgsave] "
+        fprintf(stderr, "usage: %s [kvstore|redis-save|redis-bgsave|echo|insert] "
                         "<server-ip> <server-port> <record-count> "
                         "[status-file]\n", argv[0]);
-        fprintf(stderr, "record-count: 1000000, 100000, 10000 or 1000\n");
+        fprintf(stderr, "record-count: 1000000, 100000, 10000 or 1000; echo accepts any positive count\n");
         return -1;
     }
     server_ip = argv[argument_base];
@@ -271,7 +277,7 @@ int main(int argc, char *argv[])
         return -1;
     }
     if (parse_uint64(argv[argument_base + 2], &record_count) != 0 ||
-        !valid_record_count(record_count)) {
+        (mode == MODE_ECHO ? record_count == 0 : !valid_record_count(record_count))) {
         fprintf(stderr, "invalid record count: %s\n", argv[argument_base + 2]);
         return -1;
     }
@@ -283,7 +289,31 @@ int main(int argc, char *argv[])
     if (connfd < 0)
         goto out_mem;
 
-    /* 从第一条插入前开始计时，直到确认全量保存完成。 */
+    /* ECHO 使用原有解析和编码流程，逐条发送并验证回复，不触发保存。 */
+    if (mode == MODE_ECHO) {
+        uint64_t begin = monotonic_ns();
+        if (!begin) goto out_socket;
+        for (uint64_t i = 0; i < record_count; ++i) {
+            char *payload = NULL;
+            if (resp_bulk_command(connfd, &recv_buffer, "ECHO hello", &payload) != 0)
+                goto out_socket;
+            int matched = strcmp(payload, "hello") == 0;
+            mem_free(payload);
+            if (!matched) {
+                fprintf(stderr, "invalid ECHO response at request %" PRIu64 "\n", i + 1);
+                goto out_socket;
+            }
+        }
+        uint64_t end = monotonic_ns();
+        if (!end || end < begin) goto out_socket;
+        double seconds = (end - begin) / 1e9;
+        printf("requests=%" PRIu64 ", echo_time=%.6f s, qps=%.3f\n",
+               record_count, seconds, seconds > 0 ? record_count / seconds : 0.0);
+        ret = 0;
+        goto out_socket;
+    }
+
+    /* 从第一条插入前开始计时，insert 模式在最后一条回复后结束。 */
     uint64_t insert_started_ns = monotonic_ns();
     if (!insert_started_ns) goto out_socket;
     for (uint64_t value = 1; value <= record_count; value++) {
@@ -295,6 +325,17 @@ int main(int argc, char *argv[])
             fprintf(stderr, "insert stopped at value %" PRIu64 "\n", value);
             goto out_socket;
         }
+    }
+
+    if (mode == MODE_INSERT) {
+        /* 仅插入模式不发送保存命令，也不访问或删除状态文件。 */
+        uint64_t end = monotonic_ns();
+        if (!end || end < insert_started_ns) goto out_socket;
+        double seconds = (end - insert_started_ns) / 1e9;
+        printf("requests=%" PRIu64 ", insert_time=%.6f s, qps=%.3f\n",
+               record_count, seconds, seconds > 0 ? record_count / seconds : 0.0);
+        ret = 0;
+        goto out_socket;
     }
 
     if (mode == MODE_KVSTORE) {
