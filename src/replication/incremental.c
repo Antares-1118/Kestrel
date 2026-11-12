@@ -215,12 +215,16 @@ int kvs_repl_ready(struct repl_session *s)
     if (!s || s->stream.failed) return -1;
     if (s->ipc >= 0) {
         if (ipc_request(s->ipc, REPL_READY, &s->cookie, s->stream.fd)) return -1;
-        fprintf(stderr, "replication: fd=%d handed to eBPF forwarder\n", s->stream.fd);
+        /* 已禁用日志：
+fprintf(stderr, "replication: fd=%d handed to eBPF forwarder\n", s->stream.fd)
+*/ (void)0;
         close(s->stream.fd);
         s->stream.fd = -1;
     } else {
         if (nty_coroutine_create(&s->sender, network_forward, s)) return -1;
-        fprintf(stderr, "replication: fd=%d network forwarding started\n", s->stream.fd);
+        /* 已禁用日志：
+fprintf(stderr, "replication: fd=%d network forwarding started\n", s->stream.fd)
+*/ (void)0;
     }
     return 0;
 }

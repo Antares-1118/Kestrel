@@ -526,23 +526,35 @@ int main(){
     kvs_hash_set(&hash, "Student3", "h");
 
     char *value1 = kvs_hash_get(&hash, "Student1");
-    printf("Student1: %s\n", value1);
+    /* 已禁用日志：
+printf("Student1: %s\n", value1)
+*/ (void)0;
 
     int res = kvs_hash_mod(&hash, "Student1", "123");
-    printf("Student1: %s\n", value1);
+    /* 已禁用日志：
+printf("Student1: %s\n", value1)
+*/ (void)0;
 
 
     value1 = kvs_hash_get(&hash, "Student1");
-    printf("Student1: %s\n", value1);
+    /* 已禁用日志：
+printf("Student1: %s\n", value1)
+*/ (void)0;
 
     char *value3 = kvs_hash_get(&hash, "Student3");
-    printf("Student3: %s\n", value3);
+    /* 已禁用日志：
+printf("Student3: %s\n", value3)
+*/ (void)0;
 
     int ret = kvs_hash_delete(&hash, "Student1");
-    printf("delete Studen1 ret: %d\n", ret);
+    /* 已禁用日志：
+printf("delete Studen1 ret: %d\n", ret)
+*/ (void)0;
 
     ret = kvs_hash_exist(&hash, "Student1");
-    printf("Exist Studen1 ret: %d\n", ret);
+    /* 已禁用日志：
+printf("Exist Studen1 ret: %d\n", ret)
+*/ (void)0;
 
     kvs_hash_destroy(&hash);
     return 0;

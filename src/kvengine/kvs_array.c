@@ -548,12 +548,16 @@ int kvs_array_save(kvs_array_t *inst, const char *path){
 int kvs_array_load(kvs_array_t *inst, const char *path){
 
     if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0){
-        printf("rdb_load\n");
+        /* 已禁用日志：
+printf("rdb_load\n")
+*/ (void)0;
         return kvs_array_rdb_load(inst, path);
     }
 
     if(strcmp(g_config.PERSISTENCE_MODE, "AOF") == 0){
-        printf("aof_load\n");
+        /* 已禁用日志：
+printf("aof_load\n")
+*/ (void)0;
         return kvs_array_aof_load(inst, path);
     }
 

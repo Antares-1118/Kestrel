@@ -339,10 +339,14 @@ void rbtree_traversal(rbtree *T, rbtree_node *node) {
 	if (node != T->nil) {
 		rbtree_traversal(T, node->left);
 #if ENABLE_KEY_CHAR
-		printf("key:%s, value:%s\n", node->key,  (char *)node->value);
+		/* 已禁用日志：
+printf("key:%s, value:%s\n", node->key,  (char *)node->value)
+*/ (void)0;
 
 #else
-		printf("key:%d, color:%d\n", node->key, node->color);
+		/* 已禁用日志：
+printf("key:%d, color:%d\n", node->key, node->color)
+*/ (void)0;
 #endif		
 		rbtree_traversal(T, node->right);
 	}
@@ -383,7 +387,9 @@ int main() {
 	}
 
 	rbtree_traversal(T, T->root);
-	printf("----------------------------------------\n");
+	/* 已禁用日志：
+printf("----------------------------------------\n")
+*/ (void)0;
 
 	for (i = 0;i < 10;i ++) {
 
@@ -392,7 +398,9 @@ int main() {
 		mem_free(cur);
 
 		rbtree_traversal(T, T->root);
-		printf("----------------------------------------\n");
+		/* 已禁用日志：
+printf("----------------------------------------\n")
+*/ (void)0;
 	}
 
 #else
@@ -421,7 +429,9 @@ int main() {
 	}
 
 	rbtree_traversal(T, T->root);
-	printf("----------------------------------------\n");
+	/* 已禁用日志：
+printf("----------------------------------------\n")
+*/ (void)0;
 
 	for (i = 0;i < 20;i ++) {
 
@@ -430,7 +440,9 @@ int main() {
 		mem_free(cur);
 
 		rbtree_traversal(T, T->root);
-		printf("----------------------------------------\n");
+		/* 已禁用日志：
+printf("----------------------------------------\n")
+*/ (void)0;
 	}
 	
 #endif
