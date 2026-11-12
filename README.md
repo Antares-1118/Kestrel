@@ -110,20 +110,22 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ###### 测试方案
 将指定数量的记录插入服务后保存快照，QPS = 插入记录数 / 从开始插入到确认保存完成的总秒数。
 三种模式均使用客户端单调时钟计时，包含插入、保存请求及等待保存完成的时间，不包含建连。
-后台保存模式包含完成状态的轮询检测延迟；不再计算仅保存阶段的 QPS。
+后台保存模式包含完成状态的轮询检测延迟
 ```
 启动服务:
 ./kvstore
 
 运行测速程序，记录不同数据规模下插入加保存的整体 QPS:
-./test/save_qps [kvstore|redis-save|redis-bgsave] <ip> <port> <record-count>
+./test/save_qps [kvstore|redis-save|redis-bgsave|insert] <ip> <port> <record-count>
 
 # 不指定模式时默认使用 kvstore
 ./test/save_qps <ip> <port> <record-count>
 ./test/save_qps kvstore <ip> <port> <record-count> [status-file]
 ./test/save_qps redis-save <ip> <port> <record-count>
 ./test/save_qps redis-bgsave <ip> <port> <record-count>
+./test/save_qps insert <ip> <port> <record-count>
 ```
+
 ###### 测试结果
 
 |Data|kvstore|redis-save|redis-bgsave|
@@ -132,7 +134,7 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 |10w|26533|24448|23880|
 |1w|27103|24842|21435|
 |1k|25038|22164|10928|
-
+kvstore仅插入不保存情况的qps为**26800**
 
 <details>
 <summary>save数据量不同时,每次save操作各步骤平均占比：</summary>
@@ -235,6 +237,7 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 #### 5.主从同步测试
 
 当前实现的数据流、控制消息和完整时序见 [主从同步流程图](主从同步流程.md)。
+结构体字段、关联及生命周期见 [主从同步数据结构](主从同步数据结构.md)。
 
 ##### 5.1功能测试
 ###### 测试方案
