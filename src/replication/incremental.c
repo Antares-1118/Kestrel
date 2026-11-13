@@ -22,18 +22,17 @@ struct repl_session {
     int ipc, capturing;
     nty_coroutine *sender;
     int idle;
-    uint64_t cookie;
 };
 
 static struct repl_session *sessions;
-static int guard_fd = -1, upstream = -1;
+static int upstream = -1;
 
 /* 独立进程在此挂载 uprobe；禁止内联和优化删除，参数在探针触发时有效。 */
 __attribute__((noinline, noipa, used, externally_visible))
-void kvs_repl_probe(uint64_t cookie, const void *data, unsigned len,
+void kvs_repl_probe(uint64_t kind, const void *data, unsigned len,
                     unsigned offset, unsigned total)
 {
-    __asm__ volatile("" : : "r"(cookie), "r"(data), "r"(len),
+    __asm__ volatile("" : : "r"(kind), "r"(data), "r"(len),
                      "r"(offset), "r"(total) : "memory");
 }
 
@@ -51,9 +50,9 @@ static int ipc_connect(void)
 }
 
 /* 通过本机套接字传递同步连接，转发进程取得自己的描述符引用。 */
-static int ipc_request(int fd, unsigned op, uint64_t *cookie, int tcp)
+static int ipc_request(int fd, unsigned op, int tcp)
 {
-    struct repl_ipc request = {REPL_IPC_MAGIC, op, *cookie}, reply;
+    struct repl_ipc request = {REPL_IPC_MAGIC, op}, reply;
     struct iovec iov = {.iov_base = &request, .iov_len = sizeof(request)};
     union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(int))]; } control;
     memset(&control, 0, sizeof(control));
@@ -78,29 +77,11 @@ static int ipc_request(int fd, unsigned op, uint64_t *cookie, int tcp)
     }
     if (sync_io(fd, &reply, sizeof(reply), 0) || reply.magic != REPL_IPC_MAGIC ||
         reply.op != op) return -1;
-    *cookie = reply.cookie;
-    return 0;
-}
-
-/* 收到同步请求后才连接转发程序，主节点启动不依赖转发程序。 */
-static int connect_forwarder(void)
-{
-    if (guard_fd >= 0) return 0;
-    guard_fd = ipc_connect();
-    uint64_t pid = getpid();
-    if (guard_fd < 0 || ipc_request(guard_fd, REPL_HELLO, &pid, -1)) {
-        fprintf(stderr, "replication: eBPF forwarder unavailable; rejecting slave sync\n");
-        if (guard_fd >= 0) close(guard_fd);
-        guard_fd = -1;
-        return -1;
-    }
     return 0;
 }
 
 void kvs_repl_cleanup(void)
 {
-    if (guard_fd >= 0) close(guard_fd);
-    guard_fd = -1;
     if (upstream >= 0) close(upstream);
     upstream = -1;
 }
@@ -109,18 +90,17 @@ struct repl_session *kvs_repl_prepare(int fd)
 {
     int count = 0;
     for (struct repl_session *s = sessions; s; s = s->next) ++count;
-    if (count >= REPL_MAX_SLAVES) return NULL;
+    if (count >= REPL_MAX_SLAVES) {
+        fprintf(stderr, "replication: only one slave session is supported\n");
+        return NULL;
+    }
     struct repl_session *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     repl_stream_init(&s->stream, fd);
     s->ipc = -1;
     if (!strcmp(g_config.replication_mode, "ebpf")) {
-        if (connect_forwarder()) {
-            free(s);
-            return NULL;
-        }
         s->ipc = ipc_connect();
-        if (s->ipc < 0 || ipc_request(s->ipc, REPL_REGISTER, &s->cookie, -1) || !s->cookie) {
+        if (s->ipc < 0 || ipc_request(s->ipc, REPL_REGISTER, fd)) {
             fprintf(stderr, "replication: eBPF registration failed; rejecting slave sync\n");
             if (s->ipc >= 0) close(s->ipc);
             free(s);
@@ -137,7 +117,7 @@ void kvs_repl_begin(struct repl_session *s)
     if (!s) return;
     /* 此处到 fork 之间不能让出协程，缓存与快照因此具有相同边界。 */
     s->capturing = 1;
-    if (s->ipc >= 0) kvs_repl_probe(s->cookie, NULL, 0, 0, 0);
+    if (s->ipc >= 0) kvs_repl_probe(REPL_BEGIN, NULL, 0, 0, 0);
 }
 
 void kvs_repl_abort(struct repl_session *s)
@@ -214,7 +194,7 @@ int kvs_repl_ready(struct repl_session *s)
 {
     if (!s || s->stream.failed) return -1;
     if (s->ipc >= 0) {
-        if (ipc_request(s->ipc, REPL_READY, &s->cookie, s->stream.fd)) return -1;
+        if (ipc_request(s->ipc, REPL_READY, s->stream.fd)) return -1;
         /* 已禁用日志：
 fprintf(stderr, "replication: fd=%d handed to eBPF forwarder\n", s->stream.fd)
 */ (void)0;
@@ -237,7 +217,7 @@ void kvs_repl_invalidate(void)
         if (s->sender) shutdown(s->stream.fd, SHUT_RDWR);
     }
     if (!strcmp(g_config.replication_mode, "ebpf"))
-        kvs_repl_probe(0, NULL, 0, 0, UINT32_MAX);
+        kvs_repl_probe(REPL_DATA, NULL, 0, 0, UINT32_MAX);
 }
 
 void kvs_repl_publish(const void *data, size_t len)
@@ -245,7 +225,7 @@ void kvs_repl_publish(const void *data, size_t len)
     if (!strcmp(g_config.replication_mode, "ebpf")) {
         for (size_t offset = 0; offset < len; offset += REPL_CHUNK) {
             unsigned n = len - offset < REPL_CHUNK ? len - offset : REPL_CHUNK;
-            kvs_repl_probe(0, (const char *)data + offset, n, offset, len);
+            kvs_repl_probe(REPL_DATA, (const char *)data + offset, n, offset, len);
         }
         return;
     }

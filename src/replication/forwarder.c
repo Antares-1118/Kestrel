@@ -4,8 +4,10 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <errno.h>
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <gelf.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -19,18 +21,18 @@
 #include <unistd.h>
 
 struct client {
-    int ipc, capturing, ready, guard;
+    int ipc, capturing, ready, registered;
     pid_t pid;
-    uint64_t cookie;
     struct repl_stream stream;
-};
+};//保存一个本机控制连接机器同步状态的结构体
 
-static struct client clients[REPL_MAX_SLAVES + 1];
+static struct client clients[REPL_MAX_SLAVES];
 static struct ring_buffer *ring;
-static int pid_map, lost_map;
-static pid_t owner;
+static int lost_map;
+static pid_t target_pid;
+static struct in_addr slave_ip;
 static uid_t allowed_uid;
-static uint64_t next_cookie, seen_lost;
+static uint64_t seen_lost;
 static char *assembly;
 static size_t assembled, total;
 static volatile sig_atomic_t stopping;
@@ -42,7 +44,7 @@ static void stop(int sig) { (void)sig; stopping = 1; }
 static void invalidate(void)
 {
     fprintf(stderr, "forwarder: capture/queue failure; full resync required\n");
-    for (size_t i = 0; i < REPL_MAX_SLAVES + 1; ++i)
+    for (size_t i = 0; i < REPL_MAX_SLAVES; ++i)
         if (clients[i].ipc >= 0 || clients[i].ready) clients[i].stream.failed = 1;
     free(assembly); assembly = NULL; assembled = total = 0;
 }
@@ -61,19 +63,20 @@ static int on_event(void *ctx, void *data, size_t size)
     (void)ctx;
     const struct repl_event *e = data;
     if (size != sizeof(*e)) { invalidate(); return 0; }
-    if (e->cookie) {
+    if (e->kind == REPL_BEGIN) {
         if (e->len || e->total || e->offset || assembly) { invalidate(); return 0; }
-        for (size_t i = 0; i < REPL_MAX_SLAVES + 1; ++i) {
+        for (size_t i = 0; i < REPL_MAX_SLAVES; ++i) {
             struct client *c = &clients[i];
-            if (c->ipc >= 0 && !c->guard && c->cookie == e->cookie) {
+            if (c->ipc >= 0 && c->registered) {
                 if (c->capturing) c->stream.failed = 1;
                 c->capturing = 1;
             }
         }
         return 0;
     }
+    if (e->kind != REPL_DATA) { invalidate(); return 0; }
     int active = 0;
-    for (size_t i = 0; i < REPL_MAX_SLAVES + 1; ++i)
+    for (size_t i = 0; i < REPL_MAX_SLAVES; ++i)
         if (clients[i].capturing) active = 1;
     if (!active) {
         free(assembly); assembly = NULL; assembled = total = 0;
@@ -95,7 +98,7 @@ static int on_event(void *ctx, void *data, size_t size)
     memcpy(assembly + assembled, e->data, e->len);
     assembled += e->len;
     if (assembled == total) {
-        for (size_t i = 0; i < REPL_MAX_SLAVES + 1; ++i) {
+        for (size_t i = 0; i < REPL_MAX_SLAVES; ++i) {
             struct client *c = &clients[i];
             if (c->capturing) (void)repl_enqueue(&c->stream, assembly, total);
         }
@@ -170,24 +173,22 @@ static int process_ipc(struct client *c)
     int ok = n == sizeof(request) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) &&
              request.magic == REPL_IPC_MAGIC && count <= 1;
     if (!ok) goto fail;
-    if (request.op == REPL_HELLO && !owner && !c->cookie && received < 0 &&
-        request.cookie == (uint64_t)c->pid) {
-        char proc[64];
-        struct stat st;
-        snprintf(proc, sizeof(proc), "/proc/%d/exe", c->pid);
-        if (stat(proc, &st) || st.st_ino != executable_stat.st_ino ||
-            st.st_dev != executable_stat.st_dev) goto fail;
-        unsigned key = 0, pid = c->pid;
-        if (bpf_map_update_elem(pid_map, &key, &pid, BPF_ANY)) goto fail;
-        owner = c->pid; c->guard = 1;
-    } else if (request.op == REPL_REGISTER && owner == c->pid && !c->guard &&
-               !c->cookie && received < 0) {
-        c->cookie = ++next_cookie;
-        /* 测试模式的探针不产生开始标记，直接允许全量完成后的连接交接。 */
+    if (c->pid != target_pid) goto fail;
+    if (request.op == REPL_REGISTER && !c->registered && received >= 0) {
+        struct sockaddr_in peer;
+        socklen_t peer_len = sizeof(peer);
+        if (getpeername(received, (struct sockaddr *)&peer, &peer_len) ||
+            peer.sin_family != AF_INET || peer.sin_addr.s_addr != slave_ip.s_addr) {
+            fprintf(stderr, "forwarder: sync peer does not match configured slave IP\n");
+            goto fail;
+        }
+        close(received);
+        received = -1;
+        /* 清空上一会话遗留事件，注册成功后主节点才会发出新的开始标记。 */
+        if (consume_events()) goto fail;
+        c->registered = 1;
         if (capture_only) c->capturing = 1;
-        request.cookie = c->cookie;
-    } else if (request.op == REPL_READY && owner == c->pid && c->cookie &&
-               request.cookie == c->cookie && received >= 0 && !c->ready) {
+    } else if (request.op == REPL_READY && c->registered && received >= 0 && !c->ready) {
         /* 先消费开始标记及缓存，再接管 TCP，不能越过仍在环形缓冲区中的事件。 */
         if (consume_events() || !c->capturing || c->stream.failed) goto fail;
         c->stream.fd = received; received = -1;
@@ -203,22 +204,42 @@ fail:
 
 int main(int argc, char **argv)
 {
+    const char *program_name = argv[0];
     if (argc > 1 && !strcmp(argv[1], "--capture-only")) {
         capture_only = 1;
         --argc;
         ++argv;
     }
-    const char *binary = argc > 1 ? argv[1] : "./kvstore";
-    const char *object_path = argc > 2 ? argv[2] : "./src/replication/capture.bpf.o";
+    if (argc < 3 || argc > 5) {
+        fprintf(stderr, "Usage: %s [--capture-only] <master-pid> <slave-ip> [binary [bpf-object]]\n", program_name);
+        return 1;
+    }
+    char *end;
+    errno = 0;
+    long parsed_pid = strtol(argv[1], &end, 10);
+    if (!argv[1][0] || strspn(argv[1], "0123456789") != strlen(argv[1]) ||
+        *end || errno == ERANGE || parsed_pid <= 0 || parsed_pid > INT_MAX) {
+        fprintf(stderr, "forwarder: invalid master PID: %s\n", argv[1]);
+        return 1;
+    }
+    target_pid = (pid_t)parsed_pid;
+    if (inet_pton(AF_INET, argv[2], &slave_ip) != 1) {
+        fprintf(stderr, "forwarder: invalid slave IPv4 address: %s\n", argv[2]);
+        return 1;
+    }
+    char process_exe[64];
+    snprintf(process_exe, sizeof(process_exe), "/proc/%d/exe", target_pid);
+    /* 默认从目标进程的实际可执行文件定位符号，不依赖当前目录中的副本。 */
+    const char *binary = argc > 3 ? argv[3] : process_exe;
+    const char *object_path = argc > 4 ? argv[4] : "./src/replication/capture.bpf.o";
     const char *socket_path = REPL_SOCKET_PATH;
     int listener = -1, timer = -1, timer_active = 0, bound = 0, result = 1;
     struct bpf_object *object = NULL;
     struct bpf_link *link = NULL;
-    for (size_t i = 0; i < REPL_MAX_SLAVES + 1; ++i) {
+    for (size_t i = 0; i < REPL_MAX_SLAVES; ++i) {
         clients[i].ipc = -1;
         repl_stream_init(&clients[i].stream, -1);
     }
-    if (argc > 3) goto out;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, stop); signal(SIGTERM, stop);
     allowed_uid = getenv("SUDO_UID") ? strtoul(getenv("SUDO_UID"), NULL, 10) : getuid();
@@ -227,6 +248,12 @@ int main(int argc, char **argv)
     if (elf_version(EV_CURRENT) == EV_NONE) goto out;
     if (stat(binary, &executable_stat)) {
         fprintf(stderr, "forwarder: cannot access executable %s\n", binary);
+        goto out;
+    }
+    struct stat target_stat;
+    if (stat(process_exe, &target_stat) || target_stat.st_ino != executable_stat.st_ino ||
+        target_stat.st_dev != executable_stat.st_dev) {
+        fprintf(stderr, "forwarder: executable does not match master PID %d\n", target_pid);
         goto out;
     }
     long offset = probe_offset(binary);
@@ -262,13 +289,12 @@ int main(int argc, char **argv)
     if (bpf_object__load(object)) goto out;
     struct bpf_program *program = bpf_object__find_program_by_name(object, "capture");
     if (!program) goto out;
-    link = bpf_program__attach_uprobe(program, false, -1, binary, offset);
+    link = bpf_program__attach_uprobe(program, false, target_pid, binary, offset);
     if (libbpf_get_error(link)) { link = NULL; goto out; }
-    pid_map = bpf_object__find_map_fd_by_name(object, "master_pid");
     lost_map = bpf_object__find_map_fd_by_name(object, "lost");
     if (!capture_only)
         ring = ring_buffer__new(bpf_object__find_map_fd_by_name(object, "events"), on_event, NULL, NULL);
-    if ((!capture_only && !ring) || pid_map < 0 || lost_map < 0) goto out;
+    if ((!capture_only && !ring) || lost_map < 0) goto out;
     timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (timer < 0) goto out;
     listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -279,7 +305,7 @@ int main(int argc, char **argv)
     if (bind(listener, (struct sockaddr *)&addr, sizeof(addr))) goto out;
     bound = 1;
     if ((geteuid() == 0 && chown(socket_path, allowed_uid, -1)) || listen(listener, 16)) goto out;
-    fprintf(stderr, "forwarder: ready on %s; waiting for slave sync requests\n", socket_path);
+    fprintf(stderr, "forwarder: ready on %s; master PID=%d; slave=%s; waiting for slave sync requests\n", socket_path, target_pid, argv[2]);
     if (capture_only)
         fprintf(stderr, "forwarder: capture-only mode; BPF returns immediately, no data copied or submitted\n");
     while (!stopping) {
@@ -289,8 +315,8 @@ int main(int argc, char **argv)
             struct ucred peer;
             socklen_t len = sizeof(peer);
             int placed = 0;
-            if (!getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) && peer.uid == allowed_uid) {
-                for (size_t i = 0; i < REPL_MAX_SLAVES + 1; ++i) {
+            if (!getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) && peer.uid == allowed_uid && peer.pid == target_pid) {
+                for (size_t i = 0; i < REPL_MAX_SLAVES; ++i) {
                     if (clients[i].ipc < 0 && !clients[i].ready) {
                         clients[i].ipc = fd; clients[i].pid = peer.pid;
                         placed = 1; break;
@@ -299,7 +325,7 @@ int main(int argc, char **argv)
             }
             if (!placed) close(fd);
         }
-        for (size_t i = 0; i < REPL_MAX_SLAVES + 1; ++i) {
+        for (size_t i = 0; i < REPL_MAX_SLAVES; ++i) {
             struct client *c = &clients[i];
             if (c->ipc < 0 && !c->ready) continue;
             int failed = c->stream.failed || (c->ipc >= 0 && process_ipc(c));
@@ -311,21 +337,20 @@ int main(int argc, char **argv)
                 }
             }
             if (failed) {
-                if (c->guard) { fprintf(stderr, "forwarder: master disconnected\n"); goto out; }
                 fprintf(stderr, "forwarder: slave session closed; full resync required\n");
                 close_client(c);
             }
         }
         /* 注册同步会话后启用定时器，覆盖开始标记丢失时的检测；无会话则停用。 */
         int active = 0;
-        struct pollfd p[2 * (REPL_MAX_SLAVES + 1) + 3];
+        struct pollfd p[2 * (REPL_MAX_SLAVES) + 3];
         nfds_t count = 0;
         p[count++] = (struct pollfd){listener, POLLIN, 0};
         p[count++] = (struct pollfd){ring ? ring_buffer__epoll_fd(ring) : -1, POLLIN, 0};
         p[count++] = (struct pollfd){timer, POLLIN, 0};
-        for (size_t i = 0; i < REPL_MAX_SLAVES + 1; ++i) {
+        for (size_t i = 0; i < REPL_MAX_SLAVES; ++i) {
             struct client *c = &clients[i];
-            if (c->cookie && (c->ipc >= 0 || c->ready)) active = 1;
+            if (c->registered && (c->ipc >= 0 || c->ready)) active = 1;
             /* 空闲时也监听已有控制连接，及时处理注册请求和主节点退出。 */
             if (c->ipc >= 0) p[count++] = (struct pollfd){c->ipc, POLLIN, 0};
             if (c->ready) {
@@ -363,7 +388,7 @@ out:
         libbpf_strerror(errno, error, sizeof(error));
         fprintf(stderr, "forwarder: stopped: %s\n", error);
     }
-    for (size_t i = 0; i < REPL_MAX_SLAVES + 1; ++i) close_client(&clients[i]);
+    for (size_t i = 0; i < REPL_MAX_SLAVES; ++i) close_client(&clients[i]);
     free(assembly);
     if (listener >= 0) close(listener);
     if (timer >= 0) close(timer);
