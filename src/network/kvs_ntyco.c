@@ -154,17 +154,26 @@ void server_reader(void *arg) {
 	recv_buf_init(&recv_buf);
 	recv_buf_init(&response_buf);
 	int connection_error = 0;
+	const char *failure_reason = "unknown error";
+	int failure_errno = 0;
 	int classified = from_master; /* 主节点连接已握手，直接接收普通 RESP 命令。 */
 	int handed_off = 0;
 
 	while (!connection_error) {//接收请求字节流并扩容缓冲区
-		if (recv_buf_reserve(&recv_buf, CLIENT_READ_BUFFER_SIZE) != 0)
+		if (recv_buf_reserve(&recv_buf, CLIENT_READ_BUFFER_SIZE) != 0) {
+			failure_reason = "receive buffer allocation failed";
 			break;
+		}
 		int ret = recv(fd, recv_buf.buf + recv_buf.offset + recv_buf.len,
 		               (size_t)recv_buf.capacity -
 		               (size_t)recv_buf.offset - (size_t)recv_buf.len, 0);
-		if (ret <= 0)
+		if (ret < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+			continue;
+		if (ret <= 0) {
+			failure_reason = ret == 0 ? "upstream closed connection" : "receive failed";
+			failure_errno = ret < 0 ? errno : 0;
 			break;
+		}
 		recv_buf.len += ret;
 		recv_buf.buf[recv_buf.offset + recv_buf.len] = '\0';
 
@@ -193,6 +202,7 @@ void server_reader(void *arg) {
 				break;
 			}
 			if (status == RESP_INVALID) {
+				failure_reason = "invalid RESP command or parser allocation failed";
 				//协议错误后关闭连接,避免在失去帧边界的字节流上继续解析。
 				static const char error[] = "-ERR protocol error\r\n";
 				if (response_buf_append(&response_buf, error,
@@ -203,6 +213,7 @@ void server_reader(void *arg) {
 				break;
 			}
 			if (consumed == 0 || consumed > (size_t)recv_buf.len) {
+				failure_reason = "invalid RESP consumed length";
 				resp_request_free(&request);
 				connection_error = 1;
 				break;
@@ -215,12 +226,20 @@ void server_reader(void *arg) {
 
 			int response_len = kvs_handler(&request, &response);
 			if (from_master && request.command_id != KVS_CMD_ECHO &&
-			    (response_len != 5 || response.data == NULL || memcmp(response.data, "+OK\r\n", 5)))
+			    (response_len != 5 || response.data == NULL || memcmp(response.data, "+OK\r\n", 5))) {
+				failure_reason = "incremental command replay failed";
+				fprintf(stderr, "replication: replay command_id=%d response=%.*s\n",
+				        request.command_id,
+				        response_len > 0 ? (response_len < 128 ? response_len : 128) : 0,
+				        response.data ? response.data : "");
 				connection_error = 1;
+			}
 			if (response_len < 0 || response.data == NULL) {
+				failure_reason = "command handler failed";
 				connection_error = 1;
 			} else if (response_buf_append(&response_buf, response.data,
 			                               response_len) <= 0) {
+				failure_reason = "response buffer allocation failed";
 				connection_error = 1;
 			}
 
@@ -233,8 +252,13 @@ void server_reader(void *arg) {
 
 		if (response_buf.len > 0) {
 			if (send_all(fd, response_buf.buf,
-			             (size_t)response_buf.len) != 0)
+			             (size_t)response_buf.len) != 0) {
+				if (!connection_error) {
+					failure_reason = "sending replication acknowledgement failed";
+					failure_errno = errno;
+				}
 				connection_error = 1;
+			}
 			response_buf.len = 0;
 		}
 	}
@@ -245,7 +269,10 @@ void server_reader(void *arg) {
 	recv_buf_free(&recv_buf);
 	recv_buf_free(&response_buf);
 	if (from_master) {
-		fprintf(stderr, "replication: upstream failed; restart slave for full resync\n");
+		fprintf(stderr, "replication: upstream failed: %s", failure_reason);
+		if (failure_errno)
+			fprintf(stderr, " (errno=%d: %s)", failure_errno, strerror(failure_errno));
+		fprintf(stderr, "; restart slave for full resync\n");
 		exit(EXIT_FAILURE);
 	}
 }

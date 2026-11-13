@@ -318,7 +318,7 @@ int main(int argc, char **argv)
         }
         /* 注册同步会话后启用定时器，覆盖开始标记丢失时的检测；无会话则停用。 */
         int active = 0;
-        struct pollfd p[REPL_MAX_SLAVES + 4];
+        struct pollfd p[2 * (REPL_MAX_SLAVES + 1) + 3];
         nfds_t count = 0;
         p[count++] = (struct pollfd){listener, POLLIN, 0};
         p[count++] = (struct pollfd){ring ? ring_buffer__epoll_fd(ring) : -1, POLLIN, 0};
@@ -328,6 +328,13 @@ int main(int argc, char **argv)
             if (c->cookie && (c->ipc >= 0 || c->ready)) active = 1;
             /* 空闲时也监听已有控制连接，及时处理注册请求和主节点退出。 */
             if (c->ipc >= 0) p[count++] = (struct pollfd){c->ipc, POLLIN, 0};
+            if (c->ready) {
+                short events = POLLIN;
+                if ((!c->stream.active && c->stream.head) ||
+                    (c->stream.active && c->stream.body_sent < c->stream.length))
+                    events |= POLLOUT;
+                p[count++] = (struct pollfd){c->stream.fd, events, 0};
+            }
         }
         if (active != timer_active) {
             struct itimerspec interval = {0};
