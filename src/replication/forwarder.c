@@ -211,7 +211,7 @@ int main(int argc, char **argv)                                                 
     const char *binary = argc > 2 ? argv[2] : process_exe;                                                  //主节点可执行文件路径
     const char *object_path = argc > 3 ? argv[3] : "./src/replication/capture.bpf.o";                       //bpf 对象文件路径           
     const char *socket_path = REPL_SOCKET_PATH;                                                             //主节点与转发器进行本机 ipc 通信的 unix socket 路径(/tmp/kvstore-forwarder.sock)
-    int listener = -1, timer = -1, timer_active = 0, bound = 0, result = 1;
+    int listener = -1, timer = -1, bound = 0, result = 1;
     struct bpf_object *object = NULL;
     struct bpf_link *link = NULL;
     slave.ipc = -1;
@@ -284,33 +284,53 @@ int main(int argc, char **argv)                                                 
     umask(0077);
     if (bind(listener, (struct sockaddr *)&addr, sizeof(addr))) goto out;                                   //不绑定就没有可供主节点连接的地址, 无法建立 IPC, 绑定完成后创建/tmp/kvstore-forwarder.sock
     bound = 1;
-    if ((geteuid() == 0 && chown(socket_path, allowed_uid, -1)) || listen(listener, 16)) goto out;          //sudo启动时, 不执行 chown()普通用户运行的主节点会因权限不足连接失败, 所以必须变更socket持有者为先前记录的才行
+    if ((geteuid() == 0 && chown(socket_path, allowed_uid, -1)) || listen(listener, 1)) goto out;          //sudo启动时, 不执行 chown()普通用户运行的主节点会因权限不足连接失败, 所以必须变更socket持有者为先前记录的才行
     fprintf(stderr, "forwarder: ready on %s; master PID=%d; waiting for slave sync requests\n", socket_path, target_pid);
     if (capture_only)
         fprintf(stderr, "forwarder: capture-only mode; BPF returns immediately, no data copied or submitted\n");
+    /* 仅接受一次控制连接；等待期间不消费事件，也不启动周期定时器。 */
     while (!stopping) {
-        if (consume_events()) goto out;                                                                     //消费事件
-        int fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);                               //从 listener 接收主节点的新 IPC 连接
-        if (fd >= 0) {
-            if (slave.ipc < 0 && !slave.ready) {
-                /* 尚未接入新会话时清空旧事件，主节点等待确认期间不会发开始标记。 */
-                if (consume_events()) {
-                    close(fd);
-                    goto out;
-                }
-                close_client(&slave);
-                slave.ipc = fd;
-                if (capture_only) slave.capturing = 1;
-                struct repl_ipc reply = {REPL_IPC_MAGIC, REPL_ACCEPTED};
-                ssize_t sent;
-                do {
-                    sent = send(fd, &reply, sizeof(reply), MSG_NOSIGNAL | MSG_DONTWAIT);
-                } while (sent < 0 && errno == EINTR);
-                if (sent != sizeof(reply)) close_client(&slave);
-            } else {
-                close(fd);
-            }
+        struct pollfd pending = {listener, POLLIN, 0};
+        int rc = poll(&pending, 1, -1);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            goto out;
         }
+        if (stopping) break;
+        if (pending.revents & (POLLERR | POLLHUP | POLLNVAL)) goto out;
+        int fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            goto out;
+        }
+        slave.ipc = fd;
+        break;
+    }
+    if (stopping) { result = 0; goto out; }
+    close(listener);
+    listener = -1;
+
+    /* 清理旧事件时暂不暴露新会话，随后回复主节点初始化完成。 */
+    int ipc = slave.ipc;
+    slave.ipc = -1;
+    int consumed = consume_events();
+    slave.ipc = ipc;
+    if (consumed) goto out;
+    if (capture_only) slave.capturing = 1;
+    struct repl_ipc reply = {REPL_IPC_MAGIC, REPL_ACCEPTED};
+    ssize_t sent;
+    do {
+        sent = send(slave.ipc, &reply, sizeof(reply), MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (sent < 0 && errno == EINTR && !stopping);
+    if (sent != sizeof(reply)) goto out;
+
+    struct itimerspec interval = {0};
+    interval.it_value.tv_nsec = 5000000;
+    interval.it_interval.tv_nsec = 5000000;
+    if (timerfd_settime(timer, 0, &interval, NULL)) goto out;
+
+    while (!stopping) {
+        if (consume_events()) goto out;
         struct client *c = &slave;
         if (c->ipc >= 0 || c->ready)                                                                   
         {
@@ -324,36 +344,26 @@ int main(int argc, char **argv)                                                 
             }
             if (failed) {
                 fprintf(stderr, "forwarder: slave session closed; full resync required\n");
-                close_client(c);
+                errno = ECONNRESET;
+                goto out;
             }
         }
-        int active = slave.ipc >= 0 || slave.ready; //连接初始化后启用定时器
-        struct pollfd p[5];                                                                                 //为了让转发器在没事可做时阻塞等待，有事发生时再继续处理, 用poll监听事件
+        struct pollfd p[4];
         nfds_t count = 0;
-        p[count++] = (struct pollfd){listener, POLLIN, 0};
         p[count++] = (struct pollfd){ring ? ring_buffer__epoll_fd(ring) : -1, POLLIN, 0};
         p[count++] = (struct pollfd){timer, POLLIN, 0};
         /* 空闲时也监听已有控制连接，及时处理全量完成通知和主节点退出。 */
         if (c->ipc >= 0) p[count++] = (struct pollfd){c->ipc, POLLIN, 0};
         if (c->ready) {
             short events = POLLIN;
-            if ((!c->stream.active && c->stream.head) ||
+            if ((!c->stream.active && c->stream.head) ||                                                     //定时器未启用且队头有数据 或者 定时器已启用且已发送字节数小于中内容长度 
                 (c->stream.active && c->stream.body_sent < c->stream.length))
                 events |= POLLOUT;
             p[count++] = (struct pollfd){c->stream.fd, events, 0};
         }
-        if (active != timer_active) {
-            struct itimerspec interval = {0};
-            if (active) {
-                interval.it_value.tv_nsec = 5000000;
-                interval.it_interval.tv_nsec = 5000000;
-            }
-            if (timerfd_settime(timer, 0, &interval, NULL)) goto out;
-            timer_active = active;
-        }
         int rc = poll(p, count, -1);                                                                    //阻塞等待事件
         if (rc < 0 && errno != EINTR) goto out;                                                         //出错退出
-        if (rc > 0 && (p[2].revents & POLLIN)) {                                                        //返回了就绪事件并且定时器发生了可读事件(时间到), 清除通知, 进入下一轮循环
+        if (rc > 0 && (p[1].revents & POLLIN)) {                                                        //返回了就绪事件并且定时器发生了可读事件(时间到), 清除通知, 进入下一轮循环
             /* 多次到期合并处理，不逐次补跑已经错过的周期。 */
             uint64_t expirations;
             ssize_t n;
