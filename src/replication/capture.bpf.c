@@ -34,7 +34,7 @@ int capture(struct pt_regs *ctx)
     /* 探针参数来自 64 位寄存器，必须检查完整宽度，不能只约束低 32 位。 */
     __u64 len = PT_REGS_PARM3(ctx);                                         //[1.从探针触发时的寄存器上下文 ctx 中, 读取被探测函数的第 3 个参数, 保存为64位无符号整数 len
     if (len > REPL_CHUNK) { record_loss(); return 0; }                      //如果长度超过单块上限, 丢弃事件并退出, 避免越界
-    struct repl_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);     //定义事件e, 使用bpf_ringbuf_reserve()分配一块大小为struct repl_event的空间, 用于向 ring buffer 填充主节点通过 bpf 交给转发器的单个数据块
+    struct repl_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0); //定义事件e, 使用bpf_ringbuf_reserve()分配一块大小为struct repl_event的空间, 用于向 ring buffer 填充主节点通过 bpf 交给转发器的单个数据块
     if (!e) { record_loss(); return 0; }                    
     e->kind = PT_REGS_PARM1(ctx);                                         //[2.同步会话标识, 给每个从节点分配的唯一编号, 用于识别哪个从节点正在同步
     e->offset = PT_REGS_PARM4(ctx);                                         //[3.该块在完整命令中的offset

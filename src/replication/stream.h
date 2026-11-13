@@ -5,7 +5,6 @@
 
 #define REPL_MAX_MESSAGE (4U * 1024U * 1024U)
 #define REPL_QUEUE_LIMIT (64U * 1024U * 1024U)
-#define REPL_MAX_SLAVES 1
 
 struct repl_message {
     struct repl_message *next;

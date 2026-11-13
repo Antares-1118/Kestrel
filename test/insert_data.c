@@ -223,7 +223,10 @@ static int parse_uint64(const char *text, uint64_t *value)
 static int insert_testcase(int connfd, recv_buffer_t *buffer,
                            uint64_t start, uint64_t count)
 {
-    char command[64];
+    /* uint64_t 最多 20 位；请求缓冲区覆盖最长键和值及 RESP 头。 */
+    char key[21];
+    char encoded[128];
+    char response[MAX_MSG_LENGTH];
     struct timeval tv_begin;
     struct timeval tv_end;
 
@@ -232,11 +235,27 @@ static int insert_testcase(int connfd, recv_buffer_t *buffer,
     for (uint64_t offset = 0; offset < count; offset++) {
         uint64_t value = start + offset;
 
-        snprintf(command, sizeof(command), "SET %06" PRIu64 " user%06" PRIu64,
-                 value, value);
-
-        if (resp_insert(connfd, buffer, command) != 0) {
+        int key_len = snprintf(key, sizeof(key), "%06" PRIu64, value);
+        if (key_len < 0 || (size_t)key_len >= sizeof(key))
+            return -1;
+        /* 直接构造 RESP，不再解析文本命令或逐条申请编码内存。
+         * %06 是最小宽度，超过六位时按实际长度填写 bulk string 头。 */
+        int encoded_len = snprintf(encoded, sizeof(encoded),
+                                   "*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n"
+                                   "$%d\r\nuser%s\r\n",
+                                   key_len, key, key_len + 4, key);
+        if (encoded_len < 0 || (size_t)encoded_len >= sizeof(encoded))
+            return -1;
+        if (send_msg(connfd, encoded, encoded_len) != encoded_len) {
             fprintf(stderr, "send stopped at value %" PRIu64 "\n", value);
+            return -1;
+        }
+        if (recv_line(connfd, buffer, response, sizeof(response)) < 0) {
+            fprintf(stderr, "failed to receive complete response at value %" PRIu64 "\n", value);
+            return -1;
+        }
+        if (response[0] != '+') {
+            fprintf(stderr, "server rejected value %" PRIu64 ": %s", value, response);
             return -1;
         }
 

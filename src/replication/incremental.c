@@ -17,14 +17,13 @@
 #include <unistd.h>
 
 struct repl_session {
-    struct repl_session *next;
     struct repl_stream stream;
     int ipc, capturing;
     nty_coroutine *sender;
     int idle;
 };
 
-static struct repl_session *sessions;
+static struct repl_session *session;
 static int upstream = -1;
 
 /* 独立进程在此挂载 uprobe；禁止内联和优化删除，参数在探针触发时有效。 */
@@ -88,9 +87,7 @@ void kvs_repl_cleanup(void)
 
 struct repl_session *kvs_repl_prepare(int fd)
 {
-    int count = 0;
-    for (struct repl_session *s = sessions; s; s = s->next) ++count;
-    if (count >= REPL_MAX_SLAVES) {
+    if (session) {
         fprintf(stderr, "replication: only one slave session is supported\n");
         return NULL;
     }
@@ -100,15 +97,17 @@ struct repl_session *kvs_repl_prepare(int fd)
     s->ipc = -1;
     if (!strcmp(g_config.replication_mode, "ebpf")) {
         s->ipc = ipc_connect();
-        if (s->ipc < 0 || ipc_request(s->ipc, REPL_REGISTER, fd)) {
-            fprintf(stderr, "replication: eBPF registration failed; rejecting slave sync\n");
+        /* 连接后只等待转发器的初始化确认，不再发送注册请求或 TCP 副本。 */
+        struct repl_ipc reply;
+        if (s->ipc < 0 || sync_io(s->ipc, &reply, sizeof(reply), 0) ||
+            reply.magic != REPL_IPC_MAGIC || reply.op != REPL_ACCEPTED) {
+            fprintf(stderr, "replication: eBPF forwarder initialization failed; rejecting slave sync\n");
             if (s->ipc >= 0) close(s->ipc);
             free(s);
             return NULL;
         }
     }
-    s->next = sessions;
-    sessions = s;
+    session = s;
     return s;
 }
 
@@ -123,9 +122,7 @@ void kvs_repl_begin(struct repl_session *s)
 void kvs_repl_abort(struct repl_session *s)
 {
     if (!s) return;
-    struct repl_session **p = &sessions;
-    while (*p && *p != s) p = &(*p)->next;
-    if (*p) *p = s->next;
+    if (session == s) session = NULL;
     if (s->ipc >= 0) close(s->ipc);
     repl_stream_clear(&s->stream);
     free(s);
@@ -185,9 +182,7 @@ static void network_forward(void *arg)
 
 int kvs_repl_active(void)
 {
-    for (struct repl_session *s = sessions; s; s = s->next)
-        if (s->capturing && !s->stream.failed) return 1;
-    return 0;
+    return session && session->capturing && !session->stream.failed;
 }
 
 int kvs_repl_ready(struct repl_session *s)
@@ -211,7 +206,8 @@ fprintf(stderr, "replication: fd=%d network forwarding started\n", s->stream.fd)
 
 void kvs_repl_invalidate(void)
 {
-    for (struct repl_session *s = sessions; s; s = s->next) {
+    struct repl_session *s = session;
+    if (s) {
         s->stream.failed = 1;
         wake_sender(s);
         if (s->sender) shutdown(s->stream.fd, SHUT_RDWR);
@@ -229,7 +225,8 @@ void kvs_repl_publish(const void *data, size_t len)
         }
         return;
     }
-    for (struct repl_session *s = sessions; s; s = s->next) {
+    struct repl_session *s = session;
+    if (s) {
         if (s->capturing && !s->stream.failed && repl_enqueue(&s->stream, data, len)) {
             /* 使全量传输中的线程也能感知失败，不能继续确认一个缺失增量的快照。 */
             shutdown(s->stream.fd, SHUT_RDWR);
