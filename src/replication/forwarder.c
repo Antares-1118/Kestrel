@@ -217,8 +217,10 @@ int main(int argc, char **argv)                                                 
     slave.ipc = -1;
         repl_stream_init(&slave.stream, -1);                                                                //初始化从节点发送状态：将 slave.stream 清零，并把连接描述符设为 -1，表示尚未接管从节点 TCP 连接
     signal(SIGPIPE, SIG_IGN);                                                                               
-    signal(SIGINT, stop); 
-    signal(SIGTERM, stop);
+    /* 不设置 SA_RESTART，使退出信号能够中断阻塞的 accept4。 */
+    struct sigaction action = {.sa_handler = stop};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) || sigaction(SIGTERM, &action, NULL)) goto out;
     allowed_uid = getenv("SUDO_UID") ? strtoul(getenv("SUDO_UID"), NULL, 10) : getuid();                    //确定允许连接转发器 IPC 的用户 UID
     struct rlimit limit = {RLIM_INFINITY, RLIM_INFINITY};                                                   //定义资源限制结构体 limit，将软限制和硬限制都设为无限, 试解除锁定内存额度限制，避免 BPF 加载因额度不足失败
     (void)setrlimit(RLIMIT_MEMLOCK, &limit);                                                                //设置进程内存锁上限，忽略返回值。
@@ -275,7 +277,7 @@ int main(int argc, char **argv)                                                 
     if ((!capture_only && !ring) || lost_map < 0) goto out;
     timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);                                    //创建定时器: 定时器用于让转发器周期性检查和处理 BPF 事件，因为普通命令使用 BPF_RB_NO_WAKEUP，不会主动唤醒转发器
     if (timer < 0) goto out;
-    listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);                           //创建unix socket监听
+    listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);                                           //创建unix socket监听
     if (listener < 0) goto out;
     struct sockaddr_un addr = {                                                                             //定义一个unix socket地址
         .sun_family = AF_UNIX                                                                       
@@ -288,25 +290,11 @@ int main(int argc, char **argv)                                                 
     fprintf(stderr, "forwarder: ready on %s; master PID=%d; waiting for slave sync requests\n", socket_path, target_pid);
     if (capture_only)
         fprintf(stderr, "forwarder: capture-only mode; BPF returns immediately, no data copied or submitted\n");
-    /* 仅接受一次控制连接；等待期间不消费事件，也不启动周期定时器。 */
-    while (!stopping) {
-        struct pollfd pending = {listener, POLLIN, 0};
-        int rc = poll(&pending, 1, -1);
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            goto out;
-        }
-        if (stopping) break;
-        if (pending.revents & (POLLERR | POLLHUP | POLLNVAL)) goto out;
-        int fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (fd < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            goto out;
-        }
-        slave.ipc = fd;
-        break;
-    }
+    /* 监听端阻塞等待一次连接，接收后的控制连接仍设为非阻塞。 */
     if (stopping) { result = 0; goto out; }
+    slave.ipc = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);                                //接收来自主节点的控制连接
+    if (stopping) { result = 0; goto out; }
+    if (slave.ipc < 0) goto out;
     close(listener);
     listener = -1;
 
@@ -320,7 +308,7 @@ int main(int argc, char **argv)                                                 
     struct repl_ipc reply = {REPL_IPC_MAGIC, REPL_ACCEPTED};
     ssize_t sent;
     do {
-        sent = send(slave.ipc, &reply, sizeof(reply), MSG_NOSIGNAL | MSG_DONTWAIT);
+        sent = send(slave.ipc, &reply, sizeof(reply), MSG_NOSIGNAL | MSG_DONTWAIT);                         //建立连接后返回REPL_ACCEPTED
     } while (sent < 0 && errno == EINTR && !stopping);
     if (sent != sizeof(reply)) goto out;
 
@@ -334,7 +322,7 @@ int main(int argc, char **argv)                                                 
         struct client *c = &slave;
         if (c->ipc >= 0 || c->ready)                                                                   
         {
-            int failed = c->stream.failed || (c->ipc >= 0 && process_ipc(c));                               //建立 IPC 连接 → 设置 ipc → 接收控制消息
+            int failed = c->stream.failed || (c->ipc >= 0 && process_ipc(c));                               //接收控制消息
             if (!failed && c->ready) {
                 for (int step = 0; step < 64; ++step) {                                                     //如果同步未失败且全量同步已完成，就最多推进 64 次增量收发操作
                     int rc = repl_stream_step(&c->stream);                                  

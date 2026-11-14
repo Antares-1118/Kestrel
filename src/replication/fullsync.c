@@ -36,22 +36,19 @@
 #define RDMA_MODE 2U
 #define SYNC_TIMEOUT 30000
 /* 固定线协议布局：整数使用网络字节序，不传递指针或本机长度类型。 */
-struct sync_request {
-    uint32_t magic, mode, reserved;
-    char engine[16], check[8];
-};
+
 struct sync_file {
-    uint32_t magic, size_hi, size_lo, crc, incremental;
-};
-_Static_assert(sizeof(struct sync_request) == 36, "request wire layout");
-_Static_assert(sizeof(struct sync_file) == 20, "file wire layout");
+    uint32_t magic, size_hi, size_lo, crc;
+};//主节点发送给从节点的快照文件头
+
+_Static_assert(sizeof(struct sync_file) == 16, "file wire layout");
 
 static int64_t milliseconds(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
+}//计算当前时间, 用于进一步计算同步超时时间,超过30s算同步失败
 
 void kvs_sync_pause(uint64_t msecs)
 {
@@ -63,7 +60,7 @@ void kvs_sync_pause(uint64_t msecs)
     co->status &= ~(BIT(NTY_COROUTINE_STATUS_SLEEPING) |
                     BIT(NTY_COROUTINE_STATUS_EXPIRED));
     co->status |= BIT(NTY_COROUTINE_STATUS_READY);
-}
+}//让出当前协程执行权msecs秒, 原因: 快照生成时从节点同步连接的 server_reader 协程会等待生成结果, 此时主动暂停协程, 避免主节点读写请求被阻塞, 暂停时间到后, 调用 waitpid(child, &status, WNOHANG) 检查子进程是否结束
 
 static int wait_socket(int fd, short events, int64_t deadline)
 {
@@ -77,9 +74,9 @@ static int wait_socket(int fd, short events, int64_t deadline)
     int rc = poll(&p, 1, left > INT_MAX ? INT_MAX : (int)left);
     if (rc < 0 && errno == EINTR) return 0;
     return rc > 0 && !(p.revents & (POLLERR | POLLNVAL)) ? 0 : -1;
-}
+}//等待fd出现指事件
 
-int sync_io(int fd, void *buf, size_t len, int sending)
+int sync_io(int fd, void *buf, size_t len, int sending)//进程间通信,通过sending判断收发(非0=send,0=recv), 用于发送从节点身份请求,收发同步请求等
 {
     size_t done = 0;
     int64_t deadline = milliseconds() + SYNC_TIMEOUT;
@@ -98,14 +95,14 @@ int sync_io(int fd, void *buf, size_t len, int sending)
     return 0;
 }
 
-static int token(int fd, uint32_t value, int sending)
+static int token(int fd, uint32_t value, int sending)//用于收发和确认一个32位确认标记, 用于流程控制
 {
     uint32_t wire = htonl(value);
     if (sync_io(fd, &wire, sizeof(wire), sending)) return -1;
     return sending || ntohl(wire) == value ? 0 : -1;
 }
 
-int kvs_sync_config_check(void)
+int kvs_sync_config_check(void)//检查主从同步配置是否合法
 {
     struct sockaddr_in addr;
     if (!strcmp(g_config.role, "slave") && strcmp(g_config.PERSISTENCE_MODE, "RDB")) {
@@ -123,7 +120,7 @@ int kvs_sync_config_check(void)
     return 0;
 }
 
-static int file_crc(int fd, uint32_t *crc)
+static int file_crc(int fd, uint32_t *crc)//用于文件crc校验
 {
     unsigned char buf[65536];
     off_t offset = 0;
@@ -138,17 +135,17 @@ static int file_crc(int fd, uint32_t *crc)
     }
 }
 
-static int send_file(int tcp, int file, uint64_t size)
+static int send_file(int tcp, int file, uint64_t size)                                      //用于接收快照同步请求,发送快照,校验同步结果
 {
     /* 内存及文件写入队列准备完成后再开始网络传输计时。 */
-    if (token(tcp, SYNC_RECEIVE_READY, 0)) return -1;
+    if (token(tcp, SYNC_RECEIVE_READY, 0)) return -1;                                       //从节点分配好接收整个快照的内存并初始化 io_uring 后, 由主节点接收来自从节点的SYNC_RECEIVE_READY
     const uint64_t file_bytes = size;
     struct timespec started, finished;
-    int timed = clock_gettime(CLOCK_MONOTONIC_RAW, &started) == 0;
+    int timed = clock_gettime(CLOCK_MONOTONIC_RAW, &started) == 0;                          //记录同步开始时间,成功返回0
     off_t offset = 0;
-    int64_t deadline = milliseconds() + SYNC_TIMEOUT;
-    while (size) {
-        ssize_t n = sendfile(tcp, file, &offset, size > 1048576 ? 1048576 : (size_t)size);
+    int64_t deadline = milliseconds() + SYNC_TIMEOUT;                                       
+    while (size) {                                                                          //使用sendfile循环发送
+        ssize_t n = sendfile(tcp, file, &offset, size > 1048576 ? 1048576 : (size_t)size);  //限制每次发送 1MiB
         if (n > 0) { size -= n; deadline = milliseconds() + SYNC_TIMEOUT; continue; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
@@ -156,10 +153,10 @@ static int send_file(int tcp, int file, uint64_t size)
         return -1;
     }
     /* sendfile 返回不代表远端已收齐，内存接收确认才是测速终点。 */
-    if (token(tcp, SYNC_MEMORY_RECEIVED, 0)) return -1;
-    if (timed && clock_gettime(CLOCK_MONOTONIC_RAW, &finished) == 0) {
-        double seconds = (double)(finished.tv_sec - started.tv_sec) +
-                         (finished.tv_nsec - started.tv_nsec) / 1e9;
+    if (token(tcp, SYNC_MEMORY_RECEIVED, 0)) return -1;                                     //发送完成, 由主节点接收来自从节点的SYNC_RECEIVE_RECEIVED
+    if (timed && clock_gettime(CLOCK_MONOTONIC_RAW, &finished) == 0) {                      //记录结束时间
+        double seconds = (double)(finished.tv_sec - started.tv_sec) +                       //计算同步耗时
+                         (finished.tv_nsec - started.tv_nsec) / 1e9;    
         if (seconds > 0)
             /* 已禁用日志：
 fprintf(stderr, "fullsync: sendfile bytes=%" PRIu64
@@ -170,54 +167,54 @@ fprintf(stderr, "fullsync: sendfile bytes=%" PRIu64
     }
     /* 文件写入结果独立于内存接收确认，失败时不进入加载完成握手。 */
     uint32_t status;
-    if (sync_io(tcp, &status, sizeof(status), 0)) return -1;
+    if (sync_io(tcp, &status, sizeof(status), 0)) return -1;                                //从节点把收到的快照数据写入文件后，成功发送 1，失败发送 0，使用网络字节序, 由主节点接收并校验是否同步写入成功
     if (ntohl(status) != 1) { errno = EIO; return -1; }
     return 0;
 }
 
 /* 每轮最多八个带文件偏移的写请求；短写继续补齐，出错也收齐已提交请求。 */
-static int write_memory_file(struct io_uring *ring, int file, unsigned char *buffer, uint64_t size)
+static int write_memory_file(struct io_uring *ring, int file, unsigned char *buffer, uint64_t size)     //从节点发送SYNC_MEMORY_RECEIVED之后调用, 使用io_uring将数据落盘到临时文件
 {
-    uint64_t position = 0;
+    uint64_t position = 0;                                                                              //记录已保存的位置
     while (position < size) {
-        uint64_t offsets[BATCH_WR];
-        unsigned lengths[BATCH_WR] = {0};
-        for (unsigned i = 0; i < BATCH_WR && position < size; ++i) {
+        uint64_t offsets[BATCH_WR];                                                                     //保存BATCH_WR个写请求的写入偏移数组
+        unsigned lengths[BATCH_WR] = {0};                                                               //记录每个写请求尚需写入的字节数
+        for (unsigned i = 0; i < BATCH_WR && position < size; ++i) {                                    //遍历和更新写请求offsets数组和lengths数组
             offsets[i] = position;
-            lengths[i] = size - position < RECEIVE_BYTES ? (unsigned)(size - position) : RECEIVE_BYTES;
+            lengths[i] = size - position < RECEIVE_BYTES ? (unsigned)(size - position) : RECEIVE_BYTES; //每个wr最多 RECEIVE_BYTES 大小
             position += lengths[i];
         }
-        for (;;) {
+        for (;;) {                                                                                      
             unsigned queued = 0, submitted = 0;
             int error = 0;
             for (unsigned i = 0; i < BATCH_WR; ++i) {
                 if (!lengths[i]) continue;
-                struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+                struct io_uring_sqe *sqe = io_uring_get_sqe(ring);                                      //取出一个空闲sqe
                 if (!sqe) { errno = EIO; return -1; }
-                io_uring_prep_write(sqe, file, buffer + offsets[i], lengths[i], offsets[i]);
-                sqe->user_data = i;
+                io_uring_prep_write(sqe, file, buffer + offsets[i], lengths[i], offsets[i]);            //准备写请求
+                sqe->user_data = i;                                                                     //记录WR编号
                 ++queued;
             }
             if (!queued) break;
-            while (submitted < queued) {
+            while (submitted < queued) {                                                                //循环提交sqe
                 int rc = io_uring_submit(ring);
                 if (rc == -EINTR) continue;
                 if (rc <= 0) { error = rc < 0 ? -rc : EIO; break; }
                 submitted += (unsigned)rc;
             }
-            for (unsigned j = 0; j < submitted; ++j) {
+            for (unsigned j = 0; j < submitted; ++j) {                                                  //循环收割cqe
                 struct io_uring_cqe *cqe;
                 int rc;
-                do { rc = io_uring_wait_cqe(ring, &cqe); } while (rc == -EINTR);
+                do { rc = io_uring_wait_cqe(ring, &cqe); } while (rc == -EINTR);                        //阻塞等待一个cqe
                 if (rc < 0) { errno = -rc; return -1; }
-                unsigned i = cqe->user_data;
+                unsigned i = cqe->user_data;                                                            //记录wr编号
                 if (i >= BATCH_WR || cqe->res <= 0 || (unsigned)cqe->res > lengths[i]) {
                     if (!error) error = cqe->res < 0 ? -cqe->res : EIO;
                 } else {
-                    offsets[i] += cqe->res;
+                    offsets[i] += cqe->res;                                                             //写成功后更新偏移
                     lengths[i] -= cqe->res;
                 }
-                io_uring_cqe_seen(ring, cqe);
+                io_uring_cqe_seen(ring, cqe);                                                           //标记这条 CQE 已消费，内核复用这个槽位
             }
             if (error) { errno = error; return -1; }
         }
@@ -225,23 +222,23 @@ static int write_memory_file(struct io_uring *ring, int file, unsigned char *buf
     return 0;
 }
 
-static int receive_file(int tcp, int file, uint64_t size)
+static int receive_file(int tcp, int file, uint64_t size)                                               
 {
     if (size > SIZE_MAX || size > INT64_MAX) { errno = EOVERFLOW; return -1; }
-    unsigned char *buffer = malloc(size ? (size_t)size : 1);
+    unsigned char *buffer = malloc(size ? (size_t)size : 1);                                            //分配准备接收的文件大小的buffer
     if (!buffer) return -1;
     struct io_uring ring;
-    int rc = io_uring_queue_init(BATCH_WR, &ring, 0);
+    int rc = io_uring_queue_init(BATCH_WR, &ring, 0);                                                   //初始化BATCH_WR个sqe的ring buffer
     if (rc < 0) { free(buffer); errno = -rc; return -1; }
     int result = -1;
     uint64_t received = 0;
-    if (token(tcp, SYNC_RECEIVE_READY, 1)) goto out;
+    if (token(tcp, SYNC_RECEIVE_READY, 1)) goto out;                                                    //从节点发送SYNC_RECEIVE_READY, 向主节点请求快照
     int64_t deadline = milliseconds() + SYNC_TIMEOUT;
-    while (received < size) {
-        size_t capacity = size - received < RECEIVE_BYTES ?
+    while (received < size) {                                                                           //持续接收快照
+        size_t capacity = size - received < RECEIVE_BYTES ?                                             //每次最大接收 1MiB
                           (size_t)(size - received) : RECEIVE_BYTES;
         /* 后台线程直接接收，按实际长度推进，不等待一兆字节缓冲区填满。 */
-        ssize_t n = syscall(SYS_recvfrom, tcp, buffer + received, capacity,
+        ssize_t n = syscall(SYS_recvfrom, tcp, buffer + received, capacity,                             //接收函数,返回接收成功的字节数
                             MSG_DONTWAIT, NULL, NULL);
         if (n > 0) {
             received += (uint64_t)n;
@@ -254,19 +251,19 @@ static int receive_file(int tcp, int file, uint64_t size)
             wait_socket(tcp, POLLIN, deadline) == 0) continue;
         goto out;
     }
-    if (token(tcp, SYNC_MEMORY_RECEIVED, 1)) goto out;
-    rc = write_memory_file(&ring, file, buffer, size);
+    if (token(tcp, SYNC_MEMORY_RECEIVED, 1)) goto out;                                                    //接收完成后发送SYNC_MEMORY_RECEIVED, 通知主节点接收完成
+    rc = write_memory_file(&ring, file, buffer, size);                                                    //落盘内存数据
     int write_error = errno;
-    uint32_t status = htonl(rc ? 0 : 1);
-    if (sync_io(tcp, &status, sizeof(status), 1)) goto out;
+    uint32_t status = htonl(rc ? 0 : 1);                                                                  //向主节点发送落盘结果status, 成功发送0,失败发送1
+    if (sync_io(tcp, &status, sizeof(status), 1)) goto out;                 
     if (rc) { errno = write_error; goto out; }
     result = 0;
 out:
     ;
     int saved = errno;
     /* 写请求引用完整接收内存，先关闭队列，再释放缓冲区。 */
-    io_uring_queue_exit(&ring);
-    free(buffer);
+    io_uring_queue_exit(&ring);                                                                            //释放 io_uring 的内核资源、unmap 共享内存，销毁提交 / 完成环
+    free(buffer);   
     errno = saved;
     return result;
 }
@@ -275,26 +272,30 @@ struct transfer {
     int tcp, file, result;
     uint32_t mode;
     atomic_int done;
-};
+};//主节点向后台传输线程传递参数、获取结果的结构体, tcp:从节点fd, file:待发送文件的fd, result:传输执行结果, mode:传输方式, done:原子类型保证线程安全的完成标志
 
-static void *master_transfer(void *arg)
+static void *master_transfer(void *arg)                                                         //主节点后台传输线程入口函数       
 {
     struct transfer *t = arg;
     struct stat st;
     uint32_t crc;
     struct sync_rdma *rdma = NULL;
     t->result = -1;
-    if (fstat(t->file, &st) || st.st_size < 0 || file_crc(t->file, &crc)) goto out;
-    if (t->mode == RDMA_MODE && !(rdma = sync_rdma_open(t->tcp))) goto out;
+    if (fstat(t->file, &st) || st.st_size < 0 || file_crc(t->file, &crc)) goto out;             //获取和校验源文件信息
+    if (t->mode == RDMA_MODE && !(rdma = sync_rdma_open(t->tcp))) goto out;                     //RDMA模式启动时, 初始化本次全量同步所需 RDMA 资源
     uint64_t size = st.st_size;
-    struct sync_file header = {htonl(SYNC_MAGIC), htonl(size >> 32), htonl(size), htonl(crc),
-                               htonl(1)};
-    if (sync_io(t->tcp, &header, sizeof(header), 1)) goto out;
-    int rc = rdma ? sync_rdma_transfer(rdma, t->tcp, t->file, size, 1) :
+
+    struct sync_file header = {                                                                 //全量快照文件头变量,包括协议标识,文件大小
+        htonl(SYNC_MAGIC), 
+        htonl(size >> 32), 
+        htonl(size), 
+        htonl(crc)
+    };
+
+    if (sync_io(t->tcp, &header, sizeof(header), 1)) goto out;                                  //主节点向从节点fd发送rdb文件头
+    int rc = rdma ? sync_rdma_transfer(rdma, t->tcp, t->file, size, 1) :                        //RDMA模式下执行sync_rdma_transfer()发送文件,否则执行send_file
                     send_file(t->tcp, t->file, size);
-    if (rc || token(t->tcp, SYNC_MAGIC, 0)) goto out;
-    /* 回应从节点，确认主节点已经收到加载成功消息。 */
-    if (token(t->tcp, SYNC_MAGIC, 1)) goto out;
+    if (rc || token(t->tcp, SYNC_MAGIC, 0)) goto out;                                           //rc返回非0,表示发送成功,随后接收从节点加载完成后发来的SYNC_MAGIC结束全量同步,开始增量同步
     t->result = 0;
 out:
     sync_rdma_close(rdma);
@@ -302,10 +303,9 @@ out:
     return NULL;
 }
 
-int kvs_sync_master(int fd)
+int kvs_sync_master(int fd)                                                                     //处理同步请求的入口函数
 {
     static int busy; /* 仅由网络调度线程访问，限制同时生成的同步快照数量。 */
-    struct sync_request req;
     char path[] = "/tmp/kvs-fullsync-master-XXXXXX";
     int file = -1, status = 0, created = 0, success = 0;
     int handed_off = 0;
@@ -313,54 +313,49 @@ int kvs_sync_master(int fd)
     pid_t child = -1;
     if (strcmp(g_config.role, "master") || busy) return 0;
     busy = 1;
-    if (token(fd, SYNC_MAGIC, 1) || sync_io(fd, &req, sizeof(req), 0)) goto out;
-    uint32_t mode = ntohl(req.mode);
-    if (ntohl(req.magic) != SYNC_MAGIC || req.reserved ||
-        (mode != SENDFILE_MODE && mode != RDMA_MODE) ||
-        memcmp(req.engine, g_config.ENGINE, sizeof(req.engine)) ||
-        memcmp(req.check, g_config.CHECK_MODE, sizeof(req.check))) goto out;
-    file = mkstemp(path);
+    uint32_t mode = !strcmp(g_config.sync_transport, "rdma") ? RDMA_MODE : SENDFILE_MODE;
+    file = mkstemp(path);                                                                        //创建唯一临时文件，返回 fd
     if (file < 0) goto out;
     created = 1;
-    session = kvs_repl_prepare(fd);
+    session = kvs_repl_prepare(fd);                                                              //为这个从节点准备增量同步会话
     if (!session) goto out;
     /* 在引擎所属线程中先派生快照进程，再启动传输线程，避免并发遍历引擎。 */
-    kvs_repl_begin(session);
-    child = kvs_sync_snapshot(path);
+    kvs_repl_begin(session);                                                                     //发出 REPL_BEGIN 标记，让转发器开始为本次同步缓存后续写命令
+    child = kvs_sync_snapshot(path);                                                             //创建子进程,生成快照
     if (child < 0) goto out;
-    for (;;) {
+    for (;;) {                                                                                   //等待子进程结束, 如果子进程未结束, 让出执行权, 避免阻塞主线程点处理客户端消息
         pid_t rc = waitpid(child, &status, WNOHANG);
         if (rc == child) break;
         if (rc < 0 && errno != EINTR) goto out;
         kvs_sync_pause(10);
     }
-    if (!WIFEXITED(status) || WEXITSTATUS(status)) goto out;
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) goto out;                                      //验证子进程退出状态是否合法
     /* 按路径重新打开文件，兼容持久化实现通过重命名替换文件的情况。 */
     close(file);
     file = open(path, O_RDONLY);
     if (file < 0) goto out;
     /* 协程使用共享栈，后台线程参数必须独立分配，并在线程退出后释放。 */
-    struct transfer *transfer = calloc(1, sizeof(*transfer));
+    struct transfer *transfer = calloc(1, sizeof(*transfer));                                      
     if (!transfer) goto out;
     transfer->tcp = fd;
     transfer->file = file;
     transfer->mode = mode;
     atomic_init(&transfer->done, 0);
     pthread_t worker;
-    if (pthread_create(&worker, NULL, master_transfer, transfer)) {
+    if (pthread_create(&worker, NULL, master_transfer, transfer)) {                                 //创建后台传输线程, 回调master_transfer
         free(transfer);
         goto out;
     }
-    while (!atomic_load(&transfer->done)) kvs_sync_pause(10);
-    pthread_join(worker, NULL);
-    success = transfer->result == 0;
+    while (!atomic_load(&transfer->done)) kvs_sync_pause(10);                                       //检验传输是否完成, 让出式等待
+    pthread_join(worker, NULL);                                                                     //阻塞等待worker结束,回收资源
+    success = transfer->result == 0;                        
     if (!success)
         fprintf(stderr, "fullsync: fd=%d transport=%s %s\n", fd,
             mode == RDMA_MODE ? "rdma-write" : "sendfile",
             transfer->result ? "failed" : "loaded and acknowledged");
     free(transfer);
     if (success && session) {
-        if (kvs_repl_ready(session) == 0) {
+        if (kvs_repl_ready(session) == 0) {                                                         //全量快照生成结束后, 进程间通信, 向ebpf转发器发送REPL_READY, 或者启动转发协程
             session = NULL;
             handed_off = 1;
         } else success = 0;
@@ -374,15 +369,17 @@ out:
     return handed_off;
 }
 
-struct slave_transfer { int tcp, file, result, incremental; };
+struct slave_transfer { 
+    int tcp, file, result;
+};//用于从节点启动流程与后台接收线程之间传递参数和结果
 
-static void *slave_receive(void *arg)
+static void *slave_receive(void *arg)                                                                       //从节点快照接收线程
 {
     struct slave_transfer *t = arg;
-    int use_rdma = !strcmp(g_config.sync_transport, "rdma");
+    int use_rdma = !strcmp(g_config.sync_transport, "rdma");                                                //判断是否启用rdma同步
     struct sync_rdma *rdma = NULL;
     t->result = -1;
-    t->tcp = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    t->tcp = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);                                               //与主节点建立tcp🔗
     if (t->tcp < 0) goto out;
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(g_config.port)};
     inet_pton(AF_INET, g_config.master_host, &addr.sin_addr);
@@ -392,22 +389,15 @@ static void *slave_receive(void *arg)
         socklen_t len = sizeof(error);
         if (getsockopt(t->tcp, SOL_SOCKET, SO_ERROR, &error, &len) || error) goto out;
     }
-    /* 先按 TCP 本地地址选择 RDMA 设备，收到文件大小后再注册完整接收内存。 */
-    if (use_rdma && !(rdma = sync_rdma_open(t->tcp))) goto out;
+    /* 先按 TCP 本地地址选择 RDMA 设备，收到文件大小后再注册完整接收内存。 */   
+    if (use_rdma && !(rdma = sync_rdma_open(t->tcp))) goto out;                                              //初始化rdma
     char identity[] = KVS_SYNC_ID;
-    if (sync_io(t->tcp, identity, 8, 1) || token(t->tcp, SYNC_MAGIC, 0)) goto out;
-    struct sync_request req = {.magic = htonl(SYNC_MAGIC),
-                               .mode = htonl(use_rdma ? RDMA_MODE : SENDFILE_MODE)};
-    memcpy(req.engine, g_config.ENGINE, sizeof(req.engine));
-    memcpy(req.check, g_config.CHECK_MODE, sizeof(req.check));
+    if (sync_io(t->tcp, identity, 8, 1)) goto out;                                                           //发送全量同步请求
     struct sync_file header;
-    if (sync_io(t->tcp, &req, sizeof(req), 1) ||
-        sync_io(t->tcp, &header, sizeof(header), 0) || ntohl(header.magic) != SYNC_MAGIC) goto out;
-    if (ntohl(header.incremental) > 1) goto out;
-    t->incremental = ntohl(header.incremental);
+    if (sync_io(t->tcp, &header, sizeof(header), 0) || ntohl(header.magic) != SYNC_MAGIC) goto out;
     uint64_t size = ((uint64_t)ntohl(header.size_hi) << 32) | ntohl(header.size_lo);
     if (size > INT64_MAX) goto out;
-    int rc = use_rdma ? sync_rdma_transfer(rdma, t->tcp, t->file, size, 0) :
+    int rc = use_rdma ? sync_rdma_transfer(rdma, t->tcp, t->file, size, 0) :                                 //根据同步模式开始接受
                         receive_file(t->tcp, t->file, size);
     uint32_t crc;
     if (rc || fsync(t->file) || file_crc(t->file, &crc) || crc != ntohl(header.crc)) goto out;
@@ -421,18 +411,22 @@ int kvs_sync_slave_start(void)
 {
     if (strcmp(g_config.role, "slave")) return 0;
     char path[] = "/tmp/kvs-fullsync-slave-XXXXXX";
-    struct slave_transfer t = {.tcp = -1, .file = mkstemp(path), .result = -1};
+
+    struct slave_transfer t = {
+        .tcp = -1,
+        .file = mkstemp(path),
+        .result = -1
+    };
+
     if (t.file < 0) return -1;
     pthread_t worker;
     int result = -1;
-    if (pthread_create(&worker, NULL, slave_receive, &t)) goto out;
+    if (pthread_create(&worker, NULL, slave_receive, &t)) goto out;                                            //创建接收线程进行接收
     pthread_join(worker, NULL);
-    if (t.result || kvs_sync_install(path)) goto out;
-    if (token(t.tcp, SYNC_MAGIC, 1) || token(t.tcp, SYNC_MAGIC, 0)) goto out;
-    if (t.incremental) {
-        kvs_repl_slave_attach(t.tcp);
-        t.tcp = -1;
-    }
+    if (t.result || kvs_sync_install(path)) goto out;                                                          //加载快照
+    if (token(t.tcp, SYNC_MAGIC, 1)) goto out;                                                                 //通知主节点加载完成
+    kvs_repl_slave_attach(t.tcp);                                                                              //把 t.tcp 保存到全局变量 upstream, 供后续接收主节点的增量命令, 复用当前 TCP 连接
+    t.tcp = -1;
     result = 0;
 out:
     if (t.tcp >= 0) close(t.tcp);

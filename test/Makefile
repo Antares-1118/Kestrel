@@ -3,11 +3,14 @@ CFLAGS := -Wall -Wextra -O2
 INCLUDES := -I../src -I../src/RESP2
 
 COMMON_SRCS := ../src/RESP2/kvs_resp.c ../src/kvs_mempool.c
-TARGETS := insert_data save_qps long_command_test get_data mem_test rdma_bench sendfile_bench
+TARGETS := insert_data save_qps long_command_test get_data mem_test rdma_bench sendfile_bench replication_queue_test
 
 .PHONY: all clean
 
 all: $(TARGETS)
+
+replication_queue_test: replication_queue_test.c ../src/replication/stream.c ../src/replication/stream.h
+	$(CC) $(CFLAGS) $(INCLUDES) replication_queue_test.c ../src/replication/stream.c -o $@
 
 insert_data: insert_data.c $(COMMON_SRCS)
 	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@
