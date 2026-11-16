@@ -2,11 +2,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 #include "kvstore.h"
 #include "RESP2/kvs_resp.h"
@@ -156,7 +154,7 @@ pid_t kvs_sync_snapshot(const char *path)
     return child;
 }
 
-int kvs_sync_install(const char *path)
+int kvs_sync_install(const char *path)  //加载收到的快照(create)，并替换从节点当前的内存数据
 {
     void *replacement = mem_calloc(1, active_engine.instance_size);
     if (!replacement) return -1;
@@ -172,42 +170,6 @@ int kvs_sync_install(const char *path)
 }
 
 static pid_t bgsave_pid = -1;
-static char bgsave_status_path[PATH_MAX];
-static char bgsave_status_temp_path[PATH_MAX];
-
-static uint64_t timespec_to_ns(const struct timespec *value)
-{
-    return (uint64_t)value->tv_sec * UINT64_C(1000000000) +
-           (uint64_t)value->tv_nsec;
-}
-
-static int write_bgsave_status(const char *status)
-{
-    size_t length = strlen(status);
-    size_t written = 0;
-    int fd;
-
-    fd = open(bgsave_status_temp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0)
-        return -1;
-    while (written < length) {
-        ssize_t result = write(fd, status + written, length - written);
-        if (result < 0 && errno == EINTR)
-            continue;
-        if (result <= 0) {
-            close(fd);
-            unlink(bgsave_status_temp_path);
-            return -1;
-        }
-        written += (size_t)result;
-    }
-    if (close(fd) != 0 ||
-        rename(bgsave_status_temp_path, bgsave_status_path) != 0) {
-        unlink(bgsave_status_temp_path);
-        return -1;
-    }
-    return 0;
-}
 
 static void reap_bgsave(void)
 {
@@ -222,7 +184,6 @@ static void reap_bgsave(void)
         return;
 
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {//子进程非正常退出或退出码非0,bgsave失败
-        (void)write_bgsave_status("FAILED\n");
         fprintf(stderr, "Background save failed\n");
     }
     bgsave_pid = -1;
@@ -231,7 +192,6 @@ static void reap_bgsave(void)
 static int start_bgsave(void)
 {
     pid_t pid;
-    int length;
 
     reap_bgsave();//回收已有结束的子进程
     if (bgsave_pid > 0)//已有子进程正在SAVE
@@ -242,71 +202,12 @@ static int start_bgsave(void)
         rdb_snapshot_fd_init(file_path) != 0)
         return -1;
 
-    length = snprintf(bgsave_status_path, sizeof(bgsave_status_path),//准备状态文件
-                      "%s.bgsave.status", file_path);
-    if (length < 0 || (size_t)length >= sizeof(bgsave_status_path))
-        return -1;
-    length = snprintf(bgsave_status_temp_path,
-                      sizeof(bgsave_status_temp_path), "%s.tmp",
-                      bgsave_status_path);//准备状态更新文件
-    if (length < 0 || (size_t)length >= sizeof(bgsave_status_temp_path))
-        return -1;
-    if (write_bgsave_status("RUNNING\n") != 0)
-        return -1;
-
     pid = fork();
     if (pid < 0) {
-        (void)write_bgsave_status("FAILED\n");
         return -1;
     }
     if (pid == 0) {
-        struct timespec start_time;
-        struct timespec finish_time;
-        const rdb_save_metrics_t *metrics;
-        char status[512];
-        int result;
-
-        rdb_save_metrics_reset();
-        if (clock_gettime(CLOCK_MONOTONIC, &start_time) != 0)
-            result = -1;
-        else
-            result = active_engine.ops->save(active_engine.instance,
-                                             file_path);
-        if (result == 0) {
-            int length;
-
-            if (clock_gettime(CLOCK_MONOTONIC, &finish_time) != 0)
-                result = -1;
-            metrics = rdb_save_metrics_get();
-            length = snprintf(status, sizeof(status),
-                              "SAVED %" PRIu64 " %" PRIu64
-                              " %" PRIu64 " %" PRIu64 " %" PRIu64
-                              " %" PRIu64 " %" PRIu64 " %" PRIu64
-                              " %" PRIu64 " %" PRIu64 " %" PRIu64
-                              " %" PRIu64 " %" PRIu64 " %" PRIu64
-                              " %" PRIu64 "\n",
-                              timespec_to_ns(&start_time),
-                              timespec_to_ns(&finish_time),
-                              metrics->open_ns,
-                              metrics->writer_init_ns,
-                              metrics->writer_setup_ns,
-                              metrics->buffer_alloc_ns,
-                              metrics->ring_init_ns,
-                              metrics->crc_init_ns,
-                              metrics->serialize_ns,
-                              metrics->io_wait_ns,
-                              metrics->buffer_wait_ns,
-                              metrics->fdatasync_ns,
-                              metrics->rename_ns,
-                              metrics->writer_destroy_ns,
-                              metrics->close_ns);
-            if (result == 0 &&
-                (length < 0 || (size_t)length >= sizeof(status) ||
-                 write_bgsave_status(status) != 0))
-                result = -1;
-        }
-        if (result != 0)
-            (void)write_bgsave_status("FAILED\n");
+        int result = active_engine.ops->save(active_engine.instance, file_path);
         _exit(result == 0 ? 0 : 1);
     }
 
@@ -595,8 +496,7 @@ int execute_request(resp_request_t *request, response_buffer_t *response){
 		return SET_LITERAL_RESPONSE(response, "-ERR invalid replication command\r\n");
 	if (writing && !request->from_master && !strcmp(g_config.role, "slave"))
 		return SET_LITERAL_RESPONSE(response, "-READONLY replica rejects client writes\r\n");
-	int ret = kvs_filter_protocol(request->argv, request->argc,
-	                              response, request);
+	int ret = kvs_filter_protocol(request->argv, request->argc, response, request);
 	/* 仅在写入和既有持久化处理成功后捕获，不转发失败命令或从节点回放。 */
 	if (writing && ret == 5 && response->data && !memcmp(response->data, "+OK\r\n", 5) &&
 	    !strcmp(g_config.role, "master") && kvs_repl_active()) {

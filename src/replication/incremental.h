@@ -12,6 +12,6 @@ void kvs_repl_abort(struct repl_session *s);
 void kvs_repl_publish(const void *data, size_t len);
 void kvs_repl_invalidate(void);
 void kvs_repl_slave_attach(int fd);
-int kvs_repl_take_upstream(void);
+int kvs_repl_take_master_fd(void);
 void kvs_sync_pause(uint64_t msecs);
 #endif

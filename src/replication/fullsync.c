@@ -26,7 +26,8 @@
 #include <unistd.h>
 #include <zlib.h>
 
-#define SYNC_MAGIC 0x4b565331U
+#define SYNC_FILE_MAGIC 0x4b565346U
+#define SYNC_FIN "KVSYNC02"
 /* 接收就绪、内存接收完成和引擎加载完成分别确认。 */
 #define SYNC_RECEIVE_READY 0x4b565232U
 #define SYNC_MEMORY_RECEIVED 0x4b564433U
@@ -286,7 +287,7 @@ static void *master_transfer(void *arg)                                         
     uint64_t size = st.st_size;
 
     struct sync_file header = {                                                                 //全量快照文件头变量,包括协议标识,文件大小
-        htonl(SYNC_MAGIC), 
+        htonl(SYNC_FILE_MAGIC), 
         htonl(size >> 32), 
         htonl(size), 
         htonl(crc)
@@ -295,7 +296,11 @@ static void *master_transfer(void *arg)                                         
     if (sync_io(t->tcp, &header, sizeof(header), 1)) goto out;                                  //主节点向从节点fd发送rdb文件头
     int rc = rdma ? sync_rdma_transfer(rdma, t->tcp, t->file, size, 1) :                        //RDMA模式下执行sync_rdma_transfer()发送文件,否则执行send_file
                     send_file(t->tcp, t->file, size);
-    if (rc || token(t->tcp, SYNC_MAGIC, 0)) goto out;                                           //rc返回非0,表示发送成功,随后接收从节点加载完成后发来的SYNC_MAGIC结束全量同步,开始增量同步
+    if (rc) goto out;
+    char finished[sizeof(SYNC_FIN) - 1];
+    /* 接收并校验从节点加载完成通知，不包含字符串末尾的空字符。 */
+    if (sync_io(t->tcp, finished, sizeof(finished), 0) ||
+        memcmp(finished, SYNC_FIN, sizeof(finished))) goto out;
     t->result = 0;
 out:
     sync_rdma_close(rdma);
@@ -379,7 +384,7 @@ static void *slave_receive(void *arg)                                           
     int use_rdma = !strcmp(g_config.sync_transport, "rdma");                                                //判断是否启用rdma同步
     struct sync_rdma *rdma = NULL;
     t->result = -1;
-    t->tcp = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);                                               //与主节点建立tcp🔗
+    t->tcp = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);                                               //与主节点建立tcp
     if (t->tcp < 0) goto out;
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(g_config.port)};
     inet_pton(AF_INET, g_config.master_host, &addr.sin_addr);
@@ -394,7 +399,7 @@ static void *slave_receive(void *arg)                                           
     char identity[] = KVS_SYNC_ID;
     if (sync_io(t->tcp, identity, 8, 1)) goto out;                                                           //发送全量同步请求
     struct sync_file header;
-    if (sync_io(t->tcp, &header, sizeof(header), 0) || ntohl(header.magic) != SYNC_MAGIC) goto out;
+    if (sync_io(t->tcp, &header, sizeof(header), 0) || ntohl(header.magic) != SYNC_FILE_MAGIC) goto out;
     uint64_t size = ((uint64_t)ntohl(header.size_hi) << 32) | ntohl(header.size_lo);
     if (size > INT64_MAX) goto out;
     int rc = use_rdma ? sync_rdma_transfer(rdma, t->tcp, t->file, size, 0) :                                 //根据同步模式开始接受
@@ -424,8 +429,9 @@ int kvs_sync_slave_start(void)
     if (pthread_create(&worker, NULL, slave_receive, &t)) goto out;                                            //创建接收线程进行接收
     pthread_join(worker, NULL);
     if (t.result || kvs_sync_install(path)) goto out;                                                          //加载快照
-    if (token(t.tcp, SYNC_MAGIC, 1)) goto out;                                                                 //通知主节点加载完成
-    kvs_repl_slave_attach(t.tcp);                                                                              //把 t.tcp 保存到全局变量 upstream, 供后续接收主节点的增量命令, 复用当前 TCP 连接
+    char finished[] = SYNC_FIN;
+    if (sync_io(t.tcp, finished, sizeof(finished) - 1, 1)) goto out;                                           //通知主节点加载完成
+    kvs_repl_slave_attach(t.tcp);                                                                              //把 t.tcp 保存到全局变量 master_fd, 供后续接收主节点的增量命令, 复用当前 TCP 连接
     t.tcp = -1;
     result = 0;
 out:

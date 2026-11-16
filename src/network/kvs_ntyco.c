@@ -21,11 +21,11 @@
 #define CLIENT_ARG_CACHE_SIZE 8
 
 typedef struct{
-	char *buf;
-	int capacity;//总容量
-	int offset;//未消费数据起始偏移
-	int len;//当前数据长度
-}recv_buf_t;//动态扩容缓冲区
+	char *buf;									//起始地址
+	int capacity;								//总容量
+	int offset;									//未消费数据起始偏移
+	int len;									//当前数据长度
+}recv_buf_t;									//动态扩容缓冲区
 
 typedef struct {
 	int fd;
@@ -82,13 +82,12 @@ int response_buf_append(recv_buf_t *response_buf, const char *tmp_buf, int recv_
 	return response_buf->len;
 }
 
-static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)
+static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)							//函数确保缓冲区在已有数据之外，还能容纳至少 extra 字节的新数据；空间不足时扩容
 {
 	if (recv_buf == NULL || extra <= 0 || recv_buf->len < 0)
 		return -1;
 
-	size_t required = (size_t)recv_buf->offset + (size_t)recv_buf->len +
-                  (size_t)extra;//buffer总容量
+	size_t required = (size_t)recv_buf->offset + (size_t)recv_buf->len + (size_t)extra;	// |--已有数据--|offset|--尚未处理的数据(len)--|--新数据(extra)--|
 	if (required > (size_t)INT_MAX)
 		return -1;
 	if (required <= (size_t)recv_buf->capacity)
@@ -103,7 +102,7 @@ static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)
 		new_capacity *= 2;
 	}
 
-	char *new_buf = mem_realloc(recv_buf->buf, (size_t)new_capacity + 1);
+	char *new_buf = mem_realloc(recv_buf->buf, (size_t)new_capacity + 1);				//调整已分配内存的大小
 	if (new_buf == NULL)
 		return -1;
 	recv_buf->buf = new_buf;
@@ -111,8 +110,7 @@ static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)
 	return 0;
 }
 
-static void recv_buf_consume(recv_buf_t *recv_buf, size_t consumed){//缓冲区消费
-	//移除已解析请求,保留缓冲区中尚未处理的粘包数据。
+static void recv_buf_consume(recv_buf_t *recv_buf, size_t consumed){					//移除已解析请求,保留缓冲区中尚未处理的粘包数据, consumed 表示已经处理完、需要从接收缓冲区中移除的字节数
 	if (consumed > (size_t)recv_buf->len)
 		return;
 	recv_buf->offset += (int)consumed;
@@ -125,7 +123,7 @@ static void recv_buf_consume(recv_buf_t *recv_buf, size_t consumed){//缓冲区�
 	}
 }
 
-static int send_all(int fd, const char *buf, size_t len){//发送指定长度
+static int send_all(int fd, const char *buf, size_t len){
 	size_t sent = 0;
 	//循环发送直到完整写出,并在信号中断时继续重试。
 	while (sent < len) {
@@ -156,7 +154,7 @@ void server_reader(void *arg) {
 	int connection_error = 0;
 	const char *failure_reason = "unknown error";
 	int failure_errno = 0;
-	int classified = from_master; /* 主节点连接已握手，直接接收普通 RESP 命令。 */
+	int classified = from_master;
 	int handed_off = 0;
 
 	while (!connection_error) {//接收请求字节流并扩容缓冲区
@@ -177,7 +175,7 @@ void server_reader(void *arg) {
 		recv_buf.len += ret;
 		recv_buf.buf[recv_buf.offset + recv_buf.len] = '\0';
 
-		if (!classified) {
+		if (!classified) {														//未识别时，检查收到的数据是否为同步标记 "KVSYNC01", 如果是, 开启全量同步线程
 			if (recv_buf.buf[0] == KVS_SYNC_ID[0]) {
 				if (recv_buf.len < 8) continue;
 				if (recv_buf.len == 8 && !memcmp(recv_buf.buf, KVS_SYNC_ID, 8))
@@ -277,7 +275,7 @@ void server_reader(void *arg) {
 	}
 }
 
-void server(void *arg) {
+void server(void *arg) {//取走客户端连接,为每个客户端连接创建server_reader
 
 	int fd = *(int *)arg;
 	struct sockaddr_in remote;
@@ -357,15 +355,15 @@ int ntyco_start(int port, msg_alloc_handler handler) {
 		mem_free(listen_fd);
 		return -1;
 	}
-	int upstream = kvs_repl_take_upstream();
-	if (upstream >= 0) {
+	int master_fd = kvs_repl_take_master_fd();
+	if (master_fd >= 0) {
 		reader_arg_t *reader_arg = mem_alloc(sizeof(*reader_arg));
-		if (!reader_arg) { close(upstream); return -1; }
-		reader_arg->fd = upstream;
+		if (!reader_arg) { close(master_fd); return -1; }
+		reader_arg->fd = master_fd;
 		reader_arg->from_master = 1;
 		if (nty_coroutine_create(&co, server_reader, reader_arg) != 0) {
 			mem_free(reader_arg);
-			close(upstream);
+			close(master_fd);
 			return -1;
 		}
 	}

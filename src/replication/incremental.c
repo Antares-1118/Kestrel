@@ -25,7 +25,7 @@ struct repl_session {
 //capturing：是否已开始记录增量命令 sender：普通网络转发模式的发送协程指针；eBPF 模式由转发器发送 idle：发送协程是否因无待发命令而挂起，用于新命令到来时唤醒它
 
 static struct repl_session *session;
-static int upstream = -1;
+static int master_fd = -1;
 
 /* 独立进程在此挂载 uprobe；禁止内联和优化删除，参数在探针触发时有效。 */
 __attribute__((noinline, noipa, used, externally_visible))
@@ -100,8 +100,8 @@ static int ipc_request(int fd, unsigned op, int tcp)                            
 
 void kvs_repl_cleanup(void)
 {
-    if (upstream >= 0) close(upstream);
-    upstream = -1;
+    if (master_fd >= 0) close(master_fd);
+    master_fd = -1;
 }
 
 struct repl_session *kvs_repl_prepare(int fd)                                                   //为从节点创建同步会话
@@ -207,7 +207,7 @@ int kvs_repl_active(void)//检查同步会话状态
     return session && session->capturing && !session->stream.failed;
 }
 
-int kvs_repl_ready(struct repl_session *s)//主节点调用, 在从节点加载完快照后发来SYNC_MAGIC消息时, 启动增量发送
+int kvs_repl_ready(struct repl_session *s)//主节点调用, 在从节点加载完快照后发来SYNC_FIN消息时, 启动增量发送
 {
     if (!s || s->stream.failed) return -1;
     if (s->ipc >= 0) {
@@ -261,11 +261,11 @@ void kvs_repl_publish(const void *data, size_t len)
     }
 }
 
-void kvs_repl_slave_attach(int fd) { upstream = fd; }           //把主节点连接的 fd 保存到全局变量 upstream，供从节点后续接收增量命令使用
+void kvs_repl_slave_attach(int fd) { master_fd = fd; }           //把主节点连接的 fd 保存到全局变量 master_fd，供从节点后续接收增量命令使用
 
-int kvs_repl_take_upstream(void)                                //取出保存的主节点连接 fd，并将 upstream 设为 -1，表示连接已被取走 , 用于后续取出连接 fd 后，将它交给新建的 server_reader 协程，并设置 from_master = 1，开始接收主节点的增量命令
+int kvs_repl_take_master_fd(void)                                //取出保存的主节点连接 fd，并将 master_fd 设为 -1，表示连接已被取走 , 用于后续取出连接 fd 后，将它交给新建的 server_reader 协程，并设置 from_master = 1，开始接收主节点的增量命令
 {
-    int fd = upstream;
-    upstream = -1;
+    int fd = master_fd;
+    master_fd = -1;
     return fd;
 }
