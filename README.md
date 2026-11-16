@@ -117,17 +117,17 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ###### 测试方案
 将指定数量的记录插入服务后保存快照，QPS = 插入记录数 / 从开始插入到确认保存完成的总秒数。
 三种模式均使用客户端单调时钟计时，包含插入、保存请求及等待保存完成的时间，不包含建连。
-Redis 后台保存模式包含完成状态的轮询检测延迟。kvstore 模式仅插入数据并发起后台保存，不再统计保存耗时或插入加保存的整体 QPS。
+kvstore 模式发送普通 `SAVE`，读取 `<快照路径>.bgsave.status`，等状态变为 `SAVED` 后结束计时。状态文件只包含 `RUNNING`、`SAVED` 或 `FAILED`，不记录分阶段耗时。整体 QPS = 插入记录数 / 从第一条插入前到检测到保存完成的耗时，包含网络往返和轮询检测延迟。未指定状态文件路径时，自动查找当前目录和上一级目录中的 `*.bgsave.status`；只有找到唯一文件时才使用，未找到或找到多个时提示通过最后一个参数指定。查找在 `SAVE` 请求成功后执行，因此首次保存生成的状态文件也能找到；测试程序需要能够读取服务端的该文件。Redis 后台保存模式同样包含完成状态的轮询检测延迟。
 ```
 启动服务:
 ./kvstore
 
-运行程序（Redis 模式统计插入加保存的整体 QPS，insert 模式统计插入 QPS）:
+运行程序（kvstore 和 Redis 模式统计插入加保存的整体 QPS，insert 模式统计插入 QPS）:
 ./test/save_qps [kvstore|redis-save|redis-bgsave|insert] <ip> <port> <record-count>
 
 # 不指定模式时默认使用 kvstore
 ./test/save_qps <ip> <port> <record-count>
-./test/save_qps kvstore <ip> <port> <record-count>
+./test/save_qps kvstore <ip> <port> <record-count> [status-file]
 ./test/save_qps redis-save <ip> <port> <record-count>
 ./test/save_qps redis-bgsave <ip> <port> <record-count>
 ./test/save_qps insert <ip> <port> <record-count>
@@ -137,11 +137,14 @@ Redis 后台保存模式包含完成状态的轮询检测延迟。kvstore 模式
 
 |Data|kvstore|redis-save|redis-bgsave|
 |---|---|---|---|
-|100w|26690|25160|24579|
-|10w|26533|24448|23880|
-|1w|27103|24842|21435|
-|1k|25038|22164|10928|
-kvstore仅插入不保存情况的qps为**26800**
+|100w|45791|44137|42729|
+|10w|44246|43256|40627|
+|1w|43349|42654|36004|
+|1k|39027|35433|16333|
+kvstore仅插入不保存情况的qps为**46318**
+
+
+
 
 <details>
 <summary>save数据量不同时,每次save操作各步骤平均占比：</summary>
