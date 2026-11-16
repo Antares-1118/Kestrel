@@ -114,7 +114,7 @@ static long probe_offset(const char *path) //读取 ELF 符号表, 找到挂载�
 {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    Elf *elf = (fd, ELF_C_READ, NULL); //创建 ELF 解析对象,返回指针
+    Elf *elf = elf_begin(fd, ELF_C_READ, NULL); //创建 ELF 解析对象,返回指针
     Elf_Scn *section = NULL;           //定义 ELF节 的指针,用于遍历
     long result = -1;
     if (!elf) goto out;

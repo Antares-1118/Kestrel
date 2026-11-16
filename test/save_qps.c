@@ -2,6 +2,7 @@
 #define INSERT_DATA_NO_MAIN
 #include "insert_data.c"
 #include <time.h>
+#include <glob.h>
 
 #define BGSAVE_POLL_INTERVAL_US 100
 #define BGSAVE_TIMEOUT_SECONDS 600
@@ -159,6 +160,87 @@ static int valid_record_count(uint64_t count)
            count == UINT64_C(1000);
 }
 
+static int wait_bgsave_complete(const char *path)
+{
+    uint64_t begin = monotonic_ns();
+    if (!begin) return -1;
+    for (;;) {
+        char status[32];
+        FILE *file = fopen(path, "r");
+        if (!file) {
+            perror(path);
+            return -1;
+        }
+        int read_ok = fgets(status, sizeof(status), file) != NULL;
+        fclose(file);
+        if (!read_ok) return -1;
+        if (!strcmp(status, "SAVED\n")) return 0;
+        if (strcmp(status, "RUNNING\n")) {
+            fprintf(stderr, "background SAVE failed or invalid status: %s", status);
+            return -1;
+        }
+        uint64_t now = monotonic_ns();
+        if (!now || now - begin >= (uint64_t)BGSAVE_TIMEOUT_SECONDS * UINT64_C(1000000000)) {
+            fprintf(stderr, "background SAVE timed out\n");
+            return -1;
+        }
+        poll_pause();
+    }
+}
+
+static int wait_bgsave_auto(const char *path)
+{
+    if (path) return wait_bgsave_complete(path);
+
+    glob_t matches = {0};
+    int rc = glob("*.bgsave.status", GLOB_ERR, NULL, &matches);
+    if (rc != 0 && rc != GLOB_NOMATCH) {
+        fprintf(stderr, "cannot search current directory for SAVE status\n");
+        globfree(&matches);
+        return -1;
+    }
+    rc = glob("../*.bgsave.status", GLOB_ERR | GLOB_APPEND, NULL, &matches);
+    if (rc != 0 && rc != GLOB_NOMATCH) {
+        fprintf(stderr, "cannot search parent directory for SAVE status\n");
+        globfree(&matches);
+        return -1;
+    }
+    if (matches.gl_pathc != 1) {
+        fprintf(stderr, "found %zu SAVE status files in current/parent directories; "
+                        "specify the server's status-file path\n", matches.gl_pathc);
+        for (size_t i = 0; i < matches.gl_pathc; ++i)
+            fprintf(stderr, "  %s\n", matches.gl_pathv[i]);
+        globfree(&matches);
+        return -1;
+    }
+    rc = wait_bgsave_complete(matches.gl_pathv[0]);
+    globfree(&matches);
+    return rc;
+}
+
+static int resp_echo_direct(int connfd, recv_buffer_t *buffer)
+{
+    static char request[] =
+        "*2\r\n$4\r\nECHO\r\n$5\r\nhello\r\n";
+    char header[MAX_MSG_LENGTH];
+    char response[MAX_MSG_LENGTH];
+    char *end = NULL;
+    unsigned long long length;
+
+    if (send_msg(connfd, request, sizeof(request) - 1) != (int)(sizeof(request) - 1))
+        return -1;
+    int header_len = recv_line(connfd, buffer, header, sizeof(header));
+    if (header_len < 4 || header[0] != '$')
+        return -1;
+    header[header_len - 2] = '\0';
+    errno = 0;
+    length = strtoull(header + 1, &end, 10);
+    if (errno || end == header + 1 || *end || length != 5)
+        return -1;
+    int response_len = recv_line(connfd, buffer, response, sizeof(response));
+    return response_len == 7 && !memcmp(response, "hello\r\n", 7) ? 0 : -1;
+}
+
 int main(int argc, char *argv[])
 {
     recv_buffer_t recv_buffer = {0};
@@ -168,19 +250,22 @@ int main(int argc, char *argv[])
     uint64_t total_qps;
     uint64_t total_time_us;
     const char *server_ip;
+    const char *status_path = NULL;
     int argument_base = 1;
     int connfd;
     int ret = -1;
 
     if (argc > 1 && parse_mode(argv[1], &mode) == 0)
         argument_base = 2;
-    if (argc != argument_base + 3) {
+    if (argc != argument_base + 3 &&
+        !(mode == MODE_KVSTORE && argc == argument_base + 4)) {
         fprintf(stderr, "usage: %s [kvstore|redis-save|redis-bgsave|echo|insert] "
-                        "<server-ip> <server-port> <record-count>\n", argv[0]);
+                        "<server-ip> <server-port> <record-count> [status-file]\n", argv[0]);
         fprintf(stderr, "record-count: 1000000, 100000, 10000 or 1000; echo accepts any positive count\n");
         return -1;
     }
     server_ip = argv[argument_base];
+    if (argc == argument_base + 4) status_path = argv[argument_base + 3];
 
     if (parse_uint64(argv[argument_base + 1], &port) != 0 ||
         port == 0 || port > 65535) {
@@ -200,20 +285,13 @@ int main(int argc, char *argv[])
     if (connfd < 0)
         goto out_mem;
 
-    /* ECHO 使用原有解析和编码流程，逐条发送并验证回复，不触发保存。 */
+    /* ECHO 直接构造固定 RESP，逐条发送并验证回复，不触发保存。 */
     if (mode == MODE_ECHO) {
         uint64_t begin = monotonic_ns();
         if (!begin) goto out_socket;
         for (uint64_t i = 0; i < record_count; ++i) {
-            char *payload = NULL;
-            if (resp_bulk_command(connfd, &recv_buffer, "ECHO hello", &payload) != 0)
+            if (resp_echo_direct(connfd, &recv_buffer) != 0)
                 goto out_socket;
-            int matched = strcmp(payload, "hello") == 0;
-            mem_free(payload);
-            if (!matched) {
-                fprintf(stderr, "invalid ECHO response at request %" PRIu64 "\n", i + 1);
-                goto out_socket;
-            }
         }
         uint64_t end = monotonic_ns();
         if (!end || end < begin) goto out_socket;
@@ -228,14 +306,8 @@ int main(int argc, char *argv[])
     uint64_t insert_started_ns = monotonic_ns();
     if (!insert_started_ns) goto out_socket;
     for (uint64_t value = 1; value <= record_count; value++) {
-        char command[64];
-
-        snprintf(command, sizeof(command), "SET %06" PRIu64
-                 " user%06" PRIu64, value, value);
-        if (resp_insert(connfd, &recv_buffer, command) != 0) {
-            fprintf(stderr, "insert stopped at value %" PRIu64 "\n", value);
+        if (resp_insert_value(connfd, &recv_buffer, value) != 0)
             goto out_socket;
-        }
     }
 
     if (mode == MODE_INSERT) {
@@ -250,11 +322,9 @@ int main(int argc, char *argv[])
     }
 
     if (mode == MODE_KVSTORE) {
-        if (resp_insert(connfd, &recv_buffer, "SAVE") != 0)
+        if (resp_insert(connfd, &recv_buffer, "SAVE") != 0 ||
+            wait_bgsave_auto(status_path) != 0)
             goto out_socket;
-        printf("records=%" PRIu64 ", background SAVE request accepted\n", record_count);
-        ret = 0;
-        goto out_socket;
     } else {
         uint64_t start_ns = monotonic_ns();
         const char *command = mode == MODE_REDIS_SAVE ? "SAVE" : "BGSAVE";
@@ -280,7 +350,9 @@ int main(int argc, char *argv[])
            " us, qps=%" PRIu64 "\n",
            record_count, total_time_us, total_qps);
     ret = 0;
-
+    remove("../kvs_file");
+    remove("../kvs_file.bgsave.status");
+    remove("/home/hjz/linux_hyper/kvstore/dump.rdb");
 out_socket:
     close(connfd);
 out_mem:

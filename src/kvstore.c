@@ -170,6 +170,23 @@ int kvs_sync_install(const char *path)  //加载收到的快照(create)，并替
 }
 
 static pid_t bgsave_pid = -1;
+static char bgsave_status_path[PATH_MAX];
+
+static int write_bgsave_status(const char *status)
+{
+    char temp[PATH_MAX];
+    int n = snprintf(temp, sizeof(temp), "%s.tmp", bgsave_status_path);
+    if (n < 0 || (size_t)n >= sizeof(temp)) return -1;
+    FILE *file = fopen(temp, "w");
+    if (!file) return -1;
+    int failed = fputs(status, file) == EOF;
+    if (fclose(file) != 0) failed = 1;
+    if (failed || rename(temp, bgsave_status_path) != 0) {
+        unlink(temp);
+        return -1;
+    }
+    return 0;
+}
 
 static void reap_bgsave(void)
 {
@@ -184,6 +201,7 @@ static void reap_bgsave(void)
         return;
 
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {//子进程非正常退出或退出码非0,bgsave失败
+        (void)write_bgsave_status("FAILED\n");
         fprintf(stderr, "Background save failed\n");
     }
     bgsave_pid = -1;
@@ -202,12 +220,21 @@ static int start_bgsave(void)
         rdb_snapshot_fd_init(file_path) != 0)
         return -1;
 
+    int length = snprintf(bgsave_status_path, sizeof(bgsave_status_path),
+                          "%s.bgsave.status", file_path);
+    if (length < 0 || (size_t)length >= sizeof(bgsave_status_path) ||
+        write_bgsave_status("RUNNING\n") != 0)
+        return -1;
+
     pid = fork();
     if (pid < 0) {
+        (void)write_bgsave_status("FAILED\n");
         return -1;
     }
     if (pid == 0) {
         int result = active_engine.ops->save(active_engine.instance, file_path);
+        if (write_bgsave_status(result == 0 ? "SAVED\n" : "FAILED\n") != 0)
+            result = -1;
         _exit(result == 0 ? 0 : 1);
     }
 
