@@ -117,17 +117,17 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ###### 测试方案
 将指定数量的记录插入服务后保存快照，QPS = 插入记录数 / 从开始插入到确认保存完成的总秒数。
 三种模式均使用客户端单调时钟计时，包含插入、保存请求及等待保存完成的时间，不包含建连。
-后台保存模式包含完成状态的轮询检测延迟
+Redis 后台保存模式包含完成状态的轮询检测延迟。kvstore 模式仅插入数据并发起后台保存，不再统计保存耗时或插入加保存的整体 QPS。
 ```
 启动服务:
 ./kvstore
 
-运行测速程序，记录不同数据规模下插入加保存的整体 QPS:
+运行程序（Redis 模式统计插入加保存的整体 QPS，insert 模式统计插入 QPS）:
 ./test/save_qps [kvstore|redis-save|redis-bgsave|insert] <ip> <port> <record-count>
 
 # 不指定模式时默认使用 kvstore
 ./test/save_qps <ip> <port> <record-count>
-./test/save_qps kvstore <ip> <port> <record-count> [status-file]
+./test/save_qps kvstore <ip> <port> <record-count>
 ./test/save_qps redis-save <ip> <port> <record-count>
 ./test/save_qps redis-bgsave <ip> <port> <record-count>
 ./test/save_qps insert <ip> <port> <record-count>
