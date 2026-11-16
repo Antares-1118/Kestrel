@@ -538,7 +538,7 @@ int main(int argc, char **argv){
 
     init_kvengine();
 
-    kvs_sync_slave_start();
+    kvs_sync_slave();
 
     ntyco_start(g_config.port, execute_request);
 

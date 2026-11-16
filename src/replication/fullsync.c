@@ -297,10 +297,6 @@ static void *master_transfer(void *arg)                                         
     int rc = rdma ? sync_rdma_transfer(rdma, t->tcp, t->file, size, 1) :                        //RDMA模式下执行sync_rdma_transfer()发送文件,否则执行send_file
                     send_file(t->tcp, t->file, size);
     if (rc) goto out;
-    char finished[sizeof(SYNC_FIN) - 1];
-    /* 接收并校验从节点加载完成通知，不包含字符串末尾的空字符。 */
-    if (sync_io(t->tcp, finished, sizeof(finished), 0) ||
-        memcmp(finished, SYNC_FIN, sizeof(finished))) goto out;
     t->result = 0;
 out:
     sync_rdma_close(rdma);
@@ -353,14 +349,20 @@ int kvs_sync_master(int fd)                                                     
     }
     while (!atomic_load(&transfer->done)) kvs_sync_pause(10);                                       //检验传输是否完成, 让出式等待
     pthread_join(worker, NULL);                                                                     //阻塞等待worker结束,回收资源
-    success = transfer->result == 0;                        
-    if (!success)
-        fprintf(stderr, "fullsync: fd=%d transport=%s %s\n", fd,
-            mode == RDMA_MODE ? "rdma-write" : "sendfile",
-            transfer->result ? "failed" : "loaded and acknowledged");
+    int transfer_result = transfer->result;
     free(transfer);
+    if (transfer_result) {
+        fprintf(stderr, "fullsync: fd=%d transport=%s failed\n", fd,
+                mode == RDMA_MODE ? "rdma-write" : "sendfile");
+        goto out;
+    }
+    /* 传输线程退出后，由同步协程接收从节点加载完成通知。 */
+    char finished[sizeof(SYNC_FIN) - 1];
+    if (sync_io(fd, finished, sizeof(finished), 0) ||
+        memcmp(finished, SYNC_FIN, sizeof(finished))) goto out;
+    success = 1;
     if (success && session) {
-        if (kvs_repl_ready(session) == 0) {                                                         //全量快照生成结束后, 进程间通信, 向ebpf转发器发送REPL_READY, 或者启动转发协程
+        if (kvs_repl_ready(session) == 0) {                                                         //确认从节点加载完成后，通知转发器或启动增量发送协程
             session = NULL;
             handed_off = 1;
         } else success = 0;
@@ -384,20 +386,8 @@ static void *slave_receive(void *arg)                                           
     int use_rdma = !strcmp(g_config.sync_transport, "rdma");                                                //判断是否启用rdma同步
     struct sync_rdma *rdma = NULL;
     t->result = -1;
-    t->tcp = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);                                               //与主节点建立tcp
-    if (t->tcp < 0) goto out;
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(g_config.port)};
-    inet_pton(AF_INET, g_config.master_host, &addr.sin_addr);
-    if (connect(t->tcp, (struct sockaddr *)&addr, sizeof(addr))) {
-        if (errno != EINPROGRESS || wait_socket(t->tcp, POLLOUT, milliseconds() + SYNC_TIMEOUT)) goto out;
-        int error = 0;
-        socklen_t len = sizeof(error);
-        if (getsockopt(t->tcp, SOL_SOCKET, SO_ERROR, &error, &len) || error) goto out;
-    }
     /* 先按 TCP 本地地址选择 RDMA 设备，收到文件大小后再注册完整接收内存。 */   
     if (use_rdma && !(rdma = sync_rdma_open(t->tcp))) goto out;                                              //初始化rdma
-    char identity[] = KVS_SYNC_ID;
-    if (sync_io(t->tcp, identity, 8, 1)) goto out;                                                           //发送全量同步请求
     struct sync_file header;
     if (sync_io(t->tcp, &header, sizeof(header), 0) || ntohl(header.magic) != SYNC_FILE_MAGIC) goto out;
     uint64_t size = ((uint64_t)ntohl(header.size_hi) << 32) | ntohl(header.size_lo);
@@ -412,7 +402,7 @@ out:
     return NULL;
 }
 
-int kvs_sync_slave_start(void)
+int kvs_sync_slave(void)
 {
     if (strcmp(g_config.role, "slave")) return 0;
     char path[] = "/tmp/kvs-fullsync-slave-XXXXXX";
@@ -426,6 +416,19 @@ int kvs_sync_slave_start(void)
     if (t.file < 0) return -1;
     pthread_t worker;
     int result = -1;
+    /* 启动入口负责建立连接并发起同步，随后交给后台线程接收快照。 */
+    t.tcp = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);                                                  //与主节点建立tcp
+    if (t.tcp < 0) goto out;
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(g_config.port)};
+    inet_pton(AF_INET, g_config.master_host, &addr.sin_addr);
+    if (connect(t.tcp, (struct sockaddr *)&addr, sizeof(addr))) {
+        if (errno != EINPROGRESS || wait_socket(t.tcp, POLLOUT, milliseconds() + SYNC_TIMEOUT)) goto out;
+        int error = 0;
+        socklen_t len = sizeof(error);
+        if (getsockopt(t.tcp, SOL_SOCKET, SO_ERROR, &error, &len) || error) goto out;
+    }
+    char identity[] = KVS_SYNC_ID;
+    if (sync_io(t.tcp, identity, sizeof(identity) - 1, 1)) goto out;                                           //发送同步请求
     if (pthread_create(&worker, NULL, slave_receive, &t)) goto out;                                            //创建接收线程进行接收
     pthread_join(worker, NULL);
     if (t.result || kvs_sync_install(path)) goto out;                                                          //加载快照
