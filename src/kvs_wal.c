@@ -178,6 +178,10 @@ char *file2log(const char *path){
     //
     size_t res_len = strlen(copy);
     char *result = mem_alloc(res_len + 5);
+    if (!result) {
+        mem_free(copy);
+        return NULL;
+    }
     sprintf(result, "%s.log", copy);
     mem_free(copy);
     return result;
@@ -205,7 +209,10 @@ char* init_wal(char* file_path){
     if(log_path==NULL) return NULL;
     
     FILE *log = fopen(log_path, "w");
-    if(log==NULL) return NULL;
+    if(log==NULL) {
+        mem_free(log_path);
+        return NULL;
+    }
 
     fclose(log);
 

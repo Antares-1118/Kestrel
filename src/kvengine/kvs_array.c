@@ -26,7 +26,7 @@ int kvs_array_create(kvs_array_t *inst, const char *file_path){
         return -1;
     }
 
-    inst->table = mem_alloc(KVS_ARRAY_SIZE * sizeof(struct kvs_array_item_s));
+    inst->table = mem_calloc(KVS_ARRAY_SIZE, sizeof(struct kvs_array_item_s));
     if(inst->table == NULL) return -1;
 
     inst->total = 0;
@@ -45,7 +45,10 @@ int kvs_array_create(kvs_array_t *inst, const char *file_path){
     fclose(fp);
 
     char* log_path = file2log(file_path);
+    if(log_path == NULL) return -1;
     FILE *log = fopen(log_path, "w");
+    mem_free(log_path);
+    if(log == NULL) return -1;
     fclose(log);
 
     return 0;
@@ -54,8 +57,13 @@ int kvs_array_create(kvs_array_t *inst, const char *file_path){
 void kvs_array_destroy(kvs_array_t *inst){
     if(!inst) return;
     if(inst->table){
+        for(int i = 0; i < KVS_ARRAY_SIZE; i++){
+            mem_free(inst->table[i].key);
+            mem_free(inst->table[i].value);
+        }
         mem_free(inst->table);
     }
+    memset(inst, 0, sizeof(*inst));
 }
 
 char* kvs_array_get(kvs_array_t *inst, char *key){
@@ -95,8 +103,11 @@ return > 0, already exist;
     strncpy(kcopy, key, strlen(key));
 
     char *kvalue = mem_alloc(strlen(value) + 1);
+    if(kvalue == NULL){
+        mem_free(kcopy);
+        return -2;
+    }
     memset(kvalue, 0, strlen(value)+1);
-    if(kvalue == NULL) return -2;
     strncpy(kvalue, value, strlen(value));
 
     int i=0;
@@ -105,8 +116,6 @@ return > 0, already exist;
 
             inst->table[i].key = kcopy;
             inst->table[i].value = kvalue;
-            inst->total++;
-
             return 0;
         }
     }
@@ -174,13 +183,12 @@ return > 0, no exit;
         }
         if(strcmp(inst->table[i].key, key) == 0){
 
-            mem_free(inst->table[i].value);
-
             char *kvalue = mem_alloc(strlen(value) + 1);
-            memset(kvalue, 0, strlen(value)+1);
             if(kvalue == NULL) return -2;
+            memset(kvalue, 0, strlen(value)+1);
             strncpy(kvalue, value, strlen(value));
 
+            mem_free(inst->table[i].value);
             inst->table[i].value = kvalue;
 
             return 0;

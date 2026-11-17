@@ -656,7 +656,11 @@ int main(int argc, char **argv){
         return 1;
     }
 
-    init_kvengine();
+    if (init_kvengine() != 0) {
+        dest_kvengine();
+        mem_destroy();
+        return 1;
+    }
 
     kvs_sync_slave();
 

@@ -109,7 +109,10 @@ int kvs_st_create(kvs_skiptable_t *inst, const char* file_path){
     fclose(fp);
 
     char* log_path = file2log(file_path);
+    if(log_path == NULL) return -1;
     FILE *log = fopen(log_path, "w");
+    mem_free(log_path);
+    if(log == NULL) return -1;
     fclose(log);
     return 0;
 
