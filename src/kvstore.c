@@ -419,13 +419,18 @@ static int set_response(response_buffer_t *response,
         return -1;
 
     if (response->capacity <= total) {
-        char *buffer = mem_alloc(total + 1);
+        size_t new_capacity = response->capacity > 0 ? response->capacity : 64;
+        while (new_capacity <= total) {
+            if (new_capacity > SIZE_MAX / 2) { new_capacity = total + 1; break; }
+            new_capacity *= 2;
+        }
+        char *buffer = mem_alloc(new_capacity);
         if (buffer == NULL)
             return -1;
         if (response->data != NULL)
             mem_free(response->data);
         response->data = buffer;
-        response->capacity = total + 1;
+        response->capacity = new_capacity;
     }
 
     response->data[offset++] = '$';
@@ -447,14 +452,19 @@ static int set_response_literal(response_buffer_t *response,
     if (response == NULL || text == NULL || length > (size_t)INT_MAX)
         return -1;
     if (response->capacity <= length) {
-        char *buffer = mem_alloc(length + 1);
+        size_t new_capacity = response->capacity > 0 ? response->capacity : 64;
+        while (new_capacity <= length) {
+            if (new_capacity > SIZE_MAX / 2) { new_capacity = length + 1; break; }
+            new_capacity *= 2;
+        }
+        char *buffer = mem_alloc(new_capacity);
 
         if (buffer == NULL)
             return -1;
         if (response->data != NULL)
             mem_free(response->data);
         response->data = buffer;
-        response->capacity = length + 1;
+        response->capacity = new_capacity;
     }
     memcpy(response->data, text, length);
     response->data[length] = '\0';

@@ -363,11 +363,11 @@ int sync_rdma_transfer(struct sync_rdma *r, int tcp, int file, uint64_t size, in
     if (timed && clock_gettime(CLOCK_MONOTONIC_RAW, &finished) == 0) {
         double seconds = (double)(finished.tv_sec - started.tv_sec) +
                          (finished.tv_nsec - started.tv_nsec) / 1e9;
-        if (seconds > 0)
-            fprintf(stderr, "fullsync: RDMA bytes=%" PRIu64
-                    " throughput=%.3f MiB/s (%.3f Gbit/s)\n",
-                    file_bytes, file_bytes / seconds / 1048576.0,
-                    file_bytes / seconds * 8.0 / 1e9);
+        //if (seconds > 0)
+            //fprintf(stderr, "fullsync: RDMA bytes=%" PRIu64
+                    //" throughput=%.3f MiB/s (%.3f Gbit/s)\n",
+                    //file_bytes, file_bytes / seconds / 1048576.0,
+                    //file_bytes / seconds * 8.0 / 1e9);
     }
     if (sending) {                                                                                   //发送端接收来自接收端的同步状态
         uint32_t status;
