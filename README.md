@@ -141,6 +141,7 @@ kvstore 模式发送普通 `SAVE`，读取 `<快照路径>.bgsave.status`，等�
 |10w|44246|43256|40627|
 |1w|43349|42654|36004|
 |1k|35027|35433|16333|
+
 kvstore仅插入不保存情况的qps为**46318**
 
 
@@ -288,7 +289,7 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 ./test/insert_data <ip> <port> 1 50000
 
 准备连接从节点前，在主节点机器的独立终端启动转发程序（仅 ebpf 模式）:
-sudo ./kvs_forwarder "$(pgrep -x -n kvstore)"           #等待输出 ready
+sudo ./kvs_forwarder "$(pgrep -x -n kvstore)"           #开启仅探测模式--capture-only
 
 启动从节点:
 ./kvstore                      #从节点 config 中 role = slave
