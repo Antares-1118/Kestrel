@@ -13,6 +13,7 @@ typedef struct{
     char master_host[64];
     char sync_transport[16];
     char replication_mode[16];
+    int save_debug;
     
 }AppConfig;
 
