@@ -109,20 +109,41 @@ int connect_tcp_server(const char *ip, unsigned short port)
 static int recv_line(int connfd, recv_buffer_t *buffer,
                      char *line, size_t capacity)
 {
-    size_t length = 0;
+    size_t line_len = 0;
 
-    while (length + 1 < capacity) {
-        if (recv_buffer_read(connfd, buffer, line + length, 1) != 1)
+    while (line_len + 1 < capacity) {
+        size_t available;
+        size_t copy_len;
+        char *newline;
+
+        if (buffer->offset == buffer->length &&
+            recv_buffer_fill(connfd, buffer) != 0)
             return -1;
 
-        length++;
-        if (length >= 2 && line[length - 2] == '\r' && line[length - 1] == '\n') {
-            line[length] = '\0';
-            return (int)length;
+        available = buffer->length - buffer->offset;
+        newline = memchr(buffer->data + buffer->offset, '\n', available);
+        copy_len = newline != NULL
+                       ? (size_t)(newline - (buffer->data + buffer->offset)) + 1
+                       : available;
+
+        if (copy_len > capacity - line_len - 1)
+            return -1;
+
+        memcpy(line + line_len, buffer->data + buffer->offset, copy_len);
+        buffer->offset += copy_len;
+        line_len += copy_len;
+
+        if (newline != NULL) {
+            if (line_len < 2 || line[line_len - 2] != '\r')
+                return -1;
+            line[line_len] = '\0';
+            return (int)line_len;
         }
     }
+
     return -1;
 }
+
 
 /* 接收并校验一条 RESP Bulk String。 */
 static int check_get_response(int connfd, recv_buffer_t *buffer,
@@ -154,23 +175,16 @@ static int check_get_response(int connfd, recv_buffer_t *buffer,
 }
 
 static int resp_get(int connfd, recv_buffer_t *buffer,
-                    const char *command, const char *expected)
+                    const char *key, const char *expected)
 {
-    resp_request_t request = {0};
-    char *encoded = NULL;
-    size_t encoded_len = 0;
-    int ret;
-
-    if (resp_encode_request(command, &request) != 0 ||
-        resp_encode_stream(&request, &encoded, &encoded_len) != 0) {
-        resp_request_free(&request);
+    /* 与 save_qps 的 resp_insert_value 一致，直接在栈上构造 RESP。 */
+    char encoded[128];
+    int encoded_len = snprintf(encoded, sizeof(encoded),
+                               "*2\r\n$3\r\nGET\r\n$%zu\r\n%s\r\n",
+                               strlen(key), key);
+    if (encoded_len < 0 || (size_t)encoded_len >= sizeof(encoded))
         return -1;
-    }
-
-    ret = send_msg(connfd, encoded, (int)encoded_len);
-    mem_free(encoded);
-    resp_request_free(&request);
-    if (ret != (int)encoded_len)
+    if (send_msg(connfd, encoded, encoded_len) != encoded_len)
         return -1;
 
     return check_get_response(connfd, buffer, expected);
@@ -178,7 +192,7 @@ static int resp_get(int connfd, recv_buffer_t *buffer,
 
 static int get_data_testcase(int connfd)
 {
-    char command[32];
+    char key[32];
     char expected[32];
     recv_buffer_t recv_buffer = {0};
     struct timeval tv_begin;
@@ -187,10 +201,10 @@ static int get_data_testcase(int connfd)
     gettimeofday(&tv_begin, NULL);
 
     for (int i = 1; i <= GET_COUNT; i++) {
-        snprintf(command, sizeof(command), "GET %06d", i);
+        snprintf(key, sizeof(key), "%06d", i);
         snprintf(expected, sizeof(expected), "user%06d", i);
 
-        if (resp_get(connfd, &recv_buffer, command, expected) != 0) {
+        if (resp_get(connfd, &recv_buffer, key, expected) != 0) {
             fprintf(stderr,
                     "FAILED at record %d: key=%06d, expected=%s\n",
                     i, i, expected);
