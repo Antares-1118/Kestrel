@@ -44,6 +44,7 @@ typedef int (*msg_alloc_handler)(resp_request_t *request,
 
 extern int reactor_start(unsigned short port, msg_handler handler);
 extern int ntyco_start(int port, msg_alloc_handler handler);
+int kvs_bgsave_reaper_start(void);
 int kvs_identify_command(const char *name, size_t length);
 extern int proactor_start(int port, msg_handler handler);
 

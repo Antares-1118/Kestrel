@@ -367,6 +367,10 @@ int ntyco_start(int port, msg_alloc_handler handler) {
 			return -1;
 		}
 	}
+	if (kvs_bgsave_reaper_start() != 0) {
+		fprintf(stderr, "failed to create BGSAVE reaper coroutine\n");
+		return -1;
+	}
 	nty_schedule_run();
 	return 0;
 }

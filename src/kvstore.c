@@ -14,6 +14,7 @@
 #include "replication/fullsync.h"
 #include "replication/incremental.h"
 #include <signal.h>
+#include "nty_coroutine.h"
 
 extern int config_load(const char *filename, AppConfig *config);
 extern void config_init(AppConfig *config);
@@ -205,6 +206,22 @@ static void reap_bgsave(void)
         fprintf(stderr, "Background save failed\n");
     }
     bgsave_pid = -1;
+}
+
+static void bgsave_reaper(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        reap_bgsave();
+        /* 定时让出执行权，空闲时也回收，且不阻塞客户端协程。 */
+        kvs_sync_pause(100);
+    }
+}
+
+int kvs_bgsave_reaper_start(void)
+{
+    nty_coroutine *co = NULL;
+    return nty_coroutine_create(&co, bgsave_reaper, NULL);
 }
 
 static int start_bgsave(void)
