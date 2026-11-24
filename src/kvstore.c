@@ -35,8 +35,17 @@ extern int mem_track();
 
 int kvs_identify_command(const char *name, size_t length)
 {
-    if (name == NULL)
+    char normalized[5];
+
+    if (name == NULL || length < 3 || length > sizeof(normalized))
         return KVS_CMD_COUNT;
+
+    /* 只归一化命令名，保留原始报文以及键和值的大小写。 */
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        normalized[i] = (char)(c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c);
+    }
+    name = normalized;
 
     switch (length) {
     case 3:

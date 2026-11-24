@@ -316,17 +316,19 @@ static int load_snapshot(kvs_skiptable_t *inst, const char *file_path)
 
 static int replay_request(kvs_skiptable_t *inst, resp_request_t *request)
 {
-    if(request->argc == 3 && strcmp(request->argv[0], "SET") == 0){
+    int cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
+
+    if(request->argc == 3 && cmd == KVS_CMD_SET){
         int ret = kvs_st_set(inst, request->argv[1], request->argv[2]);
         return ret == 1 ? 0 : ret;
     }
 
-    if(request->argc == 2 && strcmp(request->argv[0], "DEL") == 0){
+    if(request->argc == 2 && cmd == KVS_CMD_DEL){
         int ret = kvs_st_delete(inst, request->argv[1]);
         return ret == 1 ? 0 : ret;
     }
 
-    if(request->argc == 3 && strcmp(request->argv[0], "MOD") == 0){
+    if(request->argc == 3 && cmd == KVS_CMD_MOD){
         int ret = kvs_st_mod(inst, request->argv[1], request->argv[2]);
         return ret == 1 ? 0 : ret;
     }
