@@ -1,0 +1,12 @@
+kvs_client
+kvs_file
+kvs_forwarder
+kvstore
+src/replication/capture.bpf.o
+test/get_data
+test/insert_data
+test/long_command_test
+test/mem_test
+test/rdma_bench
+test/save_qps
+test/sendfile_bench
