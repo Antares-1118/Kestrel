@@ -629,7 +629,8 @@ int execute_request(resp_request_t *request, response_buffer_t *response){
 	int ret = kvs_filter_protocol(request->argv, request->argc, response, request);
 	/* 仅在写入和既有持久化处理成功后捕获，不转发失败命令或从节点回放。 */
 	if (writing && ret == 5 && response->data && !memcmp(response->data, "+OK\r\n", 5) &&
-	    !strcmp(g_config.role, "master") && kvs_repl_active()) {
+	    !strcmp(g_config.role, "master") &&
+	    (!strcmp(g_config.replication_mode, "ebpf") || kvs_repl_active())) {
 		if (request->raw && request->raw_len) {
 			/* 临时恢复原地解析修改的分隔符，发布函数在返回前完成复制或探针捕获。 */
 			if (request->argv_inplace)
@@ -672,7 +673,11 @@ int main(int argc, char **argv){
         return 1;
     }
 
-    kvs_sync_slave();
+    if (kvs_sync_slave() != 0) {
+        dest_kvengine();
+        mem_destroy();
+        return 1;
+    }
 
     ntyco_start(g_config.port, execute_request);
 

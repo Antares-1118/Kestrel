@@ -2,6 +2,7 @@
 #include "fullsync.h"
 #include "rdma_write.h"
 #include "incremental.h"
+#include "probe.h"
 #include "../config.h"
 #include "nty_coroutine.h"
 #include <arpa/inet.h>
@@ -113,6 +114,7 @@ int kvs_sync_config_check(void)//检查主从同步配置是否合法
     if ((strcmp(g_config.role, "master") && strcmp(g_config.role, "slave")) ||
         (strcmp(g_config.replication_mode, "network") && strcmp(g_config.replication_mode, "ebpf")) ||
         (strcmp(g_config.sync_transport, "sendfile") && strcmp(g_config.sync_transport, "rdma")) ||
+        g_config.replication_port < 1 || g_config.replication_port > 65535 ||
         g_config.port < 1 || g_config.port > 65535 ||
         inet_pton(AF_INET, g_config.master_host, &addr.sin_addr) != 1) {
         fprintf(stderr, "fullsync: invalid role/transport/replication mode/IPv4 address/port\n");
@@ -318,10 +320,14 @@ int kvs_sync_master(int fd)                                                     
     file = mkstemp(path);                                                                        //创建唯一临时文件，返回 fd
     if (file < 0) goto out;
     created = 1;
-    session = kvs_repl_prepare(fd);                                                              //为这个从节点准备增量同步会话
-    if (!session) goto out;
-    /* 在引擎所属线程中先派生快照进程，再启动传输线程，避免并发遍历引擎。 */
-    kvs_repl_begin(session);                                                                     //发出 REPL_BEGIN 标记，让转发器开始为本次同步缓存后续写命令
+    if (!strcmp(g_config.replication_mode, "ebpf")) {
+        /* BEGIN 与 fork 之间不能让出协程，确保缓存从快照边界开始。 */
+        kvs_repl_probe(REPL_BEGIN, NULL, 0, 0, 0);
+    } else {
+        session = kvs_repl_prepare(fd);
+        if (!session) goto out;
+        kvs_repl_begin(session);
+    }
     child = kvs_sync_snapshot(path);                                                             //创建子进程,生成快照
     if (child < 0) goto out;
     for (;;) {                                                                                   //等待子进程结束, 如果子进程未结束, 让出执行权, 避免阻塞主线程点处理客户端消息
@@ -361,6 +367,8 @@ int kvs_sync_master(int fd)                                                     
     if (sync_io(fd, finished, sizeof(finished), 0) ||
         memcmp(finished, SYNC_FIN, sizeof(finished))) goto out;
     success = 1;
+    if (!strcmp(g_config.replication_mode, "ebpf"))
+        kvs_repl_probe(REPL_READY, NULL, 0, 0, 0);
     if (success && session) {
         if (kvs_repl_ready(session) == 0) {                                                         //确认从节点加载完成后，通知转发器或启动增量发送协程
             session = NULL;
@@ -368,6 +376,8 @@ int kvs_sync_master(int fd)                                                     
         } else success = 0;
     }
 out:
+    if (!success && !strcmp(g_config.replication_mode, "ebpf"))
+        kvs_repl_probe(REPL_ABORT, NULL, 0, 0, 0);
     kvs_repl_abort(session);
     if (!success) fprintf(stderr, "fullsync: fd=%d sync did not complete\n", fd);
     if (file >= 0) close(file);
@@ -415,6 +425,7 @@ int kvs_sync_slave(void)
 
     if (t.file < 0) return -1;
     pthread_t worker;
+    int listener = -1;
     int result = -1;
     /* 启动入口负责建立连接并发起同步，随后交给后台线程接收快照。 */
     t.tcp = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);                                                  //与主节点建立tcp
@@ -432,12 +443,35 @@ int kvs_sync_slave(void)
     if (pthread_create(&worker, NULL, slave_receive, &t)) goto out;                                            //创建接收线程进行接收
     pthread_join(worker, NULL);
     if (t.result || kvs_sync_install(path)) goto out;                                                          //加载快照
+    /* 加载完快照后先监听，再通知 master READY；增量使用独立连接。 */
+    if (!strcmp(g_config.replication_mode, "ebpf")) {
+        listener = socket(AF_INET, SOCK_STREAM, 0);
+        if (listener < 0) goto out;
+        int reuse = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        struct sockaddr_in local = {
+            .sin_family = AF_INET,
+            .sin_port = htons(g_config.replication_port),
+            .sin_addr.s_addr = htonl(INADDR_ANY)
+        };
+        if (bind(listener, (struct sockaddr *)&local, sizeof(local)) ||
+            listen(listener, 1)) goto out;
+    }
     char finished[] = SYNC_FIN;
-    if (sync_io(t.tcp, finished, sizeof(finished) - 1, 1)) goto out;                                           //通知主节点加载完成
-    kvs_repl_slave_attach(t.tcp);                                                                              //把 t.tcp 保存到全局变量 master_fd, 供后续接收主节点的增量命令, 复用当前 TCP 连接
+    if (sync_io(t.tcp, finished, sizeof(finished) - 1, 1)) goto out;
+    if (listener >= 0) {
+        struct pollfd p = {.fd = listener, .events = POLLIN};
+        if (poll(&p, 1, SYNC_TIMEOUT) <= 0) goto out;
+        int incremental = accept4(listener, NULL, NULL, SOCK_NONBLOCK);
+        if (incremental < 0) goto out;
+        close(t.tcp);
+        t.tcp = incremental;
+    }
+    kvs_repl_slave_attach(t.tcp); //交给现有 server_reader 接收增量命令
     t.tcp = -1;
     result = 0;
 out:
+    if (listener >= 0) close(listener);
     if (t.tcp >= 0) close(t.tcp);
     close(t.file);
     unlink(path);

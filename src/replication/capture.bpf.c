@@ -36,7 +36,7 @@ int capture(struct pt_regs *ctx)
     if (len > REPL_CHUNK) { record_loss(); return 0; }                      //如果长度超过单块上限, 丢弃事件并退出, 避免越界
     struct repl_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0); //定义事件e, 使用bpf_ringbuf_reserve()分配一块大小为struct repl_event的空间, 用于向 ring buffer 填充主节点通过 bpf 交给转发器的单个数据块
     if (!e) { record_loss(); return 0; }                    
-    e->kind = PT_REGS_PARM1(ctx);                                         //[2.同步会话标识, 给每个从节点分配的唯一编号, 用于识别哪个从节点正在同步
+    e->kind = PT_REGS_PARM1(ctx);                                         //[2.事件类型：BEGIN / DATA / READY / ABORT
     e->offset = PT_REGS_PARM4(ctx);                                         //[3.该块在完整命令中的offset
     e->total = PT_REGS_PARM5(ctx);                                          //[4.该快所在的完整命令的长度
     e->len = len;                                                           //[5.当前数据块长度
@@ -47,8 +47,8 @@ int capture(struct pt_regs *ctx)
         record_loss();                                                      //填充失败-->丢失记录+1
         return 0;
     }
-    /* 普通数据交给定时器消费，开始缓存标记立即通知转发进程。 */
-    unsigned long flags = e->kind == REPL_BEGIN ? BPF_RB_FORCE_WAKEUP : BPF_RB_NO_WAKEUP;
+    /* 普通数据交给定时器消费，控制标记立即通知转发进程。 */
+    unsigned long flags = e->kind != REPL_DATA ? BPF_RB_FORCE_WAKEUP : BPF_RB_NO_WAKEUP;
     bpf_ringbuf_submit(e, flags);                                           //将填好的事件 e 提交到环形缓冲区，供用户态转发器读取, 并按 flags 决定是否唤醒它
     return 0;
 }

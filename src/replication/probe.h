@@ -2,15 +2,13 @@
 #define KVS_REPL_PROBE_H
 
 #define REPL_CHUNK 4096
-#define REPL_IPC_MAGIC 0x4b564552U
-#define REPL_SOCKET_PATH "/tmp/kvstore-forwarder.sock"
-enum repl_ipc_op { REPL_ACCEPTED = 1, REPL_READY };
-enum repl_event_kind { REPL_DATA = 0, REPL_BEGIN = 1 };
+enum repl_event_kind { REPL_DATA, REPL_BEGIN, REPL_READY, REPL_ABORT };
 
-/* 本机 IPC 和 BPF 事件使用固定宽度字段，不包含进程指针。 */
-struct repl_ipc {
-    unsigned int magic, op;
-};
+#ifndef __BPF__
+#include <stdint.h>
+void kvs_repl_probe(uint64_t kind, const void *data, unsigned len,
+                    unsigned offset, unsigned total);
+#endif
 
 struct repl_event {
     unsigned long long kind;

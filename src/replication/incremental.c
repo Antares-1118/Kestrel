@@ -13,16 +13,14 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 struct repl_session {
     struct repl_stream stream;
-    int ipc, capturing;
+    int capturing;
     nty_coroutine *sender;
     int idle;
-};//表示主节点维护的一次从节点同步会话 stream:增量发送状态，包括连接 fd、命令队列、发送进度和失败标记 ipc：连接 eBPF 转发器的 Unix Socket fd，-1 表示没有控制连接 
-//capturing：是否已开始记录增量命令 sender：普通网络转发模式的发送协程指针；eBPF 模式由转发器发送 idle：发送协程是否因无待发命令而挂起，用于新命令到来时唤醒它
+};
 
 static struct repl_session *session;
 static int master_fd = -1;
@@ -34,68 +32,6 @@ void kvs_repl_probe(uint64_t kind, const void *data, unsigned len,              
 {
     __asm__ volatile("" : : "r"(kind), "r"(data), "r"(len),
                      "r"(offset), "r"(total) : "memory");
-}
-
-static int ipc_connect(void)                                                     //用于主节点进程连接转发器进程, 转发器地址为REPL_SOCKET_PATH
-{
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_un addr = {.sun_family = AF_UNIX};
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", REPL_SOCKET_PATH);
-    if (syscall(SYS_connect, fd, &addr, sizeof(addr))) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-/* 通过本机套接字传递同步连接，转发进程取得自己的描述符引用。 */
-static int ipc_request(int fd, unsigned op, int tcp)                                        //主进程向转发器发送ipc消息
-{
-    struct repl_ipc request = {
-        REPL_IPC_MAGIC, 
-        op
-    }, reply;
-
-    struct iovec iov = {
-        .iov_base = &request, 
-        .iov_len = sizeof(request)
-    };
-
-    union { 
-        struct cmsghdr align; 
-        char data[CMSG_SPACE(sizeof(int))]; 
-    } control;
-
-    memset(&control, 0, sizeof(control));
-
-    struct msghdr msg = {
-        .msg_iov = &iov, 
-        .msg_iovlen = 1
-    };
-
-    if (tcp >= 0) {                                                                          //构造ipc消息并传入tcp fd
-        msg.msg_control = control.data;
-        msg.msg_controllen = sizeof(control.data);
-        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &tcp, sizeof(tcp));
-    }
-
-    int64_t deadline = repl_now() + 30000;
-    for (;;) {
-        ssize_t n = syscall(SYS_sendmsg, fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);            //发送ipc消息
-        if (n == sizeof(request)) break;
-        if (n < 0 && errno == EINTR) continue;
-        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK) || repl_now() >= deadline)
-            return -1;
-        if (nty_coroutine_get_sched()) kvs_sync_pause(2);
-        else { struct pollfd p = {fd, POLLOUT, 0}; (void)poll(&p, 1, 10); }
-    }
-    if (sync_io(fd, &reply, sizeof(reply), 0) || reply.magic != REPL_IPC_MAGIC ||           //接收转发器的确认回复,成功返回0 
-        reply.op != op) return -1;
-    return 0;
 }
 
 void kvs_repl_cleanup(void)
@@ -113,36 +49,21 @@ struct repl_session *kvs_repl_prepare(int fd)                                   
     struct repl_session *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     repl_stream_init(&s->stream, fd);                                                           //初始化会话的增量发送状态 s->stream: 清空原有状态, 并把从节点连接 fd 保存到 s->stream.fd，供后续发送增量命令使用
-    s->ipc = -1;
-    if (!strcmp(g_config.replication_mode, "ebpf")) {                                           //ebpf转发模式下,进行一次ipc通信,返回fd
-        s->ipc = ipc_connect();
-        /* 连接后只等待转发器的初始化确认，不再发送注册请求或 TCP 副本。 */
-        struct repl_ipc reply;                                                                  //转发器与主进程连接后, 转发器完成初始化并发送 REPL_ACCEPTED
-        if (s->ipc < 0 || sync_io(s->ipc, &reply, sizeof(reply), 0) ||                          
-            reply.magic != REPL_IPC_MAGIC || reply.op != REPL_ACCEPTED) {
-            fprintf(stderr, "replication: eBPF forwarder initialization failed; rejecting slave sync\n");
-            if (s->ipc >= 0) close(s->ipc);
-            free(s);
-            return NULL;
-        }
-    }
     session = s;                                                                                //保存当前会话到全局变量
     return s;
 }
 
-void kvs_repl_begin(struct repl_session *s)                                                     //ebpf捕获主节点的这里的函数,将消息通过ring_buf让转发器用户态进程进入缓存模式
+void kvs_repl_begin(struct repl_session *s)                                                     //network 模式从快照边界开始缓存
 {
     if (!s) return;
     /* 此处到 fork 之间不能让出协程，缓存与快照因此具有相同边界。 */
     s->capturing = 1;
-    if (s->ipc >= 0) kvs_repl_probe(REPL_BEGIN, NULL, 0, 0, 0);
 }
 
 void kvs_repl_abort(struct repl_session *s)                                                     //清空会话
 {
     if (!s) return;
     if (session == s) session = NULL;
-    if (s->ipc >= 0) close(s->ipc);
     repl_stream_clear(&s->stream);
     free(s);
 }
@@ -210,20 +131,7 @@ int kvs_repl_active(void)//检查同步会话状态
 int kvs_repl_ready(struct repl_session *s)//主节点调用, 在从节点加载完快照后发来SYNC_FIN消息时, 启动增量发送
 {
     if (!s || s->stream.failed) return -1;
-    if (s->ipc >= 0) {
-        if (ipc_request(s->ipc, REPL_READY, s->stream.fd)) return -1;
-        /* 已禁用日志：
-fprintf(stderr, "replication: fd=%d handed to eBPF forwarder\n", s->stream.fd)
-*/ (void)0;
-        close(s->stream.fd);
-        s->stream.fd = -1;
-    } else {
-        if (nty_coroutine_create(&s->sender, network_forward, s)) return -1;
-        /* 已禁用日志：
-fprintf(stderr, "replication: fd=%d network forwarding started\n", s->stream.fd)
-*/ (void)0;
-    }
-    return 0;
+    return nty_coroutine_create(&s->sender, network_forward, s);
 }
 
 void kvs_repl_invalidate(void)//用于宣告当前增量同步失效，要求重新全量同步
@@ -235,7 +143,7 @@ void kvs_repl_invalidate(void)//用于宣告当前增量同步失效，要求重
         if (s->sender) shutdown(s->stream.fd, SHUT_RDWR);
     }
     if (!strcmp(g_config.replication_mode, "ebpf"))
-        kvs_repl_probe(REPL_DATA, NULL, 0, 0, UINT32_MAX);                          //eBPF 模式下，发送一个特殊的无效数据事件, 让转发器也将同步判为失败
+        kvs_repl_probe(REPL_ABORT, NULL, 0, 0, 0);                          //通知转发器停止本次同步
 }
 
 void kvs_repl_publish(const void *data, size_t len)
