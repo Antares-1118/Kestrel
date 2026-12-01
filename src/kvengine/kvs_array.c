@@ -5,8 +5,8 @@
 #include <time.h>
 #include <sys/stat.h>
 #include "../kvstore.h"
-#include "../kvs_wal.h"
-#include "../persist/kvs_pers.h"
+#include "../persist/kvs_aof.h"
+#include "../persist/kvs_rdb.h"
 #include "../RESP2/kvs_resp.h"
 #include <zlib.h>
 #include "../config.h"
@@ -44,7 +44,7 @@ int kvs_array_create(kvs_array_t *inst, const char *file_path){
     if(fp==NULL) return -1;
     fclose(fp);
 
-    char* log_path = file2log(file_path);
+    char* log_path = kvs_aof_path(file_path);
     if(log_path == NULL) return -1;
     FILE *log = fopen(log_path, "w");
     mem_free(log_path);
@@ -523,7 +523,7 @@ static int kvs_array_aof_load(kvs_array_t *inst, const char *file_path)
         return -1;
     }
 
-    log_path = file2log(file_path);
+    log_path = kvs_aof_path(file_path);
     if(log_path == NULL){
         mem_free(log_path);
         return -1;

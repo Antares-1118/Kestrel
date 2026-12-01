@@ -13,8 +13,8 @@
 #include <liburing.h>
 #include <zlib.h>
 #include "../kvstore.h"
-#include "../kvs_wal.h"
-#include "../persist/kvs_pers.h"
+#include "../persist/kvs_aof.h"
+#include "../persist/kvs_rdb.h"
 #include "../RESP2/kvs_resp.h"
 #include "../config.h"
 
@@ -502,7 +502,7 @@ int kvs_hash_load(kvs_hash_t *hash, const char *path)
 	if(hash == NULL || path == NULL) return -1;
 	if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0) return hash_rdb_load(hash, path);
 	if(strcmp(g_config.PERSISTENCE_MODE, "AOF") != 0) return -1;
-	log_path = file2log(path);
+	log_path = kvs_aof_path(path);
 	if(log_path == NULL){ mem_free(log_path); return -1; }
 	ret = hash_replay_log(hash, log_path);
 	mem_free(log_path);

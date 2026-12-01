@@ -18,7 +18,7 @@ else
 $(error Unsupported MEMORY=$(MEMORY))
 endif
 
-SRCS =   ./src/persist/kvs_pers.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c ./src/network/kvs_ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/kvs_wal.c
+SRCS =   ./src/persist/kvs_bgsave.c ./src/persist/kvs_persist.c ./src/persist/kvs_rdb.c ./src/config.c ./src/RESP2/kvs_resp.c ./src/kvs_mempool.c ./src/kvstore.c ./src/network/kvs_ntyco.c ./src/kvengine/kvs_array.c ./src/kvengine/kvs_rbtree.c ./src/kvengine/kvs_hash.c ./src/kvengine/kvs_skiptable.c ./src/persist/kvs_aof.c
 CLI_SRCS = src/client/kvs_client.c src/RESP2/kvs_resp.c src/kvs_mempool.c
 INC = -I NtyCo/core -I./src -I./src/RESP2
 CFLAGS += $(MEM_CFLAGS) -g -O3 -march=native -flto -DNDEBUG
@@ -44,7 +44,7 @@ kvs_forwarder: src/replication/fullsync.h src/config.c src/config.h src/replicat
 ntyco:
 	$(MAKE) -C NtyCo
 
-$(TARGET_SERVER): ntyco $(SRCS) $(wildcard src/replication/*.h) src/config.h
+$(TARGET_SERVER): ntyco $(SRCS) $(wildcard src/replication/*.h) $(wildcard src/persist/*.h) src/config.h
 	$(CC) $(CFLAGS) $(INC) $(SRCS) -o $(TARGET_SERVER) $(SERVER_LIBS)
 
 $(TARGET_CLIENT):  $(CLI_SRCS)

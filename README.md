@@ -28,7 +28,7 @@ git config --global https.proxy http://x.x.x.x:<port>
 cd kvstore      #进入项目目录
 make            #编译kvstore程序/转发程序/客户端程序
 ```
-编译时提供三种内存池(custom, system, jemalloc), 可以通过替换Makefile中MEMORY的值实现, 其中custom表示使用自定义内存池, system表示使用libc提供的内存池, jemalloc表示使用jemalloc
+编译时提供三种内存池(custom, system, jemalloc), 可以通过替换 `Makefile` 中 `MEMORY` 的值实现, 其中custom表示使用自定义内存池, system表示使用libc提供的内存池, jemalloc表示使用jemalloc
 
 ### 服务属性配置
 通过修改 `/config/config.ini` 修改服务属性，包括开放端口、持久化文件路径、持久化方式、存储引擎和校验模式。
@@ -82,6 +82,16 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 
 ##### 性能优化
 <details>
+<summary>基础服务的实现</summary>
+1.存储服务: 节点启动时, 开启监听来自客户端的连接, 启动一个server协程, 持续accpet连接, 并为每个连接创建一个server_reader协程处理消息
+
+2.消息接收与响应: 节点收到来自客户端的消息后, 扩容接收缓冲区, 使用resp_decode_request_inplace_cached()原地解析接收缓冲区RESP协议的消息, 返回消息完整性, 如果不完整, 继续接收后再次解析, 如果完整, 执行命令, 扩容响应缓冲区, 并发送响应
+
+3.统一命令接口: 通过 engines[] 数组集中登记各个引擎的操作接口, 启动时, select_engine() 根据配置文件在这个数组中查找对应引擎, 并初始化 active_engine, 通过调用active_engine.ops->set/get/mod执行对应引擎的操作
+
+4.命令识别与分发: 入口函数kvs_filter_protocol(), 对于接收缓冲区中解析成功的RESP, 首先标准化命令类型, 通过统一操作接口执行操作, 并返回响应
+</details>
+<details>
 <summary>网络与协议优化</summary>
 1. socket 数据直接写入连接接收缓冲区: 减少了旧流程中一次额外 memcpy()
 2. 接收缓冲区按 2 倍增长并持续复用: 原有流程连续收到较长命令或 pipeline 数据时，可能频繁触发 realloc(), 当前调大初始缓冲区大小并在量不足时按 2 倍增长, 减少了realloc()调用与频繁地旧数据复制
@@ -90,6 +100,7 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 5. 每个连接复用 argv 和 argv_len 数组: 可以直接使用连接栈上的缓存，不需要为每条请求动态分配参数指针数组和长度数组
 6. 响应缓冲区由请求级分配改为连接级复用
 7. 编译器优化级别提高: 提升为 -O3 -march=native -flto -DNDEBUG
+</details>
 <summary>HASH引擎优化</summary>
 1. 哈希函数和索引计算优化(高速hash函数计算): 由原来的简单字符累加哈希改成了 64 位 FNV-1a(速度快, 内存开销极低)
 2. HASH 表动态扩容(解决了数据量增加时, 性能下降的问题): 当占用槽位数量达到约 70% 时, 表容量翻倍, 扩容时只重新排列节点指针, 不重新分配或复制 key/value. 由于节点保存了完整哈希值, rehash 时不需要再次扫描 key 计算哈希.
@@ -398,8 +409,6 @@ bash run_long_command_test.sh
 **功能解决的问题:** 提供 KV 数据的写入、查询、修改、删除和存在性检查，并允许按配置切换底层数据结构。
 
 **功能入口:** `init_kvengine()` 根据 `config/config.ini` 中的 `ENGINE` 初始化 `ARRAY`、`RBTREE`、`HASH` 或 `SKIPTABLE`；`kvs_filter_protocol()` 根据当前引擎分发 `SET/GET/MOD/DEL/EXIST/SAVE`。
-
-**核心步骤:** 网络层识别并缓存命令类型，协议层检查参数数量，再调用当前引擎对应的操作函数。服务退出时由 `dest_kvengine()` 销毁引擎并释放资源。
 
 **关键代码:** `src/kvstore.c`、`src/kvengine/`
 

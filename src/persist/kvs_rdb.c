@@ -2,8 +2,7 @@
 #include <stdio.h>
 #include "config.h"
 #include "./kvstore.h"
-#include "kvs_pers.h"
-#include "./kvs_wal.h"
+#include "kvs_rdb.h"
 #include <zlib.h>
 #include "../config.h"
 #include <fcntl.h>

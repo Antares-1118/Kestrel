@@ -11,7 +11,7 @@
 #include <pthread.h>
 #include <zlib.h>
 #include "kvstore.h"
-#include "kvs_wal.h"
+#include "kvs_aof.h"
 
 static int g_wal_fd = -1;
 static off_t g_wal_offset = 0;
@@ -108,7 +108,7 @@ static void *wal_flush_main(void *arg){
     return NULL;
 }
 
-int wal_init(const char *log_path){
+int kvs_aof_init(const char *log_path){
     g_wal_fd = open(log_path, O_WRONLY | O_CREAT, 0644);
     if(g_wal_fd < 0) return -1;
 
@@ -136,7 +136,7 @@ int wal_init(const char *log_path){
     return 0;
 }
 
-void wal_destroy(void){
+void kvs_aof_close(void){
     if(g_wal_thread_started){
         pthread_mutex_lock(&g_wal_lock);
         g_wal_stop = 1;
@@ -164,7 +164,7 @@ void wal_destroy(void){
     pthread_mutex_unlock(&g_wal_lock);
 }
 
-char *file2log(const char *path){
+char *kvs_aof_path(const char *path){
     //拷贝副本接收kv文件路径
     size_t path_len = strlen(path);
     char *copy = mem_alloc(path_len + 1);
@@ -187,54 +187,7 @@ char *file2log(const char *path){
     return result;
 }
 
-char *get_filename(const char *path){
-    char *p = strrchr(path, '/');
-    if (p == NULL)
-        return (char *)path;
-    char *token = strtok(p, ".");
-    return token;
-}
-
-int wal_dir_has_file(char *wal_name){
-    char buf[256] = {0};
-    sprintf(buf, "wal/%s", wal_name);  
-    if (access(buf, F_OK) == 0)
-        return 1;
-    return 0;
-}
-
-char* init_wal(char* file_path){
-
-    char *log_path = file2log(file_path);
-    if(log_path==NULL) return NULL;
-    
-    FILE *log = fopen(log_path, "w");
-    if(log==NULL) {
-        mem_free(log_path);
-        return NULL;
-    }
-
-    fclose(log);
-
-    return log_path;
-}
-
-char *get_wal(char *log_name){
-    if(log_name==NULL) return NULL;
-
-    int ret = wal_dir_has_file(log_name);
-    if(ret == 1){//查找成功
-        char *log_path = mem_alloc(256);
-        sprintf(log_path, "wal/%s.log", log_name);
-        return log_path;
-    }else{
-        char *log_path = init_wal(log_name);
-        return log_path;
-    }
-}
-
-int wal_write(const char *log_path, const char *buf, size_t len){
-    (void)log_path;
+int kvs_aof_append(const char *buf, size_t len){
     if(buf == NULL || len == 0 || len > UINT_MAX ||
        len > SIZE_MAX - sizeof(uint32_t))
         return -1;

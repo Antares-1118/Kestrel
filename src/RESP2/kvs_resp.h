@@ -34,12 +34,7 @@ int resp_encode_request(const char *cmd, resp_request_t* request);
 int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request, size_t *consumed);
 int resp_decode_request_inplace(char *buf, size_t buf_len,
                                 resp_request_t *request, size_t *consumed);
-int resp_decode_request_inplace_cached(char *buf, size_t buf_len,
-                                       resp_request_t *request,
-                                       char **argv_cache,
-                                       size_t *argv_len_cache,
-                                       size_t cache_capacity,
-                                       size_t *consumed);
+
 
 void resp_request_free(resp_request_t *request);
 

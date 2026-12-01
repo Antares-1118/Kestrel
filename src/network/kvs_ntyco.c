@@ -4,6 +4,7 @@
 
 #include "nty_coroutine.h"
 #include "../kvstore.h"
+#include "../persist/kvs_bgsave.h"
 #include "../config.h"
 #include "../RESP2/kvs_resp.h"
 #include "../replication/fullsync.h"
@@ -19,7 +20,6 @@
 #include <unistd.h>
 
 #define CLIENT_READ_BUFFER_SIZE 8192
-#define CLIENT_ARG_CACHE_SIZE 8
 
 typedef struct{
 	char *buf;									//起始地址
@@ -148,8 +148,6 @@ void server_reader(void *arg) {
 	recv_buf_t recv_buf;
 	recv_buf_t response_buf;
 	response_buffer_t response = {0};
-	char *argv_cache[CLIENT_ARG_CACHE_SIZE];
-	size_t argv_len_cache[CLIENT_ARG_CACHE_SIZE];
 	recv_buf_init(&recv_buf);
 	recv_buf_init(&response_buf);
 	int connection_error = 0;
@@ -196,10 +194,9 @@ void server_reader(void *arg) {
 		while (recv_buf.len > 0) {//处理请求
 			resp_request_t request = {0};
 			size_t consumed = 0;
-			int status = resp_decode_request_inplace_cached(
+			int status = resp_decode_request_inplace(
 				recv_buf.buf + recv_buf.offset,
 				(size_t)recv_buf.len, &request,
-				argv_cache, argv_len_cache, CLIENT_ARG_CACHE_SIZE,
 				&consumed);
 
 			if (status == RESP_INCOMPLETE) {
@@ -338,8 +335,7 @@ int ntyco_start(int port, msg_alloc_handler handler) {
 		mem_free(listen_fd);
 		return -1;
 	}
-	/* 监听套接字在协程调度器启动前创建，需要显式启用地址复用，
-	 * 否则进程重启时旧连接的等待关闭状态会阻止端口重新绑定。 */
+	//取消端口TIME_WAIT
 	if (setsockopt(*listen_fd, SOL_SOCKET, SO_REUSEADDR,
 	               &reuse, sizeof(reuse)) != 0) {
 		perror("client server SO_REUSEADDR");
@@ -358,19 +354,18 @@ int ntyco_start(int port, msg_alloc_handler handler) {
 		return -1;
 	}
 
-	/* 服务端口已监听，forwarder 收到 READY 后即可建立增量连接。 */
-	if (kvs_sync_slave_ready() != 0) {
+	if (kvs_sync_slave_ready() != 0) {//从节点: 如果当前是从节点, 此时全量同步已经完成, 从节点进入监听, 取走并关闭全量同步的master_fd, 向主节点发送首次同步完成的消息, 准备进入增量同步
 		close(*listen_fd);
 		mem_free(listen_fd);
 		return -1;
 	}
 
-	if (nty_coroutine_create(&co, server, listen_fd) != 0) {
+	if (nty_coroutine_create(&co, server, listen_fd) != 0) {//主/从节点: 启动协程,accpet被监听到的连接,并为其创建server_reader,接收消息
 		close(*listen_fd);
 		mem_free(listen_fd);
 		return -1;
 	}
-	int master_fd = kvs_repl_take_master_fd();
+	int master_fd = kvs_repl_take_master_fd();//从节点: 如果master_fd未被关闭(不是ebpf转发模式),则为其创建一个用于network转发接收消息的的协程
 	if (master_fd >= 0) {
 		reader_arg_t *reader_arg = mem_alloc(sizeof(*reader_arg));
 		if (!reader_arg) { close(master_fd); return -1; }
@@ -382,7 +377,7 @@ int ntyco_start(int port, msg_alloc_handler handler) {
 			return -1;
 		}
 	}
-	if (kvs_bgsave_reaper_start() != 0) {
+	if (kvs_bgsave_reaper_start() != 0) {//启动一个非阻塞式轮询回收bgsave子进程的协程
 		fprintf(stderr, "failed to create BGSAVE reaper coroutine\n");
 		return -1;
 	}

@@ -1,5 +1,5 @@
-#ifndef KVS_PERS_H
-#define KVS_PERS_H
+#ifndef KVS_RDB_H
+#define KVS_RDB_H
 
 #include <stdint.h>
 #include <stdio.h>

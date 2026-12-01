@@ -220,12 +220,9 @@ static int resp_parse_decimal_line(const char *buf, size_t buf_len,
     return RESP_INCOMPLETE;
 }
 
-int resp_decode_request_inplace_cached(char *buf, size_t buf_len,
-                                       resp_request_t *request,
-                                       char **argv_cache,
-                                       size_t *argv_len_cache,
-                                       size_t cache_capacity,
-                                       size_t *consumed){
+int resp_decode_request_inplace(char *buf, size_t buf_len,
+                                resp_request_t *request, size_t *consumed)
+{
     size_t p = 0;
     size_t argc;
     int status;
@@ -253,22 +250,16 @@ int resp_decode_request_inplace_cached(char *buf, size_t buf_len,
     if (argc == 0)
         return RESP_INVALID;
 
-    if (argc <= cache_capacity && argv_cache != NULL &&
-        argv_len_cache != NULL) {
-        request->argv = argv_cache;
-        request->argv_len = argv_len_cache;
-    } else {
-        request->argv = mem_alloc(sizeof(*request->argv) * argc);
-        request->argv_len = mem_alloc(sizeof(*request->argv_len) * argc);
-        if (request->argv == NULL || request->argv_len == NULL) {
-            if (request->argv != NULL) mem_free(request->argv);
-            if (request->argv_len != NULL) mem_free(request->argv_len);
-            request->argv = NULL;
-            request->argv_len = NULL;
-            return RESP_INVALID;
-        }
-        request->argv_owned = 1;
+    request->argv = mem_alloc(sizeof(*request->argv) * argc);
+    request->argv_len = mem_alloc(sizeof(*request->argv_len) * argc);
+    if (request->argv == NULL || request->argv_len == NULL) {
+        if (request->argv != NULL) mem_free(request->argv);
+        if (request->argv_len != NULL) mem_free(request->argv_len);
+        request->argv = NULL;
+        request->argv_len = NULL;
+        return RESP_INVALID;
     }
+    request->argv_owned = 1;
     request->argc = (int)argc;
     request->argv_inplace = 1;
     memset(request->argv, 0, sizeof(*request->argv) * argc);
@@ -314,14 +305,6 @@ fail:
     resp_request_free(request);
     return status;
 }
-
-int resp_decode_request_inplace(char *buf, size_t buf_len,
-                                resp_request_t *request, size_t *consumed)
-{
-    return resp_decode_request_inplace_cached(buf, buf_len, request,
-                                              NULL, NULL, 0, consumed);
-}
-
 
 int resp_decode_request(const char *buf, size_t buf_len, resp_request_t *request, size_t *consumed){//接收缓冲区, buf中有效字节, 数解析后的resp_request_t, resp_request_t占用字节数
     
