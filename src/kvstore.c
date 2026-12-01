@@ -560,8 +560,9 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
         if (request->argc != 2 || key == NULL)
             return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
         result = active_engine.ops->get(active_engine.instance, key);
+        /* 不存在的键返回 RESP2 空值，让 Redis 客户端识别为缓存未命中。 */
         if (result == NULL)
-            return SET_LITERAL_RESPONSE(response, "+NO EXIST\r\n");
+            return SET_LITERAL_RESPONSE(response, "$-1\r\n");
         return set_response(response, result, strlen(result));
 
     case KVS_CMD_DEL:
