@@ -39,6 +39,7 @@ make            #编译kvstore程序/转发程序/客户端程序
 ```
 ### 从节点
 准备连接从节点时，若主节点配置了 `replication_mode = ebpf`，先在主节点机器的独立终端启动转发器：
+将 `config/forwarder.ini` 中的 `slave_host` 改为从节点地址，`replication_port` 与从节点配置一致；主从均设置 `replication_mode = ebpf`。
 ```
 sudo ./kvs_forwarder "$(pgrep -x -n kvstore)"
 ```
@@ -289,7 +290,7 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 ./test/insert_data <ip> <port> 1 50000
 
 准备连接从节点前，在主节点机器的独立终端启动转发程序（仅 ebpf 模式）:
-sudo ./kvs_forwarder "$(pgrep -x -n kvstore)"           #开启仅探测模式--capture-only
+sudo ./kvs_forwarder "$(pgrep -x -n kvstore)"           #仅测入口时添加 --capture-only，不启动从节点
 
 启动从节点:
 ./kvstore                      #从节点 config 中 role = slave
@@ -336,7 +337,7 @@ rdma传输测试:
 ./kvstore
 
 准备连接从节点前，在主节点机器的独立终端启动转发程序（仅 ebpf 模式）:
-sudo ./kvs_forwarder "$(pgrep -x -n kvstore)"           #等待输出 ready
+sudo ./kvs_forwarder "$(pgrep -x -n kvstore)"           #等待输出 attached
 
 启动从节点:
 ./kvstore                      #从节点 config 中 role = slave
@@ -591,109 +592,68 @@ RoCE v2；原生 InfiniBand 选择可用活动端口。启动日志会打印自�
 
 ### 增量同步
 
-主节点配置 `replication_mode = network`（默认）或 `ebpf`。
-没有从节点同步会话时，不编码、缓存或捕获增量命令；从节点开始全量同步时自动开启，
-最后一个从节点断开并被检测到后自动停止。无需单独设置启停开关。
-`sync_transport` 只选择全量快照的传输方式，增量命令统一走原有 TCP 控制连接。
-从节点按主节点的握手信息接收增量，无需配置相同的转发方式。
+主从配置相同的 `replication_mode = network` 或 `ebpf`。两种模式只复制执行成功的
+`SET`、`MOD`、`DEL`，全量期间继续处理客户端写入，并在从节点加载快照后顺序补发。
+`sync_transport` 仍只控制全量快照使用 sendfile 还是 RDMA。
 
-两种模式均只捕获客户端执行成功的 `SET`、`MOD`、`DEL`，不转发查询、失败写入或
-`SAVE`。主节点在同一网络线程中连续完成“开启缓存 → fork()”，中间不让出协程。
-因此无需写入序号区分快照和增量，快照之后的成功写入按原顺序进入缓存。
-全量同步期间只缓存，不发送增量；收到从节点的加载完成消息后，按顺序发送缓存并
-继续转发新写入。旧缓存和新写入共用同一 FIFO，不会在切换时交错重排。
+- `network`：master 管理缓存和发送协程，复用全量同步 TCP 连接。
+- `ebpf`：master 只通过 `kvs_repl_probe()` 提供事件，不连接 forwarder、不传递 fd。
+  `BEGIN` 在快照 fork 前触发，两者之间不让出协程；`DATA` 在写成功后触发，
+  长命令按 4 KiB 分块；slave 加载完快照并监听增量端口后通知 master，master 触发
+  `READY`。全量失败时触发 `ABORT`，让 forwarder 终止同步。
 
-- `network`：主节点复用成功写入的原始 RESP，临时恢复原地解析修改的分隔符，
-  直接复制到每个从节点的逐命令队列。网络请求不再重新编码，仅无原始报文的调用保留编码兜底。全量同步完成后
-  启动独立转发协程。转发协程使用非阻塞发送和确认，不在客户端请求路径等待从节点。
-- `ebpf`：独立的 `kvs_forwarder` 进程通过 uprobe 探测 `kvs_repl_probe()`。
-  主节点在写成功后调用这个稳定探针入口，长命令按 4 KiB 分块捕获。开始缓存标记
-  与写入数据使用同一 BPF ring buffer，转发进程消费到该标记才开始为对应从节点缓存。
-  全量同步完成后，主节点通过 Unix 套接字和 `SCM_RIGHTS` 将 TCP 连接交给转发进程，
-  后续缓存、发送和确认都由该进程负责。只维护一个从节点会话；开始标记使用固定事件类型，不再分配或返回 cookie。
+forwarder 从同一 ring buffer 顺序消费事件：BEGIN 开始缓存，READY 后独立连接 slave，
+缓存和新写入始终使用同一个 FIFO。DATA 最多每 5ms 批量消费，控制事件立即唤醒。
+slave 接受独立增量连接后，交给现有 `server_reader`，复用 RESP 解析和命令回放。
+增量端口只用于复制，不提供鉴权。每条命令收到 `+OK` 后发送下一条，空闲时发送 ECHO 心跳。
 
-eBPF 普通数据使用 `BPF_RB_NO_WAKEUP` 提交，开始缓存标记使用
-`BPF_RB_FORCE_WAKEUP` 立即通知。转发进程在有从节点同步会话时启用 5 毫秒周期的
-`timerfd`，批量消费事件并推进发送；没有会话时停用定时器，阻塞等待控制连接等事件，
-不再进行 1 毫秒轮询。定时消费会增加通常为 0～5 毫秒的排队等待，实际延迟还受
-调度和从节点确认速度影响。
-
-从节点完成全量同步后，将主节点连接直接交给现有 `server_reader`，复用 RESP 解析、
-命令执行和批量回复，不再使用专用增量接收协程，也不在每条命令后休眠。
-每条 RESP 命令单独分配队列节点，按实际长度保存，发送端直接引用节点数据。
-每次发送一条命令，收到对应的 `+OK` 后释放节点，再发送下一条；不合并命令批次。
-network 和 ebpf 模式共用这套非阻塞发送与确认逻辑。转发器监听 TCP 可读、可写事件，
-及时推进发送和确认；定时器用于 BPF 事件消费、心跳与超时检查。
-空闲心跳使用普通 `ECHO OK`。逐条等待确认的吞吐量会受到网络往返延迟影响。
-主节点连接由网络层标记为可信回放来源，普通客户端不能设置该标记。
-回放与查询共用同一调度线程，避免多个线程并发修改引擎。从节点拒绝客户端直接执行写命令，仍允许查询和
-保存快照。增量复制是异步的，客户端收到主节点成功响应时，从节点可能仍在追赶。
-
-普通 `make` 会编译服务端、客户端、独立转发程序和 BPF 对象，额外需要 clang 的 BPF
-后端、libbpf 和 libelf 开发库。编译不会自动加载探针。network 模式按原来的顺序启动
-主节点和从节点即可，不需要运行转发程序。
-
-eBPF 模式在主节点配置中设置：
+主从节点配置：
 
 ```ini
 replication_mode = ebpf
+# slave 使用此端口接收增量；必须不同于客户端 port
+replication_port = 6380
 ```
 
-按以下顺序分别启动。主节点可先独立运行并处理读写，直到准备连接从节点时才需要启动转发程序；转发程序启动后持续运行在独立终端：
+forwarder 独立配置 `config/forwarder.ini`：
+
+```ini
+slave_host = 192.168.175.131
+replication_port = 6380
+```
+
+启动顺序：
 
 ```sh
-# 先编译并启动主节点
 make
 ./kvstore config/master.ini
-```
-
-```sh
-# 准备连接从节点时，在主节点机器启动转发程序
-# 加载 uprobe 和 BPF 程序需要相应权限
-sudo ./kvs_forwarder "$(pgrep -x -n kvstore)"
-```
-
-探针入口性能测试模式：将转发程序命令替换为 `sudo ./kvs_forwarder --capture-only "$(pgrep -x -n kvstore)"`。
-成功写入触发 uprobe 后，BPF 入口立即返回，不拷贝数据，
-不提交或消费 ring buffer，也不组装、入队或转发命令。测试开关在 BPF 加载前设置。
-全量同步和心跳保留；开始缓存标记和丢事件检查在测试模式跳过，从节点不会应用增量。
-主节点的原始 RESP 分隔符恢复、分块和探针调用仍存在，因此整体 QPS 还包含这些开销。
-移除参数并重启转发程序、主节点和从节点可恢复正常同步。
-
-```sh
-# 转发程序显示 ready 后，最后启动从节点
-# 配置主节点的地址、端口和相同引擎及校验模式
+# 另一终端：使用 master 的实际 PID，需要 BPF 权限
+sudo ./kvs_forwarder <master-pid> config/forwarder.ini
+# 等待输出 attached / waiting for BEGIN，再在从节点启动
 ./kvstore config/slave.ini
 ```
 
-转发程序启动时必须传入主节点 PID，直接为该进程挂载 uprobe；BPF 内不再使用 PID Map 或逐事件 PID 过滤。
-主节点收到同步请求时连接转发程序，仅保留一个同步会话，不再校验 IPC 对端的 UID、PID 或从节点来源 IP。
-从节点仍主动连接主节点完成全量同步，转发器随后接管同一 TCP 连接发送增量，不另建连接。
-本机 IPC 只保留单条控制连接，连接接受后由转发器清理旧事件并主动回复 `REPL_ACCEPTED`；主节点收到确认后才发送开始标记、生成快照。
-不再发送注册请求，也不在此阶段传递 TCP 描述符；仅在全量完成时通过 `REPL_READY` 交接连接。Unix 套接字仅
-允许启动转发程序的用户连接；通过 sudo 启动时使用 `SUDO_UID` 对应用户。
-内部使用固定的 `/tmp/kvstore-forwarder.sock`，无需配置或传入套接字路径。
-`pgrep -x -n kvstore` 选择最近启动的同名进程；如果本机有多个实例，请直接传入主节点的准确 PID。
-主节点重启后必须用新 PID 重启转发器。默认从 `/proc/<PID>/exe` 定位探针，
-也支持 `kvs_forwarder [--capture-only] <PID> [binary [bpf-object]]`，显式 binary 必须与目标进程对应。
-转发器先阻塞等待并接受一次主节点 IPC 连接，再进入转发循环；会话失败后退出，重新同步需重启转发器。
-转发程序无需随主节点启动，只需在从节点发起连接前就绪；没有从节点时不会触发写成功探针或生成转发队列。
-从节点请求同步时，若转发程序未就绪或连接初始化失败，主节点拒绝本次同步连接，继续服务客户端。
-首次连接初始化失败时，启动转发程序后重新启动从节点即可重试；已经完成交接的会话中断后，需重启主节点、转发器和从节点。
-程序从 ELF 符号表定位探针，不要 strip `kvstore`；重新编译后需重新启动转发程序
-和主节点。
+命令格式为 `kvs_forwarder [--capture-only] <master-pid> [config [bpf-object]]`。
+默认配置为 `config/forwarder.ini`，默认 BPF 对象为 `src/replication/capture.bpf.o`，
+探针从 `/proc/<PID>/exe` 的符号表定位，不要 strip 服务端二进制。
+`--capture-only` 仅用于入口开销测试，不复制数据；此模式不要启动从节点，
+只对 master 压测。master 的成功写入始终经过探针，不再依赖从节点会话。
 
-每个从节点的待确认队列上限为 64 MiB（按命令长度及队列节点头计算），
-仅支持一主一从（network 和 ebpf 均限制为一个同步会话），已有会话时拒绝第二个从节点。
-空闲连接每秒发送心跳，发送或确认超时为 30 秒。队列溢出、BPF 事件丢失、
-回放失败或连接中断都不会静默丢弃命令后继续同步：相关同步连接会失败，从节点停止
-服务，需重启从节点重新全量同步。BPF 捕获失效时转发程序退出，需要按上述顺序重启。
-当前不提供自动重连、断点续传或故障切换。
-增量数据使用普通 RESP 字节流；全量同步请求不包含版本字段，也不进行版本协商。
-主从节点及 eBPF 转发程序需要一起更新并重启后再连接。
+必须先挂载 forwarder 再启动 slave，否则会错过 BEGIN。master 不再等待或检查
+forwarder 是否就绪。slave 加载快照后最多等待独立增量连接 30 秒，失败则退出。
+master 重启或重新编译后需重新启动并挂载 forwarder。
 
-实现入口：`src/replication/incremental.c`（主从接入及转发协程）、`stream.c`
-（FIFO 与非阻塞发送）、`capture.bpf.c`（uprobe）、`forwarder.c`（独立转发进程）。
+当前只支持一个目标 slave。新的 BEGIN 会清理旧缓存和旧连接，开始新的全量同步；
+不要同时启动多个 slave。队列上限为 64 MiB，命令上限为 4 MiB，保留分片长度、
+丢事件、短写和回复检查。捕获丢失、队列溢出或连接失败时停止复制，重新启动
+forwarder 和 slave 进行全量同步；不提供自动重连、断点续传或故障切换。
+增量是异步的，master 返回成功时 slave 可能尚未追上。
+主从和 forwarder 需使用同一版本，并配置相同引擎及校验模式。
+
+实现入口：`src/replication/incremental.c`（探针及 network 模式）、
+`fullsync.c`（快照边界和 slave 增量接入）、`forwarder.c`（独立连接与队列）、
+`capture.bpf.c`（事件捕获）、`stream.c`（发送与确认）。
+
 </details>
 
 ## 面试题
