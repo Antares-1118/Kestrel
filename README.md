@@ -77,8 +77,8 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ##### 测试结果
 |method|HASH|ARRAY|RBTREE|SKIPTABLE|redis|
 |---|---|---|---|---|---|
-|set_qps|36114|8550|28319|24591|32884|
-|get_qps|36403|6708|29459|23995|33395|
+|set_qps|32594|8550|28319|24591|33025|
+|get_qps|33233|6708|29459|23995|34199|
 
 ##### 性能优化
 <details>
@@ -228,8 +228,8 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 ##### 测试结果
 |method|echo|AOF关闭|AOF开启|
 |---|---|---|---|
-|kvstore|36390|36350|35676|
-|redis|34674|32916|14285|
+|kvstore|34916|34770|33189|
+|redis|35625|35460|14285|
 
 ##### 性能优化
 <details>
@@ -313,21 +313,22 @@ iperf3 -c <主节点IP>                      #从节点所在机器运行
 ```
 ```
 sendfile传输测试: 
-./sendfile_bench.c server <server-ip> <port>              #从节点运行
-./sendfile_bench.c client <server-ip> <port> "file_path"  #主节点运行
+./sendfile_bench server <server-ip> <port>              #从节点运行
+./sendfile_bench client <server-ip> <port> "file_path"  #主节点运行
 ```
 ```
 rdma传输测试: 
-./rdma_bench.c server <server-ip> <port>                  #从节点运行
-./rdma_bench.c client <server-ip> <port> "file_path"      #主节点运行
+
+<server-ip> <port>                  #从节点运行
+./rdma_bench client <server-ip> <port> "file_path"      #主节点运行
 ```
 
 ##### 测试结果
 |Method|rate|
 |---|---|
-|iperf3|550 MiB/s|
-|sendfile|518 MiB/s|
-|rdma|186 MiB/s|
+|iperf3|368 MiB/s|
+|sendfile|326 MiB/s|
+|rdma|132 MiB/s|
 
 ##### 5.3增量同步性能测试
 ##### 测试方案
@@ -348,9 +349,9 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -t set
 ##### 测试结果
 |Method|qps|
 |---|---|
-|uprobe空探针|36376|
-|ebpf|35637|
-|network|35701|
+|uprobe空探针|32113|
+|ebpf|32030|
+|network|33211|
 
 
 #### 6.批量指令/超长指令测试
@@ -367,8 +368,8 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -P <batch-size> -t set
 ##### 批量指令-测试结果
 |method|1|10|20|40|80|160|320|
 |---|---|---|---|---|---|---|---|
-|kvstore|34506|337837|625000|1204819|2083333|3030303|4354782|
-|redis|31675|268096|462962|719424|1020408|1250000|1430857|
+|kvstore|34506|337837|625000|1149425|1923076|2941176|4354782|
+|redis|34989|301204|531914|892857|133333|1754386|2003200|
 
 ##### 性能优化
 <details>
