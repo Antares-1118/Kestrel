@@ -4,6 +4,7 @@
 
 #include "nty_coroutine.h"
 #include "../kvstore.h"
+#include "../config.h"
 #include "../RESP2/kvs_resp.h"
 #include "../replication/fullsync.h"
 #include "../replication/incremental.h"
@@ -175,12 +176,19 @@ void server_reader(void *arg) {
 		recv_buf.len += ret;
 		recv_buf.buf[recv_buf.offset + recv_buf.len] = '\0';
 
-		if (!classified) {														//未识别时，检查收到的数据是否为同步标记 "KVSYNC01", 如果是, 开启全量同步线程
+		if (!classified) {
 			if (recv_buf.buf[0] == KVS_SYNC_ID[0]) {
 				if (recv_buf.len < 8) continue;
-				if (recv_buf.len == 8 && !memcmp(recv_buf.buf, KVS_SYNC_ID, 8))
-					handed_off = kvs_sync_master(fd);
-				break;
+				if (!memcmp(recv_buf.buf, KVS_REPL_ID, 8) &&
+				    !strcmp(g_config.role, "slave") &&
+				    !strcmp(g_config.replication_mode, "ebpf")) {
+					from_master = 1;
+					recv_buf_consume(&recv_buf, 8);
+				} else {
+					if (recv_buf.len == 8 && !memcmp(recv_buf.buf, KVS_SYNC_ID, 8))
+						handed_off = kvs_sync_master(fd);
+					break;
+				}
 			}
 			classified = 1;
 		}
@@ -345,6 +353,13 @@ int ntyco_start(int port, msg_alloc_handler handler) {
 	if (bind(*listen_fd, (struct sockaddr *)&local, sizeof(local)) != 0 ||
 	    listen(*listen_fd, 20) != 0) {
 		perror("client server bind/listen");
+		close(*listen_fd);
+		mem_free(listen_fd);
+		return -1;
+	}
+
+	/* 服务端口已监听，forwarder 收到 READY 后即可建立增量连接。 */
+	if (kvs_sync_slave_ready() != 0) {
 		close(*listen_fd);
 		mem_free(listen_fd);
 		return -1;

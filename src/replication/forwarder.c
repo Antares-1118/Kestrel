@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "probe.h"
 #include "stream.h"
+#include "fullsync.h"
 #include "../config.h"
 #include <arpa/inet.h>
 #include <bpf/bpf.h>
@@ -35,14 +36,14 @@ static void reset_stream(void)
     capturing = ready = 0;
 }
 
-/* 只在 READY 后连接：此时 slave 已经加载快照并监听增量端口。 */
+/* 只在 READY 后连接：此时 slave 已经加载快照并监听服务端口。 */
 static int connect_slave(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (fd < 0) return -1;
     struct sockaddr_in addr = {
         .sin_family = AF_INET,
-        .sin_port = htons(g_config.replication_port)
+        .sin_port = htons(g_config.port)
     };
     if (inet_pton(AF_INET, g_config.slave_host, &addr.sin_addr) != 1) goto fail;
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr))) {
@@ -53,6 +54,18 @@ static int connect_slave(void)
         if (poll(&p, 1, 3000) <= 0 ||
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error)
             goto fail;
+    }
+    /* 身份标记和后续 RESP 共用同一个 TCP 字节流。 */
+    const char *identity = KVS_REPL_ID;
+    size_t sent = 0;
+    while (sent < sizeof(KVS_REPL_ID) - 1) {
+        ssize_t n = send(fd, identity + sent, sizeof(KVS_REPL_ID) - 1 - sent, MSG_NOSIGNAL);
+        if (n > 0) { sent += n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        struct pollfd p = {fd, POLLOUT, 0};
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && poll(&p, 1, 3000) > 0)
+            continue;
+        goto fail;
     }
     return fd;
 fail:
@@ -155,7 +168,7 @@ int main(int argc, char **argv)
     if (pid <= 0) return 1;
     config_init(&g_config);
     if (config_load(argc > 2 ? argv[2] : "config/forwarder.ini", &g_config) ||
-        g_config.replication_port < 1 || g_config.replication_port > 65535) return 1;
+        g_config.port < 1 || g_config.port > 65535) return 1;
     char binary[64];
     snprintf(binary, sizeof(binary), "/proc/%d/exe", pid);
     const char *object_path = argc > 3 ? argv[3] : "src/replication/capture.bpf.o";
@@ -190,7 +203,7 @@ int main(int argc, char **argv)
     link = bpf_program__attach_uprobe(program, false, pid, binary, offset);
     if (libbpf_get_error(link)) { link = NULL; goto out; }
     fprintf(stderr, "forwarder: attached to PID %d; slave %s:%d; %s\n", pid,
-            g_config.slave_host, g_config.replication_port,
+            g_config.slave_host, g_config.port,
             capture_only ? "capture-only (no replication)" : "waiting for BEGIN");
     while (!stopping) {
         unsigned key = 0;

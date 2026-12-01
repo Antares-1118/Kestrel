@@ -69,8 +69,6 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
         if(strcmp(key, "port") == 0){
             config->port = (int)strtol(value, NULL, 10);
         }
-        if (!strcmp(key, "replication_port"))
-            config->replication_port = atoi(value);
         if (!strcmp(key, "slave_host"))
             snprintf(config->slave_host, sizeof(config->slave_host), "%s", value);
         if(strcmp(key, "save_debug") == 0){
@@ -114,7 +112,6 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
 
 void config_init(AppConfig *config){
 
-    config->replication_port = 6380;
     strcpy(config->slave_host, "127.0.0.1");
     config->save_debug = 0;
 

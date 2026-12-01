@@ -114,7 +114,6 @@ int kvs_sync_config_check(void)//检查主从同步配置是否合法
     if ((strcmp(g_config.role, "master") && strcmp(g_config.role, "slave")) ||
         (strcmp(g_config.replication_mode, "network") && strcmp(g_config.replication_mode, "ebpf")) ||
         (strcmp(g_config.sync_transport, "sendfile") && strcmp(g_config.sync_transport, "rdma")) ||
-        g_config.replication_port < 1 || g_config.replication_port > 65535 ||
         g_config.port < 1 || g_config.port > 65535 ||
         inet_pton(AF_INET, g_config.master_host, &addr.sin_addr) != 1) {
         fprintf(stderr, "fullsync: invalid role/transport/replication mode/IPv4 address/port\n");
@@ -425,7 +424,6 @@ int kvs_sync_slave(void)
 
     if (t.file < 0) return -1;
     pthread_t worker;
-    int listener = -1;
     int result = -1;
     /* 启动入口负责建立连接并发起同步，随后交给后台线程接收快照。 */
     t.tcp = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);                                                  //与主节点建立tcp
@@ -443,39 +441,31 @@ int kvs_sync_slave(void)
     if (pthread_create(&worker, NULL, slave_receive, &t)) goto out;                                            //创建接收线程进行接收
     pthread_join(worker, NULL);
     if (t.result || kvs_sync_install(path)) goto out;                                                          //加载快照
-    /* 加载完快照后先监听，再通知 master READY；增量使用独立连接。 */
-    if (!strcmp(g_config.replication_mode, "ebpf")) {
-        listener = socket(AF_INET, SOCK_STREAM, 0);
-        if (listener < 0) goto out;
-        int reuse = 1;
-        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-        struct sockaddr_in local = {
-            .sin_family = AF_INET,
-            .sin_port = htons(g_config.replication_port),
-            .sin_addr.s_addr = htonl(INADDR_ANY)
-        };
-        if (bind(listener, (struct sockaddr *)&local, sizeof(local)) ||
-            listen(listener, 1)) goto out;
-    }
-    char finished[] = SYNC_FIN;
-    if (sync_io(t.tcp, finished, sizeof(finished) - 1, 1)) goto out;
-    if (listener >= 0) {
-        struct pollfd p = {.fd = listener, .events = POLLIN};
-        if (poll(&p, 1, SYNC_TIMEOUT) <= 0) goto out;
-        int incremental = accept4(listener, NULL, NULL, SOCK_NONBLOCK);
-        if (incremental < 0) goto out;
-        close(t.tcp);
-        t.tcp = incremental;
+    /* eBPF 模式延迟到服务端口监听后再发加载完成通知。 */
+    if (strcmp(g_config.replication_mode, "ebpf")) {
+        char finished[] = SYNC_FIN;
+        if (sync_io(t.tcp, finished, sizeof(finished) - 1, 1)) goto out;
     }
     kvs_repl_slave_attach(t.tcp); //交给现有 server_reader 接收增量命令
     t.tcp = -1;
     result = 0;
 out:
-    if (listener >= 0) close(listener);
     if (t.tcp >= 0) close(t.tcp);
     close(t.file);
     unlink(path);
     if (result)
         fprintf(stderr, "fullsync: slave %s\n", result ? "failed (not serving clients)" : "loaded and acknowledged");
     return result;
+}
+
+int kvs_sync_slave_ready(void)
+{
+    if (strcmp(g_config.role, "slave") || strcmp(g_config.replication_mode, "ebpf"))
+        return 0;
+    int fd = kvs_repl_take_master_fd();
+    if (fd < 0) return -1;
+    char finished[] = SYNC_FIN;
+    int rc = sync_io(fd, finished, sizeof(finished) - 1, 1);
+    close(fd);
+    return rc;
 }

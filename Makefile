@@ -38,7 +38,7 @@ BPF_INC := -I/usr/include/$(shell $(CC) -dumpmachine)
 src/replication/capture.bpf.o: src/replication/capture.bpf.c src/replication/probe.h
 	$(CLANG) -target bpf -D__TARGET_ARCH_$(BPF_ARCH) -O2 -g $(BPF_INC) -c $< -o $@
 
-kvs_forwarder: src/config.c src/config.h src/replication/forwarder.c src/replication/stream.c src/replication/stream.h src/replication/probe.h
+kvs_forwarder: src/replication/fullsync.h src/config.c src/config.h src/replication/forwarder.c src/replication/stream.c src/replication/stream.h src/replication/probe.h
 	$(CC) -O2 -g -Wall -Wextra src/replication/forwarder.c src/replication/stream.c src/config.c -o $@ -lbpf -lelf -lz
 
 ntyco:
