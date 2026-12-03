@@ -15,7 +15,7 @@
 #include <jemalloc/jemalloc.h>
 #endif
 
-#define MEM_POOL_SIZE   4096*1024*10*50
+#define MEM_POOL_SIZE   4096*1024*10*5
 #define PAGE_SIZE       4096
 #define MEM_POOL_PAGE_COUNT (MEM_POOL_SIZE / PAGE_SIZE)
 
@@ -55,6 +55,7 @@ typedef struct large_alloc_s {//大块分配记录
 typedef struct mem_pool_s{//索引分级页链表和大块链表
 
     mem_page_t *page[9];
+    mem_page_t *empty_page[9]; /* 每个级别保留一个空页，避免短命对象反复触发 madvise。 */
     mem_page_t *page_index[MEM_POOL_PAGE_COUNT];
     char *mem_base;
     large_alloc_t *large_list;
@@ -338,6 +339,7 @@ static void *mem_alloc_ctx(free_list_t *list, mem_pool_t *pool, size_t size){
                     void *ptr = p->free_ptr;
                     p->free_ptr = *(char **)ptr;
                     p->freecount --;
+                    if (pool->empty_page[k] == p) pool->empty_page[k] = NULL;
                     return ptr;
                 }else{
                     for(p=pool->page[k];p!=NULL;p=p->next){
@@ -345,6 +347,7 @@ static void *mem_alloc_ctx(free_list_t *list, mem_pool_t *pool, size_t size){
                             void *ptr = p->free_ptr;
                             p->free_ptr = *(char **)ptr;
                             p->freecount --;
+                            if (pool->empty_page[k] == p) pool->empty_page[k] = NULL;
                             return ptr;
                         }else if(p->freecount==0 && p->free_ptr==NULL && p->next==NULL){//如果当前级别有页且无空闲,新建页初始化页,再分配
                             p = page_create(list, pool, (int)i);
@@ -352,6 +355,7 @@ static void *mem_alloc_ctx(free_list_t *list, mem_pool_t *pool, size_t size){
                             void *ptr = p->free_ptr;
                             p->free_ptr = *(char **)ptr;
                             p->freecount --;
+                            if (pool->empty_page[k] == p) pool->empty_page[k] = NULL;
                             return ptr;
                         }else{}
                     }
@@ -428,6 +432,11 @@ static int mem_free_ctx(free_list_t *list, mem_pool_t *pool, void *ptr)
             page->freecount++;
 
             if (page->freecount == PAGE_SIZE / page->block_size) {
+                int k = __builtin_ctz((unsigned int)page->block_size) - 4;
+                if (pool->empty_page[k] == NULL) {
+                    pool->empty_page[k] = page;
+                    return 0;
+                }
                 int ret = free_list_put(list, page->mem, PAGE_SIZE);
                 if (ret != 0)
                     return ret;
