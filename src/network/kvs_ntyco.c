@@ -175,15 +175,15 @@ void server_reader(void *arg) {
 		recv_buf.buf[recv_buf.offset + recv_buf.len] = '\0';
 
 		if (!classified) {
-			if (recv_buf.buf[0] == KVS_SYNC_ID[0]) {
+			if (recv_buf.buf[0] == KVS_SYNC_ID[0]) {//首字节是"K",判断是否是同步连接
 				if (recv_buf.len < 8) continue;
 				if (!memcmp(recv_buf.buf, KVS_REPL_ID, 8) &&
 				    !strcmp(g_config.role, "slave") &&
-				    !strcmp(g_config.replication_mode, "ebpf")) {
+				    !strcmp(g_config.replication_mode, "ebpf")) {//从节点判断这是否是ebpf转发连接
 					from_master = 1;
 					recv_buf_consume(&recv_buf, 8);
 				} else {
-					if (recv_buf.len == 8 && !memcmp(recv_buf.buf, KVS_SYNC_ID, 8))
+					if (recv_buf.len == 8 && !memcmp(recv_buf.buf, KVS_SYNC_ID, 8))//主节点判断这是否是从节点发来的首次同步请求
 						handed_off = kvs_sync_master(fd);
 					break;
 				}

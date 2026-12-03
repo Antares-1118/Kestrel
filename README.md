@@ -271,12 +271,24 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 |删除后重新插入10w条,第4轮|9880|14522|8796|58156|58172|58156|
 |删除后重新插入10w条,第5轮|8796|14522|8444|58156|58172|58156|
 
-##### 性能优化
+##### 内存池实现
 <details>
-<summary>内存池优化</summary>
-1. 小对象释放由遍历查找改为页索引定位: 原来的 mem_free()释放小对象时，需要遍历 9 个大小等级, 每个等级下面还可能存在多个 mem_page_t, 释放时必须逐页判断指针是否落在该页范围内, 当内存池中页数量很多时，释放复杂度会随着页数增加，最差接近 O(页数量), 现在 mem_pool_t增加mem_page_t *page_index[MEM_POOL_PAGE_COUNT], 创建小对象页时，根据页地址计算索引, 释放对象时同样根据地址直接定位所属页, 小对象释放时查找所属页基本变成 O(1)
-2. 释放空闲区域时归还物理页: 新增了madvise(ptr, size, MADV_DONTNEED); 当(一个小对象页完全空闲, 一个大对象被释放)时调用, 通知 Linux：这段物理页内容不再需要，可以回收对应物理内存
-3. 新增统一mem_calloc(), mem_realloc()
+<summary>内存池</summary>
+1. 对外接口统一, 底层有三种后端
+2. 内存分配: 使用分级页式分配, 
+
+小对象(小于4096B)分配时, 查找该等级还有空闲块的页, 没有可用页时，从大空闲区间中取出一页, 将该页并且切分多个小对象大小的块, 页内每个空闲块的开头存放“下一个空闲块地址”(free_ptr → 空闲块 → 空闲块 → 空闲块 → NULL), 分配时直接摘掉链表头
+
+大对象(大于4096B)分配时, 向上对齐到整页，从空闲区间链表中寻找第一个足够大的区间, 同时创建 large_alloc_t，记录地址和分配大小，便于释放
+
+3.内存释放和回收
+
+小对象先根据地址计算页号, 通过 page_index[] 找到所属页，再把块插回页内空闲链表, 页中还有其他对象：只归还这个小块, 整页全部空闲：移除页描述信息，把整页归还大空闲链表
+
+大对象则查找 large_list，取得分配大小，将整个区间归还
+
+归还区间时，按地址顺序插入，与前后相邻的空闲区间合并。随后调用madvise()
+
 </details>
 
 #### 5.主从同步测试
@@ -332,6 +344,17 @@ rdma传输测试:
 |sendfile|326 MiB/s|
 |rdma|132 MiB/s|
 
+##### 已有数据同步的实现
+<details>
+<summary>已有数据同步</summary>
+两种方案: rdma 和 sendfile
+
+1. rdma: 主节点收到来自从节点的KVS_SYNC指令后, 启动处理同步请求的入口kvs_sync_master(), 调用kvs_sync_snapshot()进行一次bgsave, 等待快照保存后, 创建后台传输线程, 线程回调master_transfer(), 发送端发送文件, 接收端接收并回放快照
+
+2. sendfile: 流程与rdma传输大体一致, master_transfer()中的传输方法采用sendfile
+
+</details>
+
 ##### 5.3增量同步性能测试
 ##### 测试方案
 对比ebpf转发和network转发的qps
@@ -354,6 +377,17 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -t set
 |uprobe空探针|32113|
 |ebpf|32030|
 |network|33211|
+
+##### 增量同步的实现
+<details>
+<summary>增量同步</summary>
+两种方案: ebpf 和 network
+
+1. ebpf: 使用ebpf捕获写成功的命令, 并通过独立转发进程转发增量数据, 具体而言: ebpf挂载点`kvs_repl_probe()`, 主节点已有数据同步时, `kvs_sync_master()函数中`, 执行bgsave前, 执行`kvs_repl_probe(REPL_BEGIN, ...)`, ebpf转发进程捕获到缓存信号REPL_BEGIN后, 缓存写成功的命令, 避免全量同步期间丢失新数据, 全量同步完成后, 执行`kvs_repl_probe(REPL_READY, ...)`, ebpf转发进程捕获到开始信号REPL_READY后, 发送缓存及后续的增量命令
+
+2. network: 使用独立转发线程, 构建转发会话, 发送增量数据, 具体而言: 主节点在 kvs_sync_master() 中生成快照前，调用 kvs_repl_prepare() 创建复制会话、kvs_repl_begin() 开始缓存。随后通过 kvs_repl_publish() 缓存写成功的命令，避免全量同步期间丢失新数据。从节点加载快照并通知完成后，调用 kvs_repl_ready()，通过原有同步 TCP 连接发送缓存及后续增量命令。
+
+</details>
 
 
 #### 6.批量指令/超长指令测试
@@ -391,271 +425,6 @@ redis-benchmark -h <ip> -p <port> -n 100000 -q -P <batch-size> -t set
 cd kvstore/test
 bash run_long_command_test.sh
 ```
-
-## 核心功能实现
-
-<details>
-<summary>存储引擎的实现</summary>
-
-**功能解决的问题:** 提供 KV 数据的写入、查询、修改、删除和存在性检查，并允许按配置切换底层数据结构。
-
-**功能入口:** `init_kvengine()` 根据 `config/config.ini` 中的 `ENGINE` 初始化 `ARRAY`、`RBTREE`、`HASH` 或 `SKIPTABLE`；`kvs_filter_protocol()` 根据当前引擎分发 `SET/GET/MOD/DEL/EXIST/SAVE`。
-
-**关键代码:** `src/kvstore.c`、`src/kvengine/`
-
-</details>
-
-<details>
-<summary>全量持久化的实现</summary>
-
-**功能解决的问题:** 将当前内存数据保存为二进制快照，并在下次启动时恢复。
-
-**功能入口:** 配置 `PERSISTENCE_MODE = RDB` 时：
-
-1. `SAVE` 命令调用当前引擎的 `kvs_*_save()`。
-2. 启动时 `init_kvengine()` 调用当前引擎的 `kvs_*_create()`，文件存在时继续调用 `kvs_*_load()`。
-
-**核心步骤:**
-
-1. **保存快照:** 创建同目录临时文件，初始化 `io_uring`，遍历当前引擎的数据并构造 `key_len + key + value_len + value` 记录，按队列深度批量提交异步写请求。收齐所有写完成事件后执行 `fsync()`，成功后 `rename()` 覆盖旧 RDB，最后报告保存完成。
-
-2. **校验模式:** `CHECK_MODE = single` 时每条记录末尾保存一个 CRC32；`CHECK_MODE = all` 时不保存逐条 CRC，而是在文件末尾保存整个数据区的 CRC32。
-
-3. **加载快照:** 使用只读 `mmap()` 映射快照，按记录边界解析并校验 CRC32，再写入所选存储引擎；格式错误或校验失败时返回错误。
-
-**关键代码:** `src/persist/kvs_pers.c`、`src/kvengine/kvs_array.c`、`src/kvengine/kvs_rbtree.c`、`src/kvengine/kvs_hash.c`、`src/kvengine/kvs_skiptable.c`
-
-</details>
-
-<details>
-<summary>增量持久化的实现</summary>
-
-**功能解决的问题:** 将成功的写命令持续追加到 WAL，启动时通过重放命令恢复数据。
-
-**功能入口:** 配置 `PERSISTENCE_MODE = AOF` 时，`init_kvengine()` 加载并重放日志，然后调用 `wal_init()` 启动后台刷盘线程。
-
-**核心步骤:**
-
-1. **追加日志:** `SET/MOD/DEL` 执行成功后调用 `persist_request()`。网络请求优先复用接收缓冲区中的原始 RESP；没有原始字节流时，使用 `resp_encode_stream()` 重新编码。
-
-2. **记录格式:** 每条 WAL 记录由完整 RESP 命令和该命令的 CRC32 组成。
-
-3. **批量刷盘:** `wal_write()` 将记录加入内存批次；达到 128 条或等待约 10 ms 后，后台线程使用 `pwrite()` 写入。服务销毁 WAL 时会刷出剩余数据并执行 `fsync()`。
-
-4. **日志重放:** 各引擎使用只读 `mmap()` 遍历 WAL，逐条解析 RESP、校验 CRC32，并重放写命令。
-
-**关键代码:** `src/kvstore.c`、`src/kvs_wal.c`、`src/kvengine/`
-
-</details>
-
-<details>
-<summary>内存池的实现</summary>
-
-**功能解决的问题:** 复用固定大小页面和对象块，减少业务对象频繁分配、释放带来的开销。
-
-**功能入口:** `mem_init()` 初始化，`mem_destroy()` 销毁，`mem_alloc()/mem_calloc()/mem_realloc()/mem_free()` 提供统一分配接口。编译时可通过 `MEMORY=custom|system|jemalloc` 选择后端。
-
-**自定义后端核心结构:**
-
-1. 启动时通过 `aligned_alloc()` 保留约 400 MiB、按 4 KiB 对齐的底层地址空间，并由有序空闲链表管理连续区间。
-
-2. **小对象（不超过 4096 B）:** 向上归入 16、32、64、128、256、512、1024、2048、4096 B 九种规格。每个 4 KiB Page 按规格切分为 block，并通过页内空闲链表复用。
-
-3. **大对象（超过 4096 B）:** 将大小向上对齐到 4 KiB，从底层空闲链表取得连续空间，并在 `large_list` 中记录地址和实际容量。
-
-4. Page 完全空闲或大对象释放后，空间会合并回底层空闲链表，并通过 `madvise(MADV_DONTNEED)` 归还对应物理页，同时保留虚拟地址供后续复用。
-
-5. 自定义后端使用互斥锁保护分配器状态；`mem_realloc()` 在规格不变时直接复用，否则分配新空间、复制数据并释放旧空间。
-
-**关键代码:** `src/kvs_mempool.c`
-
-</details>
-
-<details>
-<summary>RESP2协议的实现</summary>
-
-**功能解决的问题:** 使用 RESP2 数组和 Bulk String 为 TCP 字节流提供明确的命令边界，并支持半包、粘包和批量命令。
-
-**核心逻辑:**
-
-|请求|请求结构体|实际内容|请求字节流|
-|---|---|---|---|
-|SET "key" "value"|`resp_request_t`：`argc`、`argv`、`argv_len`、原始 RESP 位置和命令编号|`argc = 3`，`argv = ["SET", "key", "value"]`，`argv_len = {3, 3, 5}`|`*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n`|
-
-- `resp_encode_request()`：解析客户端文本命令，支持带空格的双引号参数和 `\"` 转义。
-- `resp_encode_stream()`：将请求结构体编码为 RESP2 字节流。
-- `resp_decode_request_inplace_cached()`：按 RESP 长度字段原地解析网络缓冲区。最多 8 个参数时复用连接内缓存，更多参数时动态分配参数索引。
-- 服务端限制为最多 1024 个参数、单个 Bulk String 最大 1 MiB、单条 RESP 消息最大 4 MiB。
-
-**关键代码:** `src/RESP2/kvs_resp.c`、`src/RESP2/kvs_resp.h`
-
-</details>
-
-<details>
-<summary>批量指令多指令识别的实现</summary>
-
-**功能解决的问题:** 正确处理一次 `recv()` 中的多条命令以及跨多次 `recv()` 的长命令，并合并当前接收批次的响应发送。
-
-**核心步骤:**
-
-1. **客户端拼接:** `kvs_client` 逐行读取命令，遇到空行后将多条命令分别编码为 RESP2，并拼接后发送。
-
-2. **接收缓冲区:** `server_reader()` 先为动态接收缓冲区预留空间，再直接将 `recv()` 数据写到尾部；空间不足时按倍数扩容，已消费的前缀可先通过 `memmove()` 回收。
-
-3. **循环解帧:** 原地解析器返回 `RESP_COMPLETE` 时执行并消费一条命令，然后继续解析剩余数据；返回 `RESP_INCOMPLETE` 时保留数据等待下一次接收；返回 `RESP_INVALID` 时返回协议错误并关闭连接。
-
-4. **合并响应:** 当前接收批次内产生的客户端响应先追加到响应缓冲区，命令处理完成后通过 `send_all()` 一次性发送。
-
-**关键代码:** `src/network/kvs_ntyco.c`、`src/RESP2/kvs_resp.c`
-
-</details>
-
-
-<details>
-<summary>主从同步</summary>
-从节点启动时通过主节点的客户端端口建立 TCP 控制连接，发送八字节身份消息
-`KVSYNC01`。主节点将连接归类为同步连接并回复确认；从节点收到确认后发送
-带魔数、传输方式、引擎名称和校验模式的同步请求。同步连接不会进入 RESP 解析器。
-
-主节点在引擎所属的网络线程中执行 `fork()`，子进程将当时的内存数据保存为独立的
-RDB 临时快照。父进程等待期间通过协程让出执行权，继续处理普通请求。快照成功后
-启动传输线程，避免直接在线程间并发遍历内存引擎，也不会覆盖常规持久化文件。
-
-- `sendfile`：主节点发送文件长度和 CRC32，然后通过 `sendfile()` 发送文件内容。
-  从节点先分配完整文件大小的内存并初始化 io_uring，通知主节点开始发送。
-  从节点按实际接收长度推进内存偏移，每次最多接收 1 MiB，全部收齐后立即确认，
-  再通过 io_uring 每轮最多提交 8 个 1 MiB 写请求，将内存内容写入临时文件。
-  写文件结果另行确认，成功后继续原有 fsync、CRC 校验及引擎加载。
-  正常同步只打印文件大小、MiB/s 和 Gbit/s，测速从发送文件内容开始，到内存接收确认为止，
-  不包含接收端初始化、写文件、fsync、CRC 校验和引擎加载。
-  从节点需要完整快照大小的可用内存，主从两端需同时更新。
-- `rdma`：从节点先启动 RDMA 服务线程，建立 TCP 控制连接，根据本地地址自动选择
-  RDMA 设备、端口和 GID，创建单个 RC 队列对后发送身份消息。
-  收到快照文件大小后，分配并注册完整文件大小的接收内存；主节点使用 8 MiB 发送窗口。
-  双方通过该连接交换 QPN、GID、LID、远端地址和 rkey。
-  主节点的 RDMA 客户端线程使用 `IBV_WR_RDMA_WRITE`，每批最多提交 8 个 1 MiB WR，
-  每次最多收割 8 个 CQE。CQ 先主动轮询 50 微秒，再等待完成事件，保留 30 秒超时。
-  每批写入接收内存的不同偏移，整批完成后通过 TCP 通知从节点立即确认，
-  主节点收到确认后复用发送窗口，无双缓冲。
-  全部接收完成后，从节点通过 io_uring 每轮最多提交 8 个 1 MiB 写请求，将内存内容写入临时文件。
-  写入完成确认与后续加载完成消息分别处理，文件写入失败不会继续加载。
-  正常传输仅打印文件大小和 RDMA 传输吞吐，吞吐统计文件读取到远端内存接收确认，
-  不包含初始化、内存注册、后续 fsync、完整文件校验和引擎加载。
-  从节点需预留完整快照大小的内存和足够的 memlock 额度，主从两端需同时更新。
-  此实现使用 verbs 和 TCP 交换连接参数，不需要单独的 RDMA CM 监听端口。
-
-从节点校验完整文件后，将快照加载到新建引擎实例，加载成功才替换旧实例并发送同步
-完成消息；收到主节点确认后开放客户端服务。传输或加载失败会导致从节点启动失败。
-保留 TCP 连接用于后续增量转发；RDMA 资源和临时文件在全量阶段结束后释放。
-
-默认构建同时包含 sendfile 和 RDMA，编译需要安装 libibverbs 和 liburing 开发库。
-同步配置默认角色为主节点：
-
-```sh
-make kvstore
-./kvstore config/config.ini
-```
-
-主从节点各使用独立配置文件，统一使用 `port`：本节点监听和连接主节点均使用该端口，
-主从配置需保持一致。以下示例用于不同机器上的主从节点：
-
-```ini
-port = 2000
-file_path = slave.rdb
-PERSISTENCE_MODE = RDB
-ENGINE = HASH
-CHECK_MODE = single
-role = slave
-master_host = 192.168.175.130
-sync_transport = sendfile
-```
-
-```sh
-./kvstore config/slave.ini
-```
-
-当前服务监听所有本地地址，同一网络命名空间内不能启动两个使用相同端口的实例；
-同机运行主从需使用独立网络命名空间或虚拟机。
-
-切换 RDMA 时，将从节点的 `sync_transport` 改为 `rdma` 并重启，无需重新编译。
-使用 sendfile 时不会初始化 RDMA 设备，因此不要求机器具有 RDMA 网卡。
-设备、端口和 GID 无需配置。RoCE 自动匹配同步 TCP 连接的本地 IPv4 地址，优先选择
-RoCE v2；原生 InfiniBand 选择可用活动端口。启动日志会打印自动选中的设备和索引。
-使用 RoCE 时，`master_host` 应为 RDMA 网卡上的 IPv4 地址，不能用回环地址代替。
-未找到匹配设备时同步失败，不会静默降级为 sendfile。
-
-从节点目前要求 RDB 模式，主节点可使用 RDB
-或 AOF，但传输快照统一使用 RDB。双方的 `ENGINE`、`CHECK_MODE` 必须相同，快照
-记录沿用现有本机字节序格式，因此节点需使用相同字节序。同步后的数据首先保存在
-从节点内存中，可通过现有 `SAVE` / `BGSAVE` 保存到从节点的持久化文件。
-主节点同时只处理一个全量同步请求，忙时关闭新的同步连接；网络传输和完成确认
-采用 30 秒超时，因此超大快照生成或加载超过该时间时会同步失败。
-
-### 增量同步
-
-主从配置相同的 `replication_mode = network` 或 `ebpf`。两种模式只复制执行成功的
-`SET`、`MOD`、`DEL`，全量期间继续处理客户端写入，并在从节点加载快照后顺序补发。
-`sync_transport` 仍只控制全量快照使用 sendfile 还是 RDMA。
-
-- `network`：master 管理缓存和发送协程，复用全量同步 TCP 连接。
-- `ebpf`：master 只通过 `kvs_repl_probe()` 提供事件，不连接 forwarder、不传递 fd。
-  `BEGIN` 在快照 fork 前触发，两者之间不让出协程；`DATA` 在写成功后触发，
-  长命令按 4 KiB 分块；slave 加载完快照并监听增量端口后通知 master，master 触发
-  `READY`。全量失败时触发 `ABORT`，让 forwarder 终止同步。
-
-forwarder 从同一 ring buffer 顺序消费事件：BEGIN 开始缓存，READY 后独立连接 slave，
-缓存和新写入始终使用同一个 FIFO。DATA 最多每 5ms 批量消费，控制事件立即唤醒。
-slave 接受独立增量连接后，交给现有 `server_reader`，复用 RESP 解析和命令回放。
-增量端口只用于复制，不提供鉴权。每条命令收到 `+OK` 后发送下一条，空闲时发送 ECHO 心跳。
-
-主从节点配置：
-
-```ini
-replication_mode = ebpf
-# slave 使用此端口接收增量；必须不同于客户端 port
-replication_port = 6380
-```
-
-forwarder 独立配置 `config/forwarder.ini`：
-
-```ini
-slave_host = 192.168.175.131
-replication_port = 6380
-```
-
-启动顺序：
-
-```sh
-make
-./kvstore config/master.ini
-# 另一终端：使用 master 的实际 PID，需要 BPF 权限
-sudo ./kvs_forwarder <master-pid> config/forwarder.ini
-# 等待输出 attached / waiting for BEGIN，再在从节点启动
-./kvstore config/slave.ini
-```
-
-命令格式为 `kvs_forwarder [--capture-only] <master-pid> [config [bpf-object]]`。
-默认配置为 `config/forwarder.ini`，默认 BPF 对象为 `src/replication/capture.bpf.o`，
-探针从 `/proc/<PID>/exe` 的符号表定位，不要 strip 服务端二进制。
-`--capture-only` 仅用于入口开销测试，不复制数据；此模式不要启动从节点，
-只对 master 压测。master 的成功写入始终经过探针，不再依赖从节点会话。
-
-必须先挂载 forwarder 再启动 slave，否则会错过 BEGIN。master 不再等待或检查
-forwarder 是否就绪。slave 加载快照后最多等待独立增量连接 30 秒，失败则退出。
-master 重启或重新编译后需重新启动并挂载 forwarder。
-
-当前只支持一个目标 slave。新的 BEGIN 会清理旧缓存和旧连接，开始新的全量同步；
-不要同时启动多个 slave。队列上限为 64 MiB，命令上限为 4 MiB，保留分片长度、
-丢事件、短写和回复检查。捕获丢失、队列溢出或连接失败时停止复制，重新启动
-forwarder 和 slave 进行全量同步；不提供自动重连、断点续传或故障切换。
-增量是异步的，master 返回成功时 slave 可能尚未追上。
-主从和 forwarder 需使用同一版本，并配置相同引擎及校验模式。
-
-实现入口：`src/replication/incremental.c`（探针及 network 模式）、
-`fullsync.c`（快照边界和 slave 增量接入）、`forwarder.c`（独立连接与队列）、
-`capture.bpf.c`（事件捕获）、`stream.c`（发送与确认）。
-
-</details>
 
 ## 面试题
 <details>

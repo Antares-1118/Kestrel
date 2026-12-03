@@ -319,7 +319,7 @@ int kvs_sync_master(int fd)                                                     
     file = mkstemp(path);                                                                        //创建唯一临时文件，返回 fd
     if (file < 0) goto out;
     created = 1;
-    if (!strcmp(g_config.replication_mode, "ebpf")) {
+    if (!strcmp(g_config.replication_mode, "ebpf")) {                                            //触发一次ebpf捕获, 传递REPL_BEGIN信号
         /* BEGIN 与 fork 之间不能让出协程，确保缓存从快照边界开始。 */
         kvs_repl_probe(REPL_BEGIN, NULL, 0, 0, 0);
     } else {
@@ -367,7 +367,7 @@ int kvs_sync_master(int fd)                                                     
         memcmp(finished, SYNC_FIN, sizeof(finished))) goto out;
     success = 1;
     if (!strcmp(g_config.replication_mode, "ebpf"))
-        kvs_repl_probe(REPL_READY, NULL, 0, 0, 0);
+        kvs_repl_probe(REPL_READY, NULL, 0, 0, 0);                                                  //ebpf捕获同步完成
     if (success && session) {
         if (kvs_repl_ready(session) == 0) {                                                         //确认从节点加载完成后，通知转发器或启动增量发送协程
             session = NULL;
