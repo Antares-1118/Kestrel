@@ -211,11 +211,16 @@ void kvs_hash_destroy(kvs_hash_t *hash) {
 
 // 插入
 int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
+    if (!key || !value) return -1;
+    return kvs_hash_set_len(hash, key, strlen(key), value, strlen(value));
+}
+
+int kvs_hash_set_len(kvs_hash_t *hash, const char *key, size_t key_size,
+                     const char *value, size_t value_size) {
 
 	if (!hash || !key || !value) return -1;
 
-	size_t key_size = strlen(key);
-	if (key_size > UINT32_MAX) return -1;
+	if (key_size > UINT32_MAX || value_size > UINT32_MAX) return -1;
 	uint32_t key_len = (uint32_t)key_size;
 	uint64_t key_hash = hash_key(key, key_len);
 	int found;
@@ -234,8 +239,7 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 	if (idx < 0)
 		return -1;
 
-	size_t value_size = strlen(value);
-	if (value_size > UINT32_MAX) return -1;
+
 	hashnode_t *new_node = _create_node(key, key_len, value,
 	                                        (uint32_t)value_size, key_hash);//分配节点并插入
 	if(new_node == NULL) return -1;
@@ -249,18 +253,22 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 }
 
 
-char * kvs_hash_get(kvs_hash_t *hash, char *key) {
+char *kvs_hash_get(kvs_hash_t *hash, char *key) {
+    size_t value_len;
+    return key ? kvs_hash_get_len(hash, key, strlen(key), &value_len) : NULL;
+}
 
-	if (!hash || !key) return NULL;
-
-	size_t key_size = strlen(key);
-	if (key_size > UINT32_MAX) return NULL;
-	uint32_t key_len = (uint32_t)key_size;
-	uint64_t key_hash = hash_key(key, key_len);//算 key_len、FNV‑1a 哈希
-	int found;
-	int idx = hash_find_slot(hash, key, key_len, key_hash, &found);//hash_find_slot 线性探测查找
-	return found && idx >= 0 ? hash->nodes[idx]->value : NULL;
-
+char *kvs_hash_get_len(kvs_hash_t *hash, const char *key, size_t key_size,
+                       size_t *value_len) {
+    if (value_len) *value_len = 0;
+    if (!hash || !key || !value_len || key_size > UINT32_MAX) return NULL;
+    uint32_t key_len = (uint32_t)key_size;
+    uint64_t key_hash = hash_key(key, key_len);
+    int found;
+    int idx = hash_find_slot(hash, key, key_len, key_hash, &found);
+    if (!found || idx < 0) return NULL;
+    *value_len = hash->nodes[idx]->value_len;
+    return hash->nodes[idx]->value;
 }
 
 
