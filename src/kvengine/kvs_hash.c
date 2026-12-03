@@ -45,9 +45,8 @@ typedef struct hashtable_s {
 
 #endif
 kvs_hash_t global_hash;
-//Connection 
-// 'C' + 'o' + 'n'
-static uint64_t hash_key(const char *key, size_t key_len)
+
+static uint64_t hash_key(const char *key, size_t key_len)//FNV-1a 算法: 将键的字节内容转换成一个 64 位无符号哈希值
 {
 	uint64_t hash = UINT64_C(14695981039346656037);
 	for (size_t i = 0; i < key_len; i++) {
@@ -57,7 +56,7 @@ static uint64_t hash_key(const char *key, size_t key_len)
 	return hash;
 }
 
-static int hash_index(uint64_t hash, int size)
+static int hash_index(uint64_t hash, int size)//把 64 位 hash 值映射到 [0, size-1]，得到哈希表下标
 {
 	if (((unsigned int)size & ((unsigned int)size - 1U)) == 0)
 		return (int)(hash & ((uint64_t)(unsigned int)size - 1U));
@@ -65,13 +64,13 @@ static int hash_index(uint64_t hash, int size)
 }
 
 static int hash_node_matches(const hashnode_t *node, const char *key,
-			     uint32_t key_len, uint64_t hash)
+			     uint32_t key_len, uint64_t hash)//判断哈希节点是不是目标 key, 规避哈希碰撞
 {
 	return node->hash == hash && node->key_len == key_len &&
 	       memcmp(node->key, key, key_len) == 0;
 }
 
-static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
+static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)	//扩容（重哈希）函数，线性探测哈希表
 {
 	if (hash == NULL || hash->nodes == NULL ||
 	    new_slots < MAX_TABLE_SIZE)
@@ -81,40 +80,39 @@ static int kvs_hash_resize(kvs_hash_t *hash, int new_slots)
 	if (new_nodes == NULL)
 		return -1;
 
-	/* 重新探测槽位，不复制 key 和 value。 */
-	for (int i = 0; i < hash->max_slots; i++) {
+	for (int i = 0; i < hash->max_slots; i++) { //遍历旧表所有槽：跳过空、墓碑标记，拿到有效节点
 		hashnode_t *node = hash->nodes[i];
 		if (node == NULL || node == KVS_HASH_TOMBSTONE)
 			continue;
-		int idx = hash_index(node->hash, new_slots);
+		int idx = hash_index(node->hash, new_slots);//用 hash_index 算出该节点在新表的下标，线性探测找空位放节点, new_slots是 2 的幂
 		while (new_nodes[idx] != NULL)
 			idx = (idx + 1) & (new_slots - 1);
 		new_nodes[idx] = node;
 	}
 
-	mem_free(hash->nodes);
-	hash->nodes = new_nodes;
+	mem_free(hash->nodes);//释放旧节点数组，替换成新数组，更新 max_slots、used
+	hash->nodes = new_nodes;//只移动 hashnode_t  指针，key/value 不拷贝
 	hash->max_slots = new_slots;
 	hash->used = hash->count;
 	return 0;
 }
 
 static int hash_find_slot(const kvs_hash_t *hash, const char *key,
-			  uint32_t key_len, uint64_t key_hash, int *found)
+			  uint32_t key_len, uint64_t key_hash, int *found)//线性探测查找槽位
 {
-	int idx = hash_index(key_hash, hash->max_slots);
+	int idx = hash_index(key_hash, hash->max_slots);//先用 hash_index 算出起始下标
 	int first_tombstone = -1;
 
-	for (int probes = 0; probes < hash->max_slots; probes++) {
+	for (int probes = 0; probes < hash->max_slots; probes++) {//循环探测
 		hashnode_t *node = hash->nodes[idx];
-		if (node == NULL) {
+		if (node == NULL) {//NULL：空槽，没找到；优先返回之前记下的第一个墓碑位置（给插入复用），没有墓碑就返回这个空槽
 			*found = 0;
 			return first_tombstone >= 0 ? first_tombstone : idx;
 		}
-		if (node == KVS_HASH_TOMBSTONE) {
+		if (node == KVS_HASH_TOMBSTONE) {//KVS_HASH_TOMBSTONE：删除标记，记录第一个墓碑下标，继续往后搜（不能停，后面可能有目标）
 			if (first_tombstone < 0)
 				first_tombstone = idx;
-		} else if (hash_node_matches(node, key, key_len, key_hash)) {
+		} else if (hash_node_matches(node, key, key_len, key_hash)) {//节点匹配：found=1，返回当前下标
 			*found = 1;
 			return idx;
 		}
@@ -125,23 +123,22 @@ static int hash_find_slot(const kvs_hash_t *hash, const char *key,
 	return first_tombstone;
 }
 
-static void kvs_hash_maybe_shrink(kvs_hash_t *hash)
+static void kvs_hash_maybe_shrink(kvs_hash_t *hash)//低负载缩容
 {
 	int target_slots;
 
-	if (hash == NULL || hash->max_slots <= MAX_TABLE_SIZE)
+	if (hash == NULL || hash->max_slots <= MAX_TABLE_SIZE)//空指针 / 已经是最小容量 MAX_TABLE_SIZE，直接返回
 		return;
 
 	target_slots = hash->max_slots;
-	/* 负载低于 12.5% 时缩容，和 75% 的扩容阈值保持滞回。 */
 	while (target_slots > MAX_TABLE_SIZE &&
-	       (size_t)hash->count * 8U < (size_t)target_slots)
+	       (size_t)hash->count * 8U < (size_t)target_slots)//低负载尝试减半缩容：负载<12.5%（count * 8 < target_slots）就持续`target_slots /= 2，不能小于下限
 		target_slots /= 2;
 
-	if (target_slots != hash->max_slots)
+	if (target_slots != hash->max_slots)//如果算出的目标槽数不等于当前，调用 kvs_hash_resize 重哈希缩容
 		(void)kvs_hash_resize(hash, target_slots);
 	else if (hash->used > hash->count * 2 &&
-		 hash->used > hash->max_slots / 4)
+		 hash->used > hash->max_slots / 4)//否则检查墓碑太多used（占用槽，含墓碑）远大于有效 count，且占用槽超过表 1/4，原地重排当前大小的表，清理墓碑碎片
 		(void)kvs_hash_resize(hash, hash->max_slots);
 }
 
@@ -212,7 +209,7 @@ void kvs_hash_destroy(kvs_hash_t *hash) {
 
 
 
-// mp
+// 插入
 int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 
 	if (!hash || !key || !value) return -1;
@@ -222,13 +219,13 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 	uint32_t key_len = (uint32_t)key_size;
 	uint64_t key_hash = hash_key(key, key_len);
 	int found;
-	int idx = hash_find_slot(hash, key, key_len, key_hash, &found);
+	int idx = hash_find_slot(hash, key, key_len, key_hash, &found);//算出 key_len + FNV‑1a key_hash，调用 hash_find_slot
 	if (found)
-		return 1;
+		return 1;//如果 found=1：key 已存在，直接返回 1
 
-	/* 开放寻址在槽位占用率达到约 70% 前扩容。 */
 	if ((size_t)(hash->used + 1) * 10U >
-	    (size_t)hash->max_slots * 7U) {
+	    (size_t)hash->max_slots * 7U) //(used+1)*10 > max_slots*7，即占用率 ≥70%时，扩容为原来两倍；扩容后重新找 idx
+		{
 		if (hash->max_slots > INT32_MAX / 2 ||
 		    kvs_hash_resize(hash, hash->max_slots * 2) != 0)
 			return -1;
@@ -240,7 +237,7 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 	size_t value_size = strlen(value);
 	if (value_size > UINT32_MAX) return -1;
 	hashnode_t *new_node = _create_node(key, key_len, value,
-	                                        (uint32_t)value_size, key_hash);
+	                                        (uint32_t)value_size, key_hash);//分配节点并插入
 	if(new_node == NULL) return -1;
 	if (hash->nodes[idx] == NULL)
 		hash->used++;
@@ -259,9 +256,9 @@ char * kvs_hash_get(kvs_hash_t *hash, char *key) {
 	size_t key_size = strlen(key);
 	if (key_size > UINT32_MAX) return NULL;
 	uint32_t key_len = (uint32_t)key_size;
-	uint64_t key_hash = hash_key(key, key_len);
+	uint64_t key_hash = hash_key(key, key_len);//算 key_len、FNV‑1a 哈希
 	int found;
-	int idx = hash_find_slot(hash, key, key_len, key_hash, &found);
+	int idx = hash_find_slot(hash, key, key_len, key_hash, &found);//hash_find_slot 线性探测查找
 	return found && idx >= 0 ? hash->nodes[idx]->value : NULL;
 
 }
@@ -332,7 +329,7 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value){
 
 }
 
-static int hash_replay_request(kvs_hash_t *hash, resp_request_t *request)
+static int hash_replay_request(kvs_hash_t *hash, resp_request_t *request) //日志重放
 {
 	int ret;
 	if(request->argc == 3 && strcmp(request->argv[0], "SET") == 0){
@@ -361,9 +358,9 @@ static int hash_replay_log(kvs_hash_t *hash, const char *path)
 	if(fd < 0 || fstat(fd, &st) < 0) goto cleanup;
 	if(st.st_size == 0){ result = 0; goto cleanup; }
 	if(st.st_size < 0) goto cleanup;
-	mapping = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	mapping = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);//mmap 把整个日志映射到内存，方便读
 	if(mapping == MAP_FAILED) goto cleanup;
-	while(offset < (size_t)st.st_size){
+	while(offset < (size_t)st.st_size){//循环逐条解析日志, 计算对比crc, 执行hash_replay_request重放
 		resp_request_t request = {0};
 		size_t consumed = 0;
 		int ret = resp_decode_request((const char *)mapping + offset,
@@ -401,34 +398,37 @@ static int hash_rdb_load(kvs_hash_t *hash, const char *path)
 	if(fd < 0 || fstat(fd, &st) < 0) goto cleanup;
 	file_len = (size_t)st.st_size;
 	size_t data_len = file_len;
-	if (strcmp(g_config.CHECK_MODE, "all") == 0) {
+	if (strcmp(g_config.CHECK_MODE, "all") == 0) {//区分校验模式: all模式不做单条校验，全部记录累加计算一个总 CRC；文件末尾存总 CRC，最后统一校验。此时 data_len 减掉末尾 4 字节总 CRC。
 		if (file_len < sizeof(uint32_t)) goto cleanup;
 		data_len -= sizeof(uint32_t);
 	}
 	if(file_len == 0){ result = 0; goto cleanup; }
-	mapping = mmap(NULL, file_len, PROT_READ, MAP_PRIVATE, fd, 0);
+	mapping = mmap(NULL, file_len, PROT_READ, MAP_PRIVATE, fd, 0);////mmap 把整个快照映射到内存，方便读
 	if(mapping == MAP_FAILED) goto cleanup;
 	data = mapping;
 	uint32_t total_crc = (uint32_t)crc32(0, Z_NULL, 0);
 	uint32_t final_saved_crc = 0;
-	while(offset < data_len){
+	while(offset < data_len){//循环逐条解析记录, 单条格式：key_len(4B) + key + value_len(4B) + value
 		size_t start = offset, payload_len;
 		uint32_t key_len, value_len, saved_crc, calc_crc;
 		char *key = NULL, *value = NULL;
+
 		if(file_len - offset < sizeof(key_len)) goto record_fail;
 		memcpy(&key_len, data + offset, sizeof(key_len)); offset += sizeof(key_len);
 		if(key_len > data_len - offset) goto record_fail;
 		key = mem_alloc((size_t)key_len + 1);
 		if(key == NULL) goto record_fail;
-		memcpy(key, data + offset, key_len); key[key_len] = '\0'; offset += key_len;
+		memcpy(key, data + offset, key_len); key[key_len] = '\0'; offset += key_len;//读出 key 长度、拷贝 key，补 \0
+
 		if(file_len - offset < sizeof(value_len)) goto record_fail;
 		memcpy(&value_len, data + offset, sizeof(value_len)); offset += sizeof(value_len);
 		if(value_len > data_len - offset) goto record_fail;
 		value = mem_alloc((size_t)value_len + 1);
 		if(value == NULL) goto record_fail;
-		memcpy(value, data + offset, value_len); value[value_len] = '\0'; offset += value_len;
+		memcpy(value, data + offset, value_len); value[value_len] = '\0'; offset += value_len;//读出 value 长度、拷贝 value，补 \0
+
 		payload_len = offset - start;
-		if (strcmp(g_config.CHECK_MODE, "single") == 0) {
+		if (strcmp(g_config.CHECK_MODE, "single") == 0) {//按模式做 CRC 校验
 			if(data_len - offset < sizeof(saved_crc)) goto record_fail;
 			memcpy(&saved_crc, data + offset, sizeof(saved_crc)); offset += sizeof(saved_crc);
 			calc_crc = (uint32_t)crc32(0, data + start, payload_len);
@@ -436,7 +436,8 @@ static int hash_rdb_load(kvs_hash_t *hash, const char *path)
 		} else {
 			total_crc = (uint32_t)crc32(total_crc, data + start, payload_len);
 		}
-		if(kvs_hash_set(hash, key, value) != 0) goto record_fail;
+
+		if(kvs_hash_set(hash, key, value) != 0) goto record_fail;//调用 kvs_hash_set 插入哈希表
 		mem_free(key); mem_free(value);
 		continue;
 record_fail:
@@ -463,20 +464,20 @@ static int hash_rdb_save(kvs_hash_t *hash, const char *path)
 	uint64_t phase_start;
 
 	phase_start = rdb_metrics_now_ns();
-	fd = rdb_snapshot_fd_prepare(path);
+	fd = rdb_snapshot_fd_prepare(path);//调用 rdb_snapshot_fd_prepare 拿到快照文件 fd
 	rdb_save_metrics_add_open(rdb_metrics_now_ns() - phase_start);
 	if(fd < 0) return -1;
 	phase_start = rdb_metrics_now_ns();
-	if(rdb_batch_writer_init(&writer, fd) != 0) goto cleanup;
+	if(rdb_batch_writer_init(&writer, fd) != 0) goto cleanup;//初始化批量写入器 rdb_batch_writer_init
 	rdb_save_metrics_add_writer_init(rdb_metrics_now_ns() - phase_start);
 	writer_initialized = 1;
 	rdb_save_metrics_serialize_begin();
 	serializing = 1;
-	for(int i = 0; i < hash->max_slots; i++){
+	for(int i = 0; i < hash->max_slots; i++){//遍历哈希表所有槽
 		hashnode_t *node = hash->nodes[i];
 		if (node != NULL && node != KVS_HASH_TOMBSTONE &&
 		    rdb_batch_writer_append(&writer, node->key, node->key_len,
-		                            node->value, node->value_len) != 0)
+		                            node->value, node->value_len) != 0)//跳过 NULL 和墓碑，有效节点调用 rdb_batch_writer_append 写入 key、value
 			goto cleanup;
 	}
 	rdb_save_metrics_serialize_end();
@@ -484,7 +485,7 @@ static int hash_rdb_save(kvs_hash_t *hash, const char *path)
 	if(rdb_batch_writer_finish(&writer) == 0 && rdb_snapshot_fd_commit(fd, path) == 0) ret = 0;
 cleanup:
 	if(serializing) rdb_save_metrics_serialize_end();
-	if(writer_initialized) {
+	if(writer_initialized) {//统一清理：销毁 writer、释放 fd
 		phase_start = rdb_metrics_now_ns();
 		rdb_batch_writer_destroy(&writer);
 		rdb_save_metrics_add_writer_destroy(rdb_metrics_now_ns() - phase_start);
@@ -495,7 +496,7 @@ cleanup:
 	return ret;
 }
 
-int kvs_hash_load(kvs_hash_t *hash, const char *path)
+int kvs_hash_load(kvs_hash_t *hash, const char *path)//持久化加载入口
 {
 	char *log_path;
 	int ret;
@@ -509,7 +510,7 @@ int kvs_hash_load(kvs_hash_t *hash, const char *path)
 	return ret;
 }
 
-int kvs_hash_save(kvs_hash_t *hash, const char *path)
+int kvs_hash_save(kvs_hash_t *hash, const char *path)//持久化保存入口
 {
 	if(hash == NULL || path == NULL) return -1;
 	if(strcmp(g_config.PERSISTENCE_MODE, "RDB") == 0) return hash_rdb_save(hash, path);

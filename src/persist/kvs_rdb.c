@@ -172,8 +172,8 @@ void rdb_save_metrics_add_close(uint64_t elapsed_ns)
     g_rdb_metrics.close_ns += elapsed_ns;
 }
 
-rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset){
-//将kv记录二进制化到堆中的结构体中
+rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset){//将kv记录二进制化到堆中的结构体中每条追加crc
+
     uint32_t key_len = (uint32_t)strlen(key);
     uint32_t value_len = (uint32_t)strlen(value);
 
@@ -213,7 +213,7 @@ rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset)
     return req;
 }
 
-rdb_write_req_t *build_record_av(const char*key, const char*value, off_t offset){
+rdb_write_req_t *build_record_av(const char*key, const char*value, off_t offset){//将kv记录二进制化到堆中的结构体中,不用每条追加crc
 //将kv记录二进制化到堆中的结构体中
     uint32_t key_len = (uint32_t)strlen(key);
     uint32_t value_len = (uint32_t)strlen(value);

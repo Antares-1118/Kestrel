@@ -32,7 +32,7 @@ static size_t g_wal_spare_capacity = 0;
 #define WAL_BATCH_RECORDS 128U
 #define WAL_BATCH_INITIAL_CAPACITY (64U * 1024U)
 
-static int wal_write_batch(const char *buf, size_t len, off_t offset)
+static int wal_write_batch(const char *buf, size_t len, off_t offset)//写入一个批次的wal日志
 {
     size_t written = 0;
 
@@ -48,7 +48,7 @@ static int wal_write_batch(const char *buf, size_t len, off_t offset)
     return 0;
 }
 
-static void *wal_flush_main(void *arg){
+static void *wal_flush_main(void *arg){//WAL 后台刷盘线程，双缓冲批量落盘
     (void)arg;
     for(;;){
         char *batch;
@@ -59,7 +59,7 @@ static void *wal_flush_main(void *arg){
         int write_failed = 0;
         struct timespec deadline;
 
-        pthread_mutex_lock(&g_wal_lock);
+        pthread_mutex_lock(&g_wal_lock);//前台追加日志的线程和后台写文件的线程, 会同时访问同一组缓冲区变量, 需要加锁
         clock_gettime(CLOCK_REALTIME, &deadline);
         deadline.tv_nsec += WAL_FLUSH_INTERVAL_NS;
         if(deadline.tv_nsec >= 1000000000L){
@@ -67,7 +67,7 @@ static void *wal_flush_main(void *arg){
             deadline.tv_nsec -= 1000000000L;
         }
 
-        while(!g_wal_stop && g_wal_batch_records < WAL_BATCH_RECORDS){
+        while(!g_wal_stop && g_wal_batch_records < WAL_BATCH_RECORDS){// (收到停止信号/攒够一批日志/时间到，超时)则退出循环
             int ret = pthread_cond_timedwait(&g_wal_cond, &g_wal_lock,
                                              &deadline);
             if(ret == ETIMEDOUT)
@@ -87,7 +87,7 @@ static void *wal_flush_main(void *arg){
         pthread_mutex_unlock(&g_wal_lock);
 
         if(batch_len > 0 && wal_write_batch(batch, batch_len,
-                                            batch_offset) != 0)
+                                            batch_offset) != 0)//执行日志写入
             write_failed = 1;
 
         /* 刷盘期间前台使用另一块缓冲区，完成后回收本批次供下轮复用。 */
@@ -108,7 +108,7 @@ static void *wal_flush_main(void *arg){
     return NULL;
 }
 
-int kvs_aof_init(const char *log_path){
+int kvs_aof_init(const char *log_path){//增量持久化入口
     g_wal_fd = open(log_path, O_WRONLY | O_CREAT, 0644);
     if(g_wal_fd < 0) return -1;
 
@@ -127,7 +127,7 @@ int kvs_aof_init(const char *log_path){
     g_wal_batch_records = 0;
     g_wal_spare_batch = NULL;
     g_wal_spare_capacity = 0;
-    if(pthread_create(&g_wal_flush_thread, NULL, wal_flush_main, NULL) != 0){
+    if(pthread_create(&g_wal_flush_thread, NULL, wal_flush_main, NULL) != 0){//创建后台刷盘线程
         close(g_wal_fd);
         g_wal_fd = -1;
         return -1;
@@ -187,13 +187,13 @@ char *kvs_aof_path(const char *path){
     return result;
 }
 
-int kvs_aof_append(const char *buf, size_t len){
+int kvs_aof_append(const char *buf, size_t len){//AOF 追加写入函数，前台线程把一条日志放进批量缓冲区
     if(buf == NULL || len == 0 || len > UINT_MAX ||
        len > SIZE_MAX - sizeof(uint32_t))
         return -1;
 
     size_t record_len = len + sizeof(uint32_t);
-    uint32_t crc = (uint32_t)crc32(0, (const Bytef *)buf, (uInt)len);
+    uint32_t crc = (uint32_t)crc32(0, (const Bytef *)buf, (uInt)len);//算出本条 crc
 
     pthread_mutex_lock(&g_wal_lock);
     if(g_wal_fd < 0 || !g_wal_thread_started || g_wal_stop || g_wal_error ||
@@ -207,10 +207,10 @@ int kvs_aof_append(const char *buf, size_t len){
         g_wal_batch_capacity = g_wal_spare_capacity;
         g_wal_spare_batch = NULL;
         g_wal_spare_capacity = 0;
-    }
+    }//如果当前 batch 为空、有备用缓冲区，直接复用备用块，减少分配
 
     size_t required = g_wal_batch_len + record_len;
-    if(required > g_wal_batch_capacity){
+    if(required > g_wal_batch_capacity){//空间不够就扩容：初始容量不够就二倍扩容，直到装下数据
         size_t capacity = g_wal_batch_capacity;
         if(capacity == 0)
             capacity = WAL_BATCH_INITIAL_CAPACITY;
@@ -232,14 +232,13 @@ int kvs_aof_append(const char *buf, size_t len){
     }
 
     memcpy(g_wal_batch + g_wal_batch_len, buf, len);
-    memcpy(g_wal_batch + g_wal_batch_len + len, &crc, sizeof(crc));
+    memcpy(g_wal_batch + g_wal_batch_len + len, &crc, sizeof(crc));//拷贝：先写业务数据，紧接着写 crc；更新 batch 长度、记录计数
     g_wal_batch_len = required;
     g_wal_batch_records++;
 
-    /* 达到批量阈值只唤醒后台线程，请求线程不等待磁盘完成。 */
-    if(g_wal_batch_records >= WAL_BATCH_RECORDS)
+    if(g_wal_batch_records >= WAL_BATCH_RECORDS)//如果记录条数达到批量阈值，发 pthread_cond_signal 唤醒后台刷盘线程
         pthread_cond_signal(&g_wal_cond);
 
-    pthread_mutex_unlock(&g_wal_lock);
+    pthread_mutex_unlock(&g_wal_lock);//解锁返回，前台不阻塞等磁盘写完
     return 0;
 }

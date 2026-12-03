@@ -96,7 +96,7 @@ static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)							//函数确�
 
 	int new_capacity = recv_buf->capacity > 0 ? recv_buf->capacity : CLIENT_READ_BUFFER_SIZE;
 	while ((size_t)new_capacity < required) {
-		if (new_capacity > INT_MAX / 2) {
+		if (new_capacity > INT_MAX / 2) {												//扩容
 			new_capacity = (int)required;
 			break;
 		}

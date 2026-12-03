@@ -1,6 +1,6 @@
 #include "kvs_bgsave.h"
 #include "kvs_rdb.h"
-#include "config.h"
+#include "../config.h"
 #include "replication/incremental.h"
 #include "nty_coroutine.h"
 
@@ -166,4 +166,3 @@ int kvs_bgsave_start(void *instance, kvs_bgsave_save_fn save, const char *path)
     bgsave_pid = pid;
     return 0;
 }
-
