@@ -6,12 +6,17 @@
 #include <stdio.h>
 
 
+#define RESP_INLINE_ARGS 8
+
+/* 初始化后通过指针传递，禁止按值复制指向自身内嵌数组的请求。 */
 typedef struct resp_request {
       int argc;                 //参数量
       char **argv;              //指向参数内容的指针
       size_t *argv_len;         //参数长度
       int argv_inplace;         //参数是否直接引用可写输入缓冲区
-      int argv_owned;           //argv 和 argv_len 是否由请求拥有
+      int argv_owned;           //argv 和 argv_len 是否需要释放
+      char *inline_argv[RESP_INLINE_ARGS];
+      size_t inline_argv_len[RESP_INLINE_ARGS];
       int command_id;           //缓存的命令编号
       int from_master;          //仅由网络层标记已完成全量同步的主节点连接
       const char *raw;          //接收缓冲区中的原始 RESP 请求

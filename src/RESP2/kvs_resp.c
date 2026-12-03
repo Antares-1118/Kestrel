@@ -250,16 +250,21 @@ int resp_decode_request_inplace(char *buf, size_t buf_len,
     if (argc == 0)
         return RESP_INVALID;
 
-    request->argv = mem_alloc(sizeof(*request->argv) * argc);
-    request->argv_len = mem_alloc(sizeof(*request->argv_len) * argc);
-    if (request->argv == NULL || request->argv_len == NULL) {
-        if (request->argv != NULL) mem_free(request->argv);
-        if (request->argv_len != NULL) mem_free(request->argv_len);
-        request->argv = NULL;
-        request->argv_len = NULL;
-        return RESP_INVALID;
+    if (argc <= RESP_INLINE_ARGS) {
+        request->argv = request->inline_argv;
+        request->argv_len = request->inline_argv_len;
+    } else {
+        request->argv = mem_alloc(sizeof(*request->argv) * argc);
+        request->argv_len = mem_alloc(sizeof(*request->argv_len) * argc);
+        if (request->argv == NULL || request->argv_len == NULL) {
+            if (request->argv != NULL) mem_free(request->argv);
+            if (request->argv_len != NULL) mem_free(request->argv_len);
+            request->argv = NULL;
+            request->argv_len = NULL;
+            return RESP_INVALID;
+        }
+        request->argv_owned = 1;
     }
-    request->argv_owned = 1;
     request->argc = (int)argc;
     request->argv_inplace = 1;
     memset(request->argv, 0, sizeof(*request->argv) * argc);
