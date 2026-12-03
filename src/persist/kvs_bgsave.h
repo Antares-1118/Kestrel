@@ -6,12 +6,12 @@ typedef int (*kvs_bgsave_save_fn)(void *instance, const char *path);
 
 /* 返回 0：已启动；1：已有保存任务；-1：启动失败。 */
 int kvs_bgsave_start(void *instance, kvs_bgsave_save_fn save, const char *path);
-/* 非阻塞地检查并回收一次。 */
+/* 在普通执行上下文消费子进程退出结果，更新状态和日志。 */
 void kvs_bgsave_reap(void);
 /* 在线程创建之前调用，让所有线程继承屏蔽的 SIGCHLD。 */
 int kvs_bgsave_events_init(void);
-/* 将 signalfd 注册到当前调度器。 */
-int kvs_bgsave_events_attach(void);
+/* 工作线程创建后，仅在主线程启用 SIGCHLD 处理。 */
+int kvs_bgsave_events_enable(void);
 void kvs_bgsave_events_close(void);
 
 #endif

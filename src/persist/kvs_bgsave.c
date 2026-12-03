@@ -1,13 +1,9 @@
 #include "kvs_bgsave.h"
 #include "kvs_rdb.h"
 #include "../config.h"
-#include "replication/incremental.h"
-#include "nty_coroutine.h"
 
 #include <errno.h>
 #include <signal.h>
-#include <sys/signalfd.h>
-#include <sys/syscall.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
@@ -15,7 +11,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static pid_t bgsave_pid = -1;
+static volatile sig_atomic_t bgsave_pid = -1;
+static volatile sig_atomic_t child_finished;
+static volatile sig_atomic_t child_status;
 static char bgsave_status_path[PATH_MAX];
 
 static int write_bgsave_status(const char *status)
@@ -34,27 +32,41 @@ static int write_bgsave_status(const char *status)
     return 0;
 }
 
-void kvs_bgsave_reap(void)//非阻塞轮询回收 bgsave 快照子进程, 判断快照是否成功, 更新状态, 清理 pid 标记
+static sigset_t previous_signal_mask;
+static struct sigaction previous_sigchld_action;
+static int signal_initialized;
+
+static void bgsave_sigchld(int signo)
 {
-    int status;
-    pid_t pid;
+    (void)signo;
+    int saved_errno = errno;
+    pid_t child = (pid_t)bgsave_pid;
+    if (child > 0) {
+        int status;
+        pid_t result;
+        do {
+            result = waitpid(child, &status, WNOHANG);
+        } while (result < 0 && errno == EINTR);
+        if (result == child) {
+            child_status = status;
+            child_finished = 1;
+        }
+    }
+    errno = saved_errno;
+}
 
-    if (bgsave_pid <= 0)//无已有的子进程
-        return;
-
-    pid = waitpid(bgsave_pid, &status, WNOHANG);//回收,非阻塞式
-    if (pid != bgsave_pid)
-        return;
-
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {//子进程非正常退出或退出码非0,bgsave失败
+void kvs_bgsave_reap(void)
+{
+    /* 信号处理函数已回收子进程；这里仅消费结果并执行普通 IO。 */
+    if (!child_finished) return;
+    int status = child_status;
+    child_finished = 0;
+    bgsave_pid = -1;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         (void)write_bgsave_status("FAILED\n");
         fprintf(stderr, "Background save failed\n");
     }
-    bgsave_pid = -1;
 }
-
-static int child_signal_fd = -1;
-static sigset_t previous_signal_mask;
 
 int kvs_bgsave_events_init(void)
 {
@@ -63,48 +75,38 @@ int kvs_bgsave_events_init(void)
     sigaddset(&mask, SIGCHLD);
     if (sigprocmask(SIG_BLOCK, &mask, &previous_signal_mask) != 0)
         return -1;
-    child_signal_fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
-    if (child_signal_fd < 0) {
+    struct sigaction action = {0};
+    action.sa_handler = bgsave_sigchld;
+    action.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGCHLD, &action, &previous_sigchld_action) != 0) {
         sigprocmask(SIG_SETMASK, &previous_signal_mask, NULL);
         return -1;
     }
+    signal_initialized = 1;
     return 0;
 }
 
-static void bgsave_child_event(void)
+int kvs_bgsave_events_enable(void)
 {
-    struct signalfd_siginfo info;
-    /* 绕过协程 read hook；这里运行在调度器上下文。 */
-    for (;;) {
-        ssize_t n = syscall(SYS_read, child_signal_fd, &info, sizeof(info));
-        if (n == sizeof(info)) continue;
-        if (n < 0 && errno == EINTR) continue;
-        break;
-    }
-    /* SIGCHLD 可能合并；以 waitpid 的实际结果为准。只回收自己的任务。 */
-    kvs_bgsave_reap();
-}
-
-int kvs_bgsave_events_attach(void)
-{
-    nty_schedule *sched = nty_coroutine_get_sched();
-    if (!sched || child_signal_fd < 0 || sched->application_event)
-        return -1;
-    struct epoll_event event = {.events = EPOLLIN};
-    event.data.fd = child_signal_fd;
-    if (epoll_ctl(sched->poller_fd, EPOLL_CTL_ADD, child_signal_fd, &event) != 0)
-        return -1;
-    sched->application_fd = child_signal_fd;
-    sched->application_event = bgsave_child_event;
-    return 0;
+    /* 仅主线程解除屏蔽；此前创建的工作线程继续屏蔽 SIGCHLD。 */
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    return sigprocmask(SIG_UNBLOCK, &mask, NULL);
 }
 
 void kvs_bgsave_events_close(void)
 {
-    if (child_signal_fd < 0) return;
-    close(child_signal_fd);
-    child_signal_fd = -1;
+    if (!signal_initialized) return;
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &mask, NULL);
+    kvs_bgsave_reap();
+    sigaction(SIGCHLD, &previous_sigchld_action, NULL);
     sigprocmask(SIG_SETMASK, &previous_signal_mask, NULL);
+    signal_initialized = 0;
 }
 
 /* 所有阶段均为互斥的墙钟时间；嵌套的细分指标不重复计入。 */
@@ -185,12 +187,21 @@ int kvs_bgsave_start(void *instance, kvs_bgsave_save_fn save, const char *path)
         return -1;
 
     if (debug) fork_begin = rdb_metrics_now_ns();
+    sigset_t mask, old_mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &mask, &old_mask) != 0) {
+        (void)write_bgsave_status("FAILED\n");
+        return -1;
+    }
     pid = fork();
     if (pid < 0) {
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
         (void)write_bgsave_status("FAILED\n");
         return -1;
     }
     if (pid == 0) {
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
         uint64_t child_begin = debug ? rdb_metrics_now_ns() : 0;
         if (debug) rdb_save_metrics_reset();
         int result = save(instance, path);
@@ -206,5 +217,6 @@ int kvs_bgsave_start(void *instance, kvs_bgsave_save_fn save, const char *path)
     }
 
     bgsave_pid = pid;
+    sigprocmask(SIG_SETMASK, &old_mask, NULL);
     return 0;
 }

@@ -352,11 +352,6 @@ int ntyco_start(int port, msg_alloc_handler handler) {
 			return -1;
 		}
 	}
-	if (kvs_bgsave_events_attach() != 0) {//将 SIGCHLD 通知接入主事件循环
-		fprintf(stderr, "failed to attach BGSAVE signalfd\n");
-		return -1;
-	}
 	nty_schedule_run();
-	kvs_bgsave_events_close();
 	return 0;
 }

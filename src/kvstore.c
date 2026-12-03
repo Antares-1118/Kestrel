@@ -294,7 +294,8 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
         response == NULL || request == NULL || active_engine.ops == NULL)
         return -1;
 
-    /* 子进程由 signalfd 事件及 SAVE 入口回收，避免逐请求轮询。 */
+    /* 信号处理函数回收子进程；请求入口仅消费退出结果。 */
+    kvs_bgsave_reap();
     cmd = request->command_id;
     if (cmd < 0 || cmd >= KVS_CMD_COUNT) {
         cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
@@ -444,7 +445,7 @@ int execute_request(resp_request_t *request, response_buffer_t *response){
 int main(int argc, char **argv){
 
     if (kvs_bgsave_events_init() != 0) {
-        perror("BGSAVE signalfd initialization");
+        perror("BGSAVE SIGCHLD initialization");
         return 1;
     }
     mem_init();
@@ -473,6 +474,13 @@ int main(int argc, char **argv){
         return 1;
     }
 
+    if (kvs_bgsave_events_enable() != 0) {
+        perror("BGSAVE SIGCHLD enable");
+        dest_kvengine();
+        mem_destroy();
+        kvs_bgsave_events_close();
+        return 1;
+    }
     int server_result = ntyco_start(g_config.port, execute_request);
 
     kvs_repl_cleanup();
