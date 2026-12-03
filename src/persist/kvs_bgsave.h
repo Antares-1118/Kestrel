@@ -8,7 +8,10 @@ typedef int (*kvs_bgsave_save_fn)(void *instance, const char *path);
 int kvs_bgsave_start(void *instance, kvs_bgsave_save_fn save, const char *path);
 /* 非阻塞地检查并回收一次。 */
 void kvs_bgsave_reap(void);
-/* 启动定期回收子进程的协程。 */
-int kvs_bgsave_reaper_start(void);
+/* 在线程创建之前调用，让所有线程继承屏蔽的 SIGCHLD。 */
+int kvs_bgsave_events_init(void);
+/* 将 signalfd 注册到当前调度器。 */
+int kvs_bgsave_events_attach(void);
+void kvs_bgsave_events_close(void);
 
 #endif

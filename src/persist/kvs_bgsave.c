@@ -4,6 +4,10 @@
 #include "replication/incremental.h"
 #include "nty_coroutine.h"
 
+#include <errno.h>
+#include <signal.h>
+#include <sys/signalfd.h>
+#include <sys/syscall.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
@@ -49,20 +53,58 @@ void kvs_bgsave_reap(void)//非阻塞轮询回收 bgsave 快照子进程, 判断
     bgsave_pid = -1;
 }
 
-static void bgsave_reaper(void *arg)
+static int child_signal_fd = -1;
+static sigset_t previous_signal_mask;
+
+int kvs_bgsave_events_init(void)
 {
-    (void)arg;
-    for (;;) {
-        kvs_bgsave_reap();
-        /* 定时让出执行权，空闲时也回收，且不阻塞客户端协程。 */
-        kvs_sync_pause(100);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &mask, &previous_signal_mask) != 0)
+        return -1;
+    child_signal_fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (child_signal_fd < 0) {
+        sigprocmask(SIG_SETMASK, &previous_signal_mask, NULL);
+        return -1;
     }
+    return 0;
 }
 
-int kvs_bgsave_reaper_start(void)
+static void bgsave_child_event(void)
 {
-    nty_coroutine *co = NULL;
-    return nty_coroutine_create(&co, bgsave_reaper, NULL);
+    struct signalfd_siginfo info;
+    /* 绕过协程 read hook；这里运行在调度器上下文。 */
+    for (;;) {
+        ssize_t n = syscall(SYS_read, child_signal_fd, &info, sizeof(info));
+        if (n == sizeof(info)) continue;
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    /* SIGCHLD 可能合并；以 waitpid 的实际结果为准。只回收自己的任务。 */
+    kvs_bgsave_reap();
+}
+
+int kvs_bgsave_events_attach(void)
+{
+    nty_schedule *sched = nty_coroutine_get_sched();
+    if (!sched || child_signal_fd < 0 || sched->application_event)
+        return -1;
+    struct epoll_event event = {.events = EPOLLIN};
+    event.data.fd = child_signal_fd;
+    if (epoll_ctl(sched->poller_fd, EPOLL_CTL_ADD, child_signal_fd, &event) != 0)
+        return -1;
+    sched->application_fd = child_signal_fd;
+    sched->application_event = bgsave_child_event;
+    return 0;
+}
+
+void kvs_bgsave_events_close(void)
+{
+    if (child_signal_fd < 0) return;
+    close(child_signal_fd);
+    child_signal_fd = -1;
+    sigprocmask(SIG_SETMASK, &previous_signal_mask, NULL);
 }
 
 /* 所有阶段均为互斥的墙钟时间；嵌套的细分指标不重复计入。 */
