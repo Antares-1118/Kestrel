@@ -143,48 +143,7 @@ kvstore 模式发送普通 `SAVE`，读取 `<快照路径>.bgsave.status`，等�
 |1w|32969|23444|17971|
 |1k|9454|3835|2629|
 
-kvstore仅插入不保存情况的qps为**46318**
-
-<details>
-<summary>save数据量不同时,每次save操作各步骤平均占比：</summary>
-![save_size: 1](./test/test_result/2/2.2/pie-1.png)
-![save_size: 100k](./test/test_result/2/2.2/pie-100k.png)
-
-在 `config/config.ini` 中设置 `save_debug = 1`，重新编译并重启服务后生效；默认值为 `0`。
-该开关针对 RDB 模式的 SAVE，每次进入保存子进程后，独立输出
-`<file_path>.save-<子进程PID>-<单调时钟起始纳秒>.csv`，保留历次记录。
-完成报告后，服务端 stderr 会输出总耗时及报告路径。报告使用临时文件写入后重命名发布。
-`SAVED` 状态先于调试报告发布，因此看到 `SAVED` 时报告可能尚未出现，以日志中的报告路径为准。
-保存失败时若已进入子进程，报告标记为 `FAILED`；fork 前拒绝或失败的请求不生成报告。
-
-CSV 记录每项纳秒耗时和总耗时占比。安装 Python `matplotlib` 后，手动运行：
-
-```bash
-python3 test/plot_save_cost.py /path/to/kvs_file.save-1234-567890.csv
-# 可指定输出位置
-python3 test/plot_save_cost.py /path/to/report.csv -o /tmp/save-cost.png
-```
-脚本生成 PNG 饼图，并在图右侧和终端完整列出所有阶段的耗时与百分比，包含零耗时阶段；
-小扇区不挤占饼图文字，仍在表格中显示占比。图使用英文标签以避免中文字体依赖。
-
-统计范围为 `start_bgsave()` 入口到子进程最终状态文件写完，阶段如下：
-
-| CSV 阶段 | 含义 |
-|---|---|
-| prepare | 回收检查、引擎检查、父进程快照 fd 校验及路径准备 |
-| status_running | 写入并发布 RUNNING 状态文件 |
-| fork_and_child_schedule | 从调用 fork 前到子进程开始执行，包含调度等待，不等于父进程阻塞时间 |
-| snapshot_create | 创建快照临时文件 |
-| writer_init | 两个 1MiB 缓冲区、io_uring、CRC 等初始化 |
-| scan_serialize_crc_submit | 扫描槽/节点、序列化、CRC、复制与期间提交 I/O，扣除等待完成事件的时间 |
-| io_wait | 等待 io_uring 完成事件的墙钟时间，不等于磁盘全部工作时间 |
-| fsync | 同步快照文件 |
-| snapshot_rename | 原子替换快照路径 |
-| writer_destroy | 销毁 io_uring 并释放缓冲区 |
-| snapshot_close | 关闭快照临时 fd，失败时还包含临时文件清理 |
-| status_finished | 写入并发布 SAVED/FAILED 状态 |
-| other | 剩余控制逻辑、尾块提交及计时开销等未单独归类时间 |
-</details>
+kvstore仅插入不保存情况的qps为**49318**
 
 ##### 全量持久化的实现
 <details>
