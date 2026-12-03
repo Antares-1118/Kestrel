@@ -247,8 +247,7 @@ int main(int argc, char *argv[])
     save_mode_t mode = MODE_KVSTORE;
     uint64_t port;
     uint64_t record_count;
-    uint64_t total_qps;
-    uint64_t total_time_us;
+    uint64_t save_interval;
     const char *server_ip;
     const char *status_path = NULL;
     int argument_base = 1;
@@ -260,8 +259,8 @@ int main(int argc, char *argv[])
     if (argc != argument_base + 3 &&
         !(mode == MODE_KVSTORE && argc == argument_base + 4)) {
         fprintf(stderr, "usage: %s [kvstore|redis-save|redis-bgsave|echo|insert] "
-                        "<server-ip> <server-port> <record-count> [status-file]\n", argv[0]);
-        fprintf(stderr, "record-count: 1000000, 100000, 10000 or 1000; echo accepts any positive count\n");
+                        "<server-ip> <server-port> <save-interval> [status-file]\n", argv[0]);
+        fprintf(stderr, "save-interval: 1000, 10000, 100000 or 1000000; always insert 1000000 records; echo/insert use this argument as record-count\n");
         return -1;
     }
     server_ip = argv[argument_base];
@@ -277,6 +276,10 @@ int main(int argc, char *argv[])
         fprintf(stderr, "invalid record count: %s\n", argv[argument_base + 2]);
         return -1;
     }
+
+    save_interval = record_count;
+    if (mode != MODE_ECHO && mode != MODE_INSERT)
+        record_count = UINT64_C(1000000);
 
     if (mem_init() != 0)
         return -1;
@@ -308,6 +311,25 @@ int main(int argc, char *argv[])
     for (uint64_t value = 1; value <= record_count; value++) {
         if (resp_insert_value(connfd, &recv_buffer, value) != 0)
             goto out_socket;
+        if (mode != MODE_INSERT && value % save_interval == 0) {
+        if (mode == MODE_KVSTORE) {
+            if (resp_insert(connfd, &recv_buffer, "SAVE") != 0 ||
+                wait_bgsave_auto(status_path) != 0)
+                goto out_socket;
+        } else {
+            uint64_t start_ns = monotonic_ns();
+            const char *command = mode == MODE_REDIS_SAVE ? "SAVE" : "BGSAVE";
+    
+            if (start_ns == 0 ||
+                resp_insert(connfd, &recv_buffer, command) != 0 ||
+                (mode == MODE_REDIS_BGSAVE &&
+                 wait_redis_bgsave(connfd, &recv_buffer) != 0)) {
+                fprintf(stderr, "%s failed after %" PRIu64 " inserts\n",
+                        command, value);
+                goto out_socket;
+            }
+        }
+        }
     }
 
     if (mode == MODE_INSERT) {
@@ -321,34 +343,14 @@ int main(int argc, char *argv[])
         goto out_socket;
     }
 
-    if (mode == MODE_KVSTORE) {
-        if (resp_insert(connfd, &recv_buffer, "SAVE") != 0 ||
-            wait_bgsave_auto(status_path) != 0)
-            goto out_socket;
-    } else {
-        uint64_t start_ns = monotonic_ns();
-        const char *command = mode == MODE_REDIS_SAVE ? "SAVE" : "BGSAVE";
-
-        if (start_ns == 0 ||
-            resp_insert(connfd, &recv_buffer, command) != 0 ||
-            (mode == MODE_REDIS_BGSAVE &&
-             wait_redis_bgsave(connfd, &recv_buffer) != 0)) {
-            fprintf(stderr, "%s failed after %" PRIu64 " inserts\n",
-                    command, record_count);
-            goto out_socket;
-        }
-    }
 
     uint64_t completed_ns = monotonic_ns();
     if (!completed_ns || completed_ns < insert_started_ns) goto out_socket;
-    total_time_us = (completed_ns - insert_started_ns) / UINT64_C(1000);
-    if (total_time_us == 0)
-        total_time_us = 1;
-    total_qps = record_count * UINT64_C(1000000) / total_time_us;
-
-    printf("records=%" PRIu64 ", insert_and_save_time=%" PRIu64
-           " us, qps=%" PRIu64 "\n",
-           record_count, total_time_us, total_qps);
+    double seconds = (completed_ns - insert_started_ns) / 1e9;
+    printf("records=%" PRIu64 ", save_interval=%" PRIu64
+           ", saves=%" PRIu64 ", insert_and_save_time=%.6f s, qps=%.3f\n",
+           record_count, save_interval, record_count / save_interval,
+           seconds, seconds > 0 ? record_count / seconds : 0.0);
     ret = 0;
     remove("../kvs_file");
     remove("../kvs_file.bgsave.status");

@@ -85,16 +85,26 @@ static int recv_line(int connfd, recv_buffer_t *buffer,
                        ? (size_t)(newline - (buffer->data + buffer->offset)) + 1
                        : available;
 
-        if (copy_len > capacity - line_len - 1)
+        if (copy_len > capacity - line_len - 1) {
+            fprintf(stderr, "response line exceeds %zu bytes; received prefix (hex):",
+                    capacity - 1);
+            size_t preview = available < 64 ? available : 64;
+            for (size_t i = 0; i < preview; ++i)
+                fprintf(stderr, " %02x", (unsigned char)buffer->data[buffer->offset + i]);
+            fprintf(stderr, "\n");
             return -1;
+        }
 
         memcpy(line + line_len, buffer->data + buffer->offset, copy_len);
         buffer->offset += copy_len;
         line_len += copy_len;
 
         if (newline != NULL) {
-            if (line_len < 2 || line[line_len - 2] != '\r')
+            if (line_len < 2 || line[line_len - 2] != '\r') {
+                fprintf(stderr, "invalid RESP line (expected CRLF): %.*s",
+                        (int)line_len, line);
                 return -1;
+            }
             line[line_len] = '\0';
             return (int)line_len;
         }
