@@ -33,6 +33,7 @@ typedef struct resp_request resp_request_t;
 typedef struct response_buffer {
     char *data;
     size_t capacity;
+    size_t len; /* 已构造的回复字节数；下一条回复追加到末尾。 */
 } response_buffer_t;
 
 extern char *file_path;
@@ -123,7 +124,7 @@ int kvs_rbtree_load(kvs_rbtree_t *inst, const char *path);
 
 #define MAX_KEY_LEN	            128
 #define MAX_VALUE_LEN	        512
-#define MAX_TABLE_SIZE	        1024
+#define MAX_TABLE_SIZE	        262144
 
 #define ENABLE_KEY_POINTER      1
 typedef struct hashnode_s {
@@ -164,6 +165,10 @@ char * kvs_hash_get(kvs_hash_t *hash, char *key);
 int kvs_hash_delete(kvs_hash_t *hash, char *key);
 int kvs_hash_exist(kvs_hash_t *hash, char *key);
 int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value);
+int kvs_hash_set_len(kvs_hash_t *hash, const char *key, size_t key_len,
+                     const char *value, size_t value_len);
+char *kvs_hash_get_len(kvs_hash_t *hash, const char *key, size_t key_len,
+                       size_t *value_len);
 int kvs_hash_save(kvs_hash_t *hash, const char *path);
 int kvs_hash_load(kvs_hash_t *hash, const char *path);
 

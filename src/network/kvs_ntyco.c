@@ -56,33 +56,6 @@ void recv_buf_free(recv_buf_t *recv_buf)//释放缓冲区
     recv_buf->len = 0;
 }
 
-int response_buf_append(recv_buf_t *response_buf, const char *tmp_buf, int recv_len){//缓冲区扩容
-	if (response_buf == NULL || tmp_buf == NULL || recv_len <= 0) return -1;
-	size_t required = (size_t)response_buf->offset + (size_t)response_buf->len +
-	                  (size_t)recv_len;
-	if (required > (size_t)response_buf->capacity) {
-		//容量不足时按 2 倍增长，减少频繁 realloc 和数据复制。
-		int new_capacity = response_buf->capacity > 0 ? response_buf->capacity : CLIENT_READ_BUFFER_SIZE;
-		while ((size_t)new_capacity < required) {
-			if (new_capacity > INT_MAX / 2) {
-				new_capacity = required > (size_t)INT_MAX ? 0 : (int)required;
-				break;
-			}
-			new_capacity *= 2;
-		}
-		if (new_capacity == 0) return -1;
-		char *new_buf = mem_realloc(response_buf->buf, (size_t)new_capacity + 1);
-		if (new_buf == NULL) return -1;
-		response_buf->buf = new_buf;
-		response_buf->capacity = new_capacity;
-	}
-	memcpy(response_buf->buf + response_buf->offset + response_buf->len,
-	       tmp_buf, (size_t)recv_len);
-	response_buf->len += recv_len;
-	response_buf->buf[response_buf->offset + response_buf->len] = '\0';
-	return response_buf->len;
-}
-
 static int recv_buf_reserve(recv_buf_t *recv_buf, int extra)							//函数确保缓冲区在已有数据之外，还能容纳至少 extra 字节的新数据；空间不足时扩容
 {
 	if (recv_buf == NULL || extra <= 0 || recv_buf->len < 0)
@@ -146,10 +119,8 @@ void server_reader(void *arg) {
 	int from_master = reader_arg->from_master;
 	mem_free(reader_arg);
 	recv_buf_t recv_buf;
-	recv_buf_t response_buf;
 	response_buffer_t response = {0};
 	recv_buf_init(&recv_buf);
-	recv_buf_init(&response_buf);
 	int connection_error = 0;
 	const char *failure_reason = "unknown error";
 	int failure_errno = 0;
@@ -175,15 +146,15 @@ void server_reader(void *arg) {
 		recv_buf.buf[recv_buf.offset + recv_buf.len] = '\0';
 
 		if (!classified) {
-			if (recv_buf.buf[0] == KVS_SYNC_ID[0]) {//首字节是"K",判断是否是同步连接
+			if (recv_buf.buf[0] == KVS_SYNC_ID[0]) {
 				if (recv_buf.len < 8) continue;
 				if (!memcmp(recv_buf.buf, KVS_REPL_ID, 8) &&
 				    !strcmp(g_config.role, "slave") &&
-				    !strcmp(g_config.replication_mode, "ebpf")) {//从节点判断这是否是ebpf转发连接
+				    !strcmp(g_config.replication_mode, "ebpf")) {
 					from_master = 1;
 					recv_buf_consume(&recv_buf, 8);
 				} else {
-					if (recv_buf.len == 8 && !memcmp(recv_buf.buf, KVS_SYNC_ID, 8))//主节点判断这是否是从节点发来的首次同步请求
+					if (recv_buf.len == 8 && !memcmp(recv_buf.buf, KVS_SYNC_ID, 8))
 						handed_off = kvs_sync_master(fd);
 					break;
 				}
@@ -208,9 +179,16 @@ void server_reader(void *arg) {
 				failure_reason = "invalid RESP command or parser allocation failed";
 				//协议错误后关闭连接,避免在失去帧边界的字节流上继续解析。
 				static const char error[] = "-ERR protocol error\r\n";
-				if (response_buf_append(&response_buf, error,
-				                    sizeof(error) - 1) <= 0)
-					connection_error = 1;
+				/* Flush queued replies before the terminal protocol error. */
+				if (response.len > 0) {
+					if (send_all(fd, response.data, response.len) != 0)
+						response.len = 0;
+					else
+						send_all(fd, error, sizeof(error) - 1);
+				} else {
+					send_all(fd, error, sizeof(error) - 1);
+				}
+				response.len = 0;
 				resp_request_free(&request);
 				connection_error = 1;
 				break;
@@ -227,23 +205,21 @@ void server_reader(void *arg) {
 			request.command_id = kvs_identify_command(
 					request.argv[0], request.argv_len[0]);
 
+			size_t response_start = response.len;
 			int response_len = kvs_handler(&request, &response);
 			if (from_master && request.command_id != KVS_CMD_ECHO &&
-			    (response_len != 5 || response.data == NULL || memcmp(response.data, "+OK\r\n", 5))) {
+			    (response_len != 5 || response.data == NULL || memcmp(response.data + response_start, "+OK\r\n", 5))) {
 				failure_reason = "incremental command replay failed";
 				fprintf(stderr, "replication: replay command_id=%d response=%.*s\n",
 				        request.command_id,
 				        response_len > 0 ? (response_len < 128 ? response_len : 128) : 0,
-				        response.data ? response.data : "");
+				        response.data ? response.data + response_start : "");
 				connection_error = 1;
 			}
 			if (response_len < 0 || response.data == NULL) {
 				failure_reason = "command handler failed";
 				connection_error = 1;
-			} else if (response_buf_append(&response_buf, response.data,
-			                               response_len) <= 0) {
-				failure_reason = "response buffer allocation failed";
-				connection_error = 1;
+
 			}
 
 			resp_request_free(&request);
@@ -253,16 +229,16 @@ void server_reader(void *arg) {
 				break;
 		}
 
-		if (response_buf.len > 0) {
-			if (send_all(fd, response_buf.buf,
-			             (size_t)response_buf.len) != 0) {
+		if (response.len > 0) {
+			if (send_all(fd, response.data,
+			             response.len) != 0) {
 				if (!connection_error) {
 					failure_reason = "sending replication acknowledgement failed";
 					failure_errno = errno;
 				}
 				connection_error = 1;
 			}
-			response_buf.len = 0;
+			response.len = 0;
 		}
 	}
 
@@ -270,7 +246,6 @@ void server_reader(void *arg) {
 	if (response.data != NULL)
 		mem_free(response.data);
 	recv_buf_free(&recv_buf);
-	recv_buf_free(&response_buf);
 	if (from_master) {
 		fprintf(stderr, "replication: upstream failed: %s", failure_reason);
 		if (failure_errno)
@@ -377,10 +352,11 @@ int ntyco_start(int port, msg_alloc_handler handler) {
 			return -1;
 		}
 	}
-	if (kvs_bgsave_reaper_start() != 0) {//启动一个非阻塞式轮询回收bgsave子进程的协程
-		fprintf(stderr, "failed to create BGSAVE reaper coroutine\n");
+	if (kvs_bgsave_events_attach() != 0) {//将 SIGCHLD 通知接入主事件循环
+		fprintf(stderr, "failed to attach BGSAVE signalfd\n");
 		return -1;
 	}
 	nty_schedule_run();
+	kvs_bgsave_events_close();
 	return 0;
 }

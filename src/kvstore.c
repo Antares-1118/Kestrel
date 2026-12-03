@@ -80,6 +80,8 @@ int kvs_identify_command(const char *name, size_t length) //把客户端传来�
 }
 
 typedef struct {
+    int (*set_len)(void *, const char *, size_t, const char *, size_t);
+    char *(*get_len)(void *, const char *, size_t, size_t *);
     int (*create)(void *instance, const char *path);
     void (*destroy)(void *instance);
     int (*set)(void *instance, char *key, char *value);
@@ -97,8 +99,15 @@ typedef struct {
     const kvs_engine_ops_t *ops;
 } kvs_engine_t;//存储引擎实例结构体
 
+static int hash_set_len(void *p, const char *key, size_t key_len,
+                        const char *value, size_t value_len)
+{ return kvs_hash_set_len(p, key, key_len, value, value_len); }
+static char *hash_get_len(void *p, const char *key, size_t key_len,
+                          size_t *value_len)
+{ return kvs_hash_get_len(p, key, key_len, value_len); }
+
 #define DEFINE_ENGINE_ADAPTERS(tag, type, create_fn, destroy_fn, set_fn,      \
-                               get_fn, del_fn, mod_fn, exist_fn, save_fn)     \
+                               get_fn, del_fn, mod_fn, exist_fn, save_fn, set_len_fn, get_len_fn)     \
     static int tag##_create(void *p, const char *path)                        \
     { return create_fn((type *)p, path); }                                    \
     static void tag##_destroy(void *p)                                        \
@@ -116,6 +125,7 @@ typedef struct {
     static int tag##_save(void *p, const char *path)                          \
     { return save_fn((type *)p, path); }                                      \
     static const kvs_engine_ops_t tag##_ops = {                               \
+        .set_len = set_len_fn, .get_len = get_len_fn,                         \
         .create = tag##_create, .destroy = tag##_destroy,                     \
         .set = tag##_set, .get = tag##_get, .del = tag##_del,                 \
         .mod = tag##_mod, .exist = tag##_exist, .save = tag##_save,           \
@@ -124,19 +134,19 @@ typedef struct {
 DEFINE_ENGINE_ADAPTERS(array, kvs_array_t, kvs_array_create,
                        kvs_array_destroy, kvs_array_set, kvs_array_get,
                        kvs_array_del, kvs_array_mod, kvs_array_exist,
-                       kvs_array_save);//使用前面定义的宏,为数组生成操作表
+                       kvs_array_save, NULL, NULL);//使用前面定义的宏,为数组生成操作表
 DEFINE_ENGINE_ADAPTERS(rbtree, kvs_rbtree_t, kvs_rbtree_create,
                        kvs_rbtree_destroy, kvs_rbtree_set, kvs_rbtree_get,
                        kvs_rbtree_del, kvs_rbtree_mod, kvs_rbtree_exist,
-                       kvs_rbtree_save);
+                       kvs_rbtree_save, NULL, NULL);
 DEFINE_ENGINE_ADAPTERS(hash, kvs_hash_t, kvs_hash_create,
                        kvs_hash_destroy, kvs_hash_set, kvs_hash_get,
                        kvs_hash_delete, kvs_hash_mod, kvs_hash_exist,
-                       kvs_hash_save);
+                       kvs_hash_save, hash_set_len, hash_get_len);
 DEFINE_ENGINE_ADAPTERS(skiptable, kvs_skiptable_t, kvs_st_create,
                        kvs_st_destory, kvs_st_set, kvs_st_get,
                        kvs_st_delete, kvs_st_mod, kvs_st_exist,
-                       kvs_st_save);
+                       kvs_st_save, NULL, NULL);
 
 static const kvs_engine_t engines[] = {
     {"ARRAY", &global_array, sizeof(global_array), &array_ops},
@@ -206,77 +216,67 @@ void dest_kvengine(void){
 }
 
 
+static int response_reserve(response_buffer_t *response, size_t extra)
+{
+    if (response->len == SIZE_MAX || extra > SIZE_MAX - response->len - 1)
+        return -1;
+    size_t required = response->len + extra + 1;
+    if (required <= response->capacity)
+        return 0;
+    size_t capacity = response->capacity ? response->capacity : 8192;
+    while (capacity < required) {
+        if (capacity > SIZE_MAX / 2) { capacity = required; break; }
+        capacity *= 2;
+    }
+    char *data = mem_realloc(response->data, capacity);
+    if (data == NULL)
+        return -1;
+    response->data = data;
+    response->capacity = capacity;
+    return 0;
+}
+
 static int set_response(response_buffer_t *response,
                         const char *value, size_t value_len)
 {
     char reversed[sizeof(size_t) * 3];
     size_t number = value_len;
     size_t digits = 0;
-    size_t total;
-    size_t offset = 0;
-
     if (response == NULL || value == NULL)
         return -1;
     do {
         reversed[digits++] = (char)('0' + number % 10);
         number /= 10;
     } while (number != 0);
-    if (value_len > SIZE_MAX - digits - 5)
+    if (value_len > (size_t)INT_MAX - digits - 5)
         return -1;
-    total = value_len + digits + 5;
-    if (total > (size_t)INT_MAX)
+    size_t total = value_len + digits + 5;
+    if (response_reserve(response, total) != 0)
         return -1;
-
-    if (response->capacity <= total) {
-        size_t new_capacity = response->capacity > 0 ? response->capacity : 64;
-        while (new_capacity <= total) {
-            if (new_capacity > SIZE_MAX / 2) { new_capacity = total + 1; break; }
-            new_capacity *= 2;
-        }
-        char *buffer = mem_alloc(new_capacity);
-        if (buffer == NULL)
-            return -1;
-        if (response->data != NULL)
-            mem_free(response->data);
-        response->data = buffer;
-        response->capacity = new_capacity;
-    }
-
-    response->data[offset++] = '$';
+    char *out = response->data + response->len;
+    *out++ = '$';
     while (digits != 0)
-        response->data[offset++] = reversed[--digits];
-    response->data[offset++] = '\r';
-    response->data[offset++] = '\n';
-    memcpy(response->data + offset, value, value_len);
-    offset += value_len;
-    response->data[offset++] = '\r';
-    response->data[offset++] = '\n';
-    response->data[offset] = '\0';
-    return (int)offset;
+        *out++ = reversed[--digits];
+    *out++ = '\r';
+    *out++ = '\n';
+    memcpy(out, value, value_len);
+    out += value_len;
+    *out++ = '\r';
+    *out++ = '\n';
+    *out = '\0';
+    response->len += total;
+    return (int)total;
 }
 
 static int set_response_literal(response_buffer_t *response,
                                 const char *text, size_t length)
 {
-    if (response == NULL || text == NULL || length > (size_t)INT_MAX)
+    if (response == NULL || text == NULL || length > (size_t)INT_MAX ||
+        response_reserve(response, length) != 0)
         return -1;
-    if (response->capacity <= length) {
-        size_t new_capacity = response->capacity > 0 ? response->capacity : 64;
-        while (new_capacity <= length) {
-            if (new_capacity > SIZE_MAX / 2) { new_capacity = length + 1; break; }
-            new_capacity *= 2;
-        }
-        char *buffer = mem_alloc(new_capacity);
-
-        if (buffer == NULL)
-            return -1;
-        if (response->data != NULL)
-            mem_free(response->data);
-        response->data = buffer;
-        response->capacity = new_capacity;
-    }
-    memcpy(response->data, text, length);
-    response->data[length] = '\0';
+    memcpy(response->data + response->len, text, length);
+    response->len += length;
+    response->data[response->len] = '\0';
     return (int)length;
 }
 
@@ -294,8 +294,7 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
         response == NULL || request == NULL || active_engine.ops == NULL)
         return -1;
 
-    kvs_bgsave_reap();
-
+    /* 子进程由 signalfd 事件及 SAVE 入口回收，避免逐请求轮询。 */
     cmd = request->command_id;
     if (cmd < 0 || cmd >= KVS_CMD_COUNT) {
         cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
@@ -316,7 +315,10 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
     case KVS_CMD_SET:
         if (request->argc != 3 || key == NULL || value == NULL)
             return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
-        ret = active_engine.ops->set(active_engine.instance, key, value);
+        ret = active_engine.ops->set_len
+            ? active_engine.ops->set_len(active_engine.instance, key,
+                request->argv_len[1], value, request->argv_len[2])
+            : active_engine.ops->set(active_engine.instance, key, value);
         if (ret < 0)
             return SET_LITERAL_RESPONSE(
                 response, "-ERR Set failed\r\n");
@@ -327,14 +329,22 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
                 response, "-ERR WAL write failed\r\n");
         return SET_LITERAL_RESPONSE(response, "+OK\r\n");
 
-    case KVS_CMD_GET:
+    case KVS_CMD_GET: {
+        size_t value_len = 0;
         if (request->argc != 2 || key == NULL)
             return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
-        result = active_engine.ops->get(active_engine.instance, key);
+        if (active_engine.ops->get_len)
+            result = active_engine.ops->get_len(active_engine.instance, key,
+                request->argv_len[1], &value_len);
+        else {
+            result = active_engine.ops->get(active_engine.instance, key);
+            if (result) value_len = strlen(result);
+        }
         /* 不存在的键返回 RESP2 空值，让 Redis 客户端识别为缓存未命中。 */
         if (result == NULL)
             return SET_LITERAL_RESPONSE(response, "$-1\r\n");
-        return set_response(response, result, strlen(result));
+        return set_response(response, result, value_len);
+    }
 
     case KVS_CMD_DEL:
         if (request->argc != 2 || key == NULL)
@@ -392,15 +402,20 @@ int execute_request(resp_request_t *request, response_buffer_t *response){
 	if(request == NULL || response == NULL || request->argc <= 0 ||
 	   request->argv == NULL)
 		return -1;
-	int cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
+	int cmd = request->command_id;
+    if (cmd < 0 || cmd >= KVS_CMD_COUNT) {
+        cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
+        request->command_id = cmd;
+    }
 	int writing = cmd == KVS_CMD_SET || cmd == KVS_CMD_MOD || cmd == KVS_CMD_DEL;
 	if (request->from_master && !writing && cmd != KVS_CMD_ECHO)
 		return SET_LITERAL_RESPONSE(response, "-ERR invalid replication command\r\n");
 	if (writing && !request->from_master && !strcmp(g_config.role, "slave"))
 		return SET_LITERAL_RESPONSE(response, "-READONLY replica rejects client writes\r\n");
+	size_t response_start = response->len;
 	int ret = kvs_filter_protocol(request->argv, request->argc, response, request);
 	/* 仅在写入和既有持久化处理成功后捕获，不转发失败命令或从节点回放。 */
-	if (writing && ret == 5 && response->data && !memcmp(response->data, "+OK\r\n", 5) &&
+	if (writing && ret == 5 && response->data && !memcmp(response->data + response_start, "+OK\r\n", 5) &&
 	    !strcmp(g_config.role, "master") &&
 	    (!strcmp(g_config.replication_mode, "ebpf") || kvs_repl_active())) {
 		if (request->raw && request->raw_len) {
@@ -428,6 +443,10 @@ int execute_request(resp_request_t *request, response_buffer_t *response){
 //加载配置、初始化引擎并启动网络服务
 int main(int argc, char **argv){
 
+    if (kvs_bgsave_events_init() != 0) {
+        perror("BGSAVE signalfd initialization");
+        return 1;
+    }
     mem_init();
     signal(SIGPIPE, SIG_IGN);
 
@@ -436,27 +455,32 @@ int main(int argc, char **argv){
     if (argc > 2 || config_load(argc == 2 ? argv[1] : "./config/config.ini", &g_config) != 0 ||
         kvs_sync_config_check() != 0) {
         mem_destroy();
+        kvs_bgsave_events_close();
         return 1;
     }
 
     if (init_kvengine() != 0) {
         dest_kvengine();
         mem_destroy();
+        kvs_bgsave_events_close();
         return 1;
     }
 
     if (kvs_sync_slave() != 0) {
         dest_kvengine();
         mem_destroy();
+        kvs_bgsave_events_close();
         return 1;
     }
 
-    ntyco_start(g_config.port, execute_request);
+    int server_result = ntyco_start(g_config.port, execute_request);
 
     kvs_repl_cleanup();
 
     dest_kvengine();
 
     mem_destroy();
+    kvs_bgsave_events_close();
+    return server_result == 0 ? 0 : 1;
 
 }
