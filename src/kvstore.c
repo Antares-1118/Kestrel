@@ -12,6 +12,7 @@
 #include "replication/fullsync.h"
 #include "replication/incremental.h"
 #include <signal.h>
+#include "kvengine/kvs_hnsw.h"
 
 extern int config_load(const char *filename, AppConfig *config);
 extern void config_init(AppConfig *config);
@@ -203,12 +204,21 @@ int init_kvengine(void){
 	}
 
     memset(active_engine.instance, 0, active_engine.instance_size);
-    return kvs_persist_init(g_config.file_path, active_engine.instance,
-                            active_engine.ops->create);
+    if (kvs_persist_init(g_config.file_path, active_engine.instance,
+                         active_engine.ops->create) != 0) return -1;
+    if (g_config.vector_enabled &&
+        kvs_vector_init(g_config.vector_metric, g_config.vector_dim,
+                        g_config.vector_capacity, g_config.vector_m,
+                        g_config.vector_ef_construction, g_config.vector_ef_search) != 0) {
+        fprintf(stderr, "vector initialization failed: %s\n", kvs_hnsw_error());
+        return -1;
+    }
+    return 0;
 }
 
 void dest_kvengine(void){
 
+    kvs_vector_shutdown();
     kvs_persist_close();
     if (active_engine.ops != NULL)
         active_engine.ops->destroy(active_engine.instance);
@@ -300,6 +310,20 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
     if (cmd < 0 || cmd >= KVS_CMD_COUNT) {
         cmd = kvs_identify_command(request->argv[0], request->argv_len[0]);
         request->command_id = cmd;
+    }
+
+    char vector_path[sizeof(g_config.file_path) + 16];
+    snprintf(vector_path, sizeof(vector_path), "%s.vector", g_config.file_path);
+    char *vector_reply = NULL;
+    size_t vector_len = 0;
+    int handled = kvs_vector_command(request->argc, request->argv,
+        request->argv_len, !strcmp(g_config.role, "slave"), vector_path,
+        &vector_reply, &vector_len);
+    if (handled < 0) return -1;
+    if (handled) {
+        int result = set_response_literal(response, vector_reply, vector_len);
+        kvs_hnsw_free(vector_reply);
+        return result;
     }
 
     key = request->argc > 1 ? request->argv[1] : NULL;

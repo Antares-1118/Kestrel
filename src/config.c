@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <errno.h>
 #include "config.h"
 
 AppConfig g_config;
@@ -66,6 +67,35 @@ int config_load(const char *cfg_name, AppConfig *config)//加载配置文件
         key = trim(key);
         value = trim(value);
 
+        if (!strcmp(key, "vector_metric")) {
+            if (strcmp(value, "l2") && strcmp(value, "ip") && strcmp(value, "cosine")) {
+                fprintf(stderr, "invalid vector_metric: %s\n", value);
+                fclose(fp);
+                return -1;
+            }
+            snprintf(config->vector_metric, sizeof(config->vector_metric), "%s", value);
+        }
+        struct { const char *name; int *target; long min, max; } vector_options[] = {
+            {"vector_enabled", &config->vector_enabled, 0, 1},
+            {"vector_dim", &config->vector_dim, 1, 1021},
+            {"vector_capacity", &config->vector_capacity, 1, 10000000},
+            {"vector_m", &config->vector_m, 2, 128},
+            {"vector_ef_construction", &config->vector_ef_construction, 1, 2147483647},
+            {"vector_ef_search", &config->vector_ef_search, 1, 2147483647},
+        };
+        for (size_t i = 0; i < sizeof(vector_options) / sizeof(vector_options[0]); ++i) {
+            if (strcmp(key, vector_options[i].name)) continue;
+            char *end;
+            errno = 0;
+            long n = strtol(value, &end, 10);
+            if (errno || end == value || *end || n < vector_options[i].min || n > vector_options[i].max) {
+                fprintf(stderr, "invalid %s: %s\n", key, value);
+                fclose(fp);
+                return -1;
+            }
+            *vector_options[i].target = (int)n;
+        }
+
         if(strcmp(key, "port") == 0){
             config->port = (int)strtol(value, NULL, 10);
         }
@@ -114,6 +144,13 @@ void config_init(AppConfig *config){
 
     strcpy(config->slave_host, "127.0.0.1");
     config->save_debug = 0;
+    config->vector_enabled = 1;
+    config->vector_dim = 128;
+    config->vector_capacity = 100000;
+    config->vector_m = 16;
+    config->vector_ef_construction = 200;
+    config->vector_ef_search = 200;
+    strcpy(config->vector_metric, "cosine");
 
     config->port = 2000;
     strcpy(config->log_level, "WARN");

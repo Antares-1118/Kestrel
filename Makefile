@@ -1,4 +1,7 @@
+.DEFAULT_GOAL := all
 CC = gcc
+CXX = g++
+CXXFLAGS += -std=c++17 -O3 -g -pthread
 CLANG ?= clang
 TARGET_SERVER = kvstore
 TARGET_CLIENT = kvs_client
@@ -42,15 +45,31 @@ kvs_forwarder: src/replication/fullsync.h src/config.c src/config.h src/replicat
 	$(CC) -O2 -g -Wall -Wextra src/replication/forwarder.c src/replication/stream.c src/config.c -o $@ -lbpf -lelf -lz
 
 ntyco:
-	$(MAKE) -C NtyCo
+	$(MAKE) -C NtyCo -j1
 
-$(TARGET_SERVER): ntyco $(SRCS) $(wildcard src/replication/*.h) $(wildcard src/persist/*.h) src/config.h
-	$(CC) $(CFLAGS) $(INC) $(SRCS) -o $(TARGET_SERVER) $(SERVER_LIBS)
+SERVER_OBJS = $(SRCS:.c=.o) src/kvengine/kvs_hnsw.o src/kvengine/kvs_vector_protocol.o
+
+%.o: %.c
+	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
+
+%.o: %.cpp
+	$(CXX) $(CXXFLAGS) $(INC) -MMD -MP -c $< -o $@
+
+-include $(SERVER_OBJS:.o=.d)
+
+$(TARGET_SERVER): ntyco $(SERVER_OBJS) $(wildcard src/replication/*.h) $(wildcard src/persist/*.h) src/config.h
+	$(CXX) $(CFLAGS) $(SERVER_OBJS) -o $(TARGET_SERVER) $(SERVER_LIBS)
 
 $(TARGET_CLIENT):  $(CLI_SRCS)
 	$(CC) $(CFLAGS) $(INC) $(CLI_SRCS) -o $(TARGET_CLIENT) $(CLIENT_LIBS)
 
 clean: 
+	rm -f $(SERVER_OBJS) $(SERVER_OBJS:.o=.d) test/hnsw_test
 	rm -rf $(TARGET_SERVER) $(TARGET_CLIENT)
 	rm -f kvs_forwarder src/replication/capture.bpf.o
 	$(MAKE) -C NtyCo clean
+
+.PHONY: test-vector
+test-vector: test/hnsw_test.cpp src/kvengine/kvs_hnsw.o src/kvengine/kvs_vector_protocol.o
+	$(CXX) -std=c++17 -O2 -g -pthread -I./src $^ -o test/hnsw_test
+	./test/hnsw_test

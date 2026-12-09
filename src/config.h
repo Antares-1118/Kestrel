@@ -15,6 +15,10 @@ typedef struct{
     char replication_mode[16];
     char slave_host[64];
     int save_debug;
+    /* 向量引擎启动参数，建图与查询候选数量分别配置。 */
+    int vector_enabled, vector_dim, vector_capacity, vector_m;
+    int vector_ef_construction, vector_ef_search;
+    char vector_metric[16];
     
 }AppConfig;
 
