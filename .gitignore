@@ -14,3 +14,4 @@ test/sendfile_bench
 *.d
 test/__pycache__
 test/hnsw_test
+chroma_data/

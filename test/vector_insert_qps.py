@@ -24,7 +24,7 @@ def response(stream):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--backend', choices=['kvstore', 'redis'], default='kvstore', help='目标后端')
+    parser.add_argument('--backend', choices=['kvstore', 'redis', 'chromadb'], default='kvstore', help='目标后端')
     parser.add_argument('--key', help='Redis 向量集合名，默认使用随机新键')
     parser.add_argument('--m', type=int, default=16, help='Redis 建图 M，需与 kvstore 配置对齐')
     parser.add_argument('--ef', type=int, default=200, help='Redis 建图 EF，需与 kvstore 配置对齐')
@@ -41,6 +41,10 @@ def main():
             or not 0 <= args.value_size <= 1024 * 1024 or args.timeout <= 0
             or args.start_id < 0 or args.start_id + args.count > 2**64):
         parser.error('记录数、批大小和超时必须为正，维度为 1..1021，值长度为 0..1048576，ID 必须在 uint64 范围内')
+
+    if args.backend == 'chromadb':
+        from vector_chroma_qps import run
+        return run(args, True)
 
     rng = random.Random(42)
     value = 'x' * args.value_size

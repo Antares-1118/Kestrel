@@ -32,10 +32,10 @@ def response(stream):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--backend', choices=['kvstore', 'redis'], default='kvstore')
+    parser.add_argument('--backend', choices=['kvstore', 'redis', 'chromadb'], default='kvstore')
     parser.add_argument('--host', default='192.168.175.130')
     parser.add_argument('--port', type=int, default=2000)
-    parser.add_argument('--key', help='Redis 已有向量集合名，redis 模式必填')
+    parser.add_argument('--key', help='Redis/ChromaDB 已有集合名，必填')
     parser.add_argument('--count', type=int, default=100000, help='搜索次数')
     parser.add_argument('--dim', type=int, default=128)
     parser.add_argument('--k', type=int, default=10)
@@ -46,8 +46,12 @@ def main():
     if (args.count <= 0 or args.batch <= 0 or not 1 <= args.dim <= 1021
             or not 1 <= args.k <= 10000 or args.ef < args.k or args.timeout <= 0):
         parser.error('次数、batch、timeout 必须为正，dim 为 1..1021，k 为 1..10000，ef >= k')
-    if args.backend == 'redis' and not args.key:
-        parser.error('redis 模式必须指定 --key')
+    if args.backend in ('redis', 'chromadb') and not args.key:
+        parser.error('redis/chromadb 模式必须指定 --key')
+
+    if args.backend == 'chromadb':
+        from vector_chroma_qps import run
+        return run(args, False)
 
     rng = random.Random(42)
     elapsed = 0.0
