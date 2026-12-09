@@ -384,7 +384,37 @@ cd kvstore/test
 bash run_long_command_test.sh
 ```
 
+# HNSW 向量引擎
+
+通过 C ABI 接入 hnswlib，普通 KV 引擎与单个向量索引并存。C 代码包含
+`src/kvengine/kvs_hnsw.h`；C++ 管理空间对象、HNSW 索引和 ID 对应的向量/字符串。
+C 文件由 gcc 编译，C++ 文件由 g++ 编译，服务端由 g++ 链接，需要 C++17。
+
+## 命令
+```text
+VADD 1 "hello" 1 0 0
+VADD 2 "world" 0 1 0
+VSEARCH 2 1 0 0
+VGET 1
+VDEL 2
+VEF 100
+VSAVE
+```
+
+| 命令 | 参数与行为 |
+| --- | --- |
+| VCREATE metric dim capacity | 创建索引，已有索引时拒绝；metric 为 l2、ip 或 cosine |
+| VADD id value x1 ... xD | 插入向量与值；ID 为无符号 64 位整数，重复 ID 拒绝 |
+| VSEARCH k x1 ... xD | 返回按距离升序排列的嵌套数组，每条为 `[ID, distance, value]`，字段为 bulk string |
+| VGET id | 返回值；ID 不存在时返回 RESP null |
+| VDEL id | 删除，允许后续复用容量；ID 不存在时报错 |
+| VEF ef | 设置查询 ef，初始值 200，建议不小于 k |
+| VSAVE | 同步保存到配置 `file_path` 加 `.vector` 后缀 |
+| VLOAD | 从上述文件加载，只允许在尚未创建索引或索引为空时执行；成功后采用快照参数 |
+
+
 ## 面试题
 <details>
 <summary>面试题</summary>recv
 </details>
+

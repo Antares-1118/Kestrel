@@ -11,6 +11,9 @@
 #include <unistd.h>
 #include <unordered_map>
 
+// 自动扩容与创建索引共用容量上限，防止倍增溢出或无限增长。
+static constexpr size_t MAX_VECTOR_CAPACITY = 10000000;
+
 struct Record {
   std::vector<float> vector;
   std::string value;
@@ -71,7 +74,7 @@ static std::vector<float> prepare(HnswIndex h, const float *v, size_t dim) {//�
 HnswIndex kvs_hnsw_create(const char *metric, int dim, size_t cap, int M,
                           int ef) {
   try {
-    require(metric && dim > 0 && dim <= 65536 && cap > 0 && cap <= 10000000 &&
+    require(metric && dim > 0 && dim <= 65536 && cap > 0 && cap <= MAX_VECTOR_CAPACITY &&
                 M >= 2 && M <= 128 && ef > 0,
             "invalid index parameters");
     auto h = std::make_unique<kvs_vector_engine>();
@@ -103,8 +106,16 @@ int kvs_hnsw_put(HnswIndex h, const float *v, size_t dim, uint64_t id,
     require(h && (value || !len) && id <= SIZE_MAX, "invalid argument");
     std::lock_guard<std::mutex> lock(h->mutex);
     require(!h->records.count(id), "duplicate ID");                       //检查哈希表 records 中是否已存在该 id：不存在则继续插入，存在则抛出 "duplicate ID" 异常，防止重复 ID。
-    require(h->records.size() < h->capacity, "index capacity reached");   //检查表容量
     Record r{prepare(h, v, dim), std::string(value ? value : "", len)};   //预处理输入向量, 构造Record
+    // 有删除位置时优先复用；有效记录占满容量才在锁内扩容。
+    if (h->records.size() >= h->capacity) {
+      require(h->capacity < MAX_VECTOR_CAPACITY, "index maximum capacity reached");
+      const size_t next = h->capacity > MAX_VECTOR_CAPACITY / 2
+                              ? MAX_VECTOR_CAPACITY : h->capacity * 2;
+      h->index->resizeIndex(next);
+      // 底层扩容成功后再更新元数据，快照会保存新的容量。
+      h->capacity = next;
+    }
     /*将 id 和记录 r 插入哈希表 records，std::move(r) 允许转移记录中的向量和字符串资源以避免复制，
     .first 取出返回结果中的迭代器，保存到 it，用于访问这条记录*/
     auto it = h->records.emplace(id, std::move(r)).first;
