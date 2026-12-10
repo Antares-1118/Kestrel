@@ -7,18 +7,14 @@
 ```bash
 python3 -m venv gateway/.venv
 gateway/.venv/bin/pip install -r gateway/requirements.txt
-gateway/.venv/bin/python -m grpc_tools.protoc -I gateway \
-  --python_out=gateway --grpc_python_out=gateway gateway/kvstore.proto
+gateway/.venv/bin/python -m grpc_tools.protoc -I gateway/proto \
+  --python_out=gateway/proto --grpc_python_out=gateway/proto gateway/proto/kvstore.proto
 
 # 先按原有方式启动 kvstore，再启动网关
 gateway/.venv/bin/python gateway/server.py \
   --listen 127.0.0.1:50051 --host 127.0.0.1 --port 2000
 
-# 示例会写入、查询和删除普通 KV 及向量数据
-gateway/.venv/bin/python gateway/client_example.py --dim 128
-```
-
-接口定义见 `kvstore.proto`，其他语言可据此生成客户端。支持 Set、Get、Delete、VectorAdd、VectorGet、VectorDelete、VectorSearch、Save。
+接口定义见 `proto/kvstore.proto`，其他语言可据此生成客户端。支持 Set、Get、Delete、VectorAdd、VectorGet、VectorDelete、VectorSearch、Save。
 
 - Set 沿用后端语义：键已存在时返回 ALREADY_EXISTS，不覆盖。
 - Get/VectorGet 通过 found 区分不存在与空值。
