@@ -62,6 +62,10 @@ typedef struct rdb_save_metrics {
     uint64_t close_ns;
 } rdb_save_metrics_t;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 uint64_t rdb_metrics_now_ns(void);
 void rdb_save_metrics_reset(void);
 const rdb_save_metrics_t *rdb_save_metrics_get(void);
@@ -83,11 +87,18 @@ rdb_write_req_t *build_record_sv(const char*key, const char*value, off_t offset)
 int submit_write(int fd, struct io_uring *ring, rdb_write_req_t *req);
 int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe);
 int rdb_batch_writer_init(rdb_batch_writer_t *writer, int fd);
+/* 原始字节流模式，不追加 KV 校验字段。 */
+int rdb_batch_writer_init_raw(rdb_batch_writer_t *writer, int fd);
+int rdb_batch_writer_write(rdb_batch_writer_t *writer, const void *data, size_t len);
 int rdb_batch_writer_init_single(rdb_batch_writer_t *writer, int fd);
 int rdb_batch_writer_append(rdb_batch_writer_t *writer,
                             const char *key, size_t key_len,
                             const char *value, size_t value_len);
 int rdb_batch_writer_finish(rdb_batch_writer_t *writer);
 void rdb_batch_writer_destroy(rdb_batch_writer_t *writer);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

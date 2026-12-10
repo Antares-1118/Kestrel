@@ -2,7 +2,7 @@
 #include "hnswlib/hnswlib/hnswlib.h"
 #include <cmath>
 #include <cstdio>
-#include <fstream>
+#include "../persist/kvs_rdb.h"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -195,7 +195,31 @@ int kvs_hnsw_knn_search(HnswIndex h, const float *q, size_t dim, size_t k,
   CATCH_ERROR
 }
 // 带版本号的本地快照：数值使用本机字节序保存，加载时重建图索引。
-template <class T> static void write_num(std::ostream &s, T n) {
+// 与主引擎复用 io_uring 双缓冲写入，析构时先结束 I/O 再释放文件。
+class VectorSnapshotWriter {
+  int fd_;
+  rdb_batch_writer_t writer_{};
+public:
+  explicit VectorSnapshotWriter(int fd) : fd_(fd) {                         //构造函数：创建 VectorSnapshotWriter 对象时调用, 同时将入参赋值给成员变量fd
+    if (rdb_batch_writer_init_raw(&writer_, fd_) != 0) {                    //用已经打开的 fd_ 初始化批量写入器 writer_
+      close(fd_);
+      throw std::runtime_error("cannot initialize vector io_uring writer");
+    }
+  }
+  ~VectorSnapshotWriter() {                                                 //析构函数,出作用域自动清理,避免资源泄露
+    rdb_batch_writer_destroy(&writer_);
+    close(fd_);
+  }
+  void write(const char *data, size_t len) {                                //把 data 指向、长度 len 的二进制数据交给批量写入器
+    require(rdb_batch_writer_write(&writer_, data, len) == 0,
+            "vector snapshot write failed");
+  }
+  void finish() {
+    require(rdb_batch_writer_finish(&writer_) == 0, "vector snapshot I/O failed"); //收尾写入并等待所有异步写入完成
+    require(fsync(fd_) == 0, "vector snapshot fsync failed");
+  }
+};
+template <class T> static void write_num(VectorSnapshotWriter &s, T n) {
   s.write(reinterpret_cast<const char *>(&n), sizeof(n));
 }
 // 映射生命周期与读取器绑定，异常退出时也会自动解除映射。
@@ -250,10 +274,9 @@ int kvs_hnsw_save(HnswIndex h, const char *path) {
     name.push_back(0);                                  //文件名后+值为0的字节
     int fd = mkstemp(name.data());                      //将文件名模板末尾的 XXXXXX 替换为唯一字符并创建临时文件，把实际文件名写回 name，返回文件描述符 fd；失败时返回 -1。
     require(fd >= 0, "cannot create snapshot");
-    close(fd);
-    tmp = name.data();                                  //将 mkstemp() 生成的实际临时文件路径复制到字符串 tmp 中，供后续写入、重命名或失败清理使用
-    std::ofstream s(tmp, std::ios::binary);             //创建输出文件流 s，以二进制模式打开路径 tmp 对应的文件，用于写入快照；默认会清空文件原有内容
-    s.exceptions(std::ios::badbit | std::ios::failbit); //设置文件流 s 在发生底层读写错误（badbit）或操作失败（failbit）时自动抛出异常，让外层 catch 处理保存失败
+    // fd 的所有权移交给写入器；先记录路径，异常时也可删除临时文件。
+    tmp = name.data();
+    VectorSnapshotWriter s(fd);
     s.write("KVSVEC01", 8);                             //写入版本号和快照属性
     write_num<uint32_t>(s, h->dim);
     write_num<uint64_t>(s, h->capacity);
@@ -268,8 +291,7 @@ int kvs_hnsw_save(HnswIndex h, const char *path) {
               h->dim * sizeof(float));
       s.write(entry.second.value.data(), entry.second.value.size());
     }
-    s.flush();                                          //刷新并关闭文件
-    s.close();
+    s.finish(); // 等待所有异步写入完成并 fsync，再发布快照。
     require(rename(tmp.c_str(), path) == 0, "snapshot rename failed");//通过 rename() 将临时文件替换为目标文件
     return 0;
   } catch (const std::exception &e) {

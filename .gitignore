@@ -15,3 +15,4 @@ test/sendfile_bench
 test/__pycache__
 test/hnsw_test
 chroma_data/
+kvs_file.vector

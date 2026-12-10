@@ -158,6 +158,16 @@ static const kvs_engine_t engines[] = {
 
 static kvs_engine_t active_engine;
 
+/* 两种引擎在同一次 fork 的内存视图中保存，全部成功才报告完成。 */
+static int save_all_engines(void *instance, const char *path)
+{
+    char vector_path[sizeof(g_config.file_path) + 16];
+    int n = snprintf(vector_path, sizeof(vector_path), "%s.vector", path);
+    if (n < 0 || (size_t)n >= sizeof(vector_path)) return -1;
+    if (active_engine.ops->save(instance, path) != 0) return -1;
+    return kvs_vector_save(vector_path);
+}
+
 pid_t kvs_sync_snapshot(const char *path)
 {
     pid_t child = fork();
@@ -409,7 +419,7 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
         if (request->argc != 1)
             return SET_LITERAL_RESPONSE(response, "-ERR Wrong CMD!\r\n");
         ret = kvs_bgsave_start(active_engine.instance,
-                               active_engine.ops->save, file_path);
+                               save_all_engines, file_path);
         if (ret == 0)
             return SET_LITERAL_RESPONSE(response, "+Background saving started\r\n");
         if (ret == 1)

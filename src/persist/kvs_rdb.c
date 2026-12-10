@@ -302,7 +302,7 @@ int handle_write_cqe(int fd, struct io_uring *ring, struct io_uring_cqe *cqe){
     mem_free(req);
     return 0;
 }
-
+/*组织并提交写请求*/
 static int batch_submit(rdb_batch_writer_t *writer,
                         rdb_batch_buffer_t *buffer)
 {
@@ -310,15 +310,15 @@ static int batch_submit(rdb_batch_writer_t *writer,
 
     if (buffer->in_flight || buffer->written >= buffer->len)
         return -1;
-    sqe = io_uring_get_sqe(&writer->ring);
+    sqe = io_uring_get_sqe(&writer->ring);                                          //获取提交项队列中一个空的sqe
     if (sqe == NULL)
         return -1;
     io_uring_prep_write(sqe, writer->fd, buffer->data + buffer->written,
                         buffer->len - buffer->written,
-                        buffer->file_offset + (off_t)buffer->written);
-    io_uring_sqe_set_data(sqe, buffer);
+                        buffer->file_offset + (off_t)buffer->written);              //准备写请求
+    io_uring_sqe_set_data(sqe, buffer);                                             //为 sqe 绑定一个自定义指针 buf,用于判断完成
     buffer->in_flight = 1;
-    return io_uring_submit(&writer->ring) == 1 ? 0 : -1;
+    return io_uring_submit(&writer->ring) == 1 ? 0 : -1;                            //提交异步写请求
 }
 
 static int batch_wait_one(rdb_batch_writer_t *writer)
@@ -329,22 +329,22 @@ static int batch_wait_one(rdb_batch_writer_t *writer)
     uint64_t wait_start;
 
     wait_start = rdb_metrics_now_ns();
-    if (io_uring_wait_cqe(&writer->ring, &cqe) < 0)
+    if (io_uring_wait_cqe(&writer->ring, &cqe) < 0)             //阻塞等待，直到有一条 IO 完成，拿到对应的 CQE
         return -1;
     g_rdb_metrics.io_wait_ns += metrics_elapsed(wait_start);
-    buffer = io_uring_cqe_get_data(cqe);
-    result = cqe->res;
-    io_uring_cqe_seen(&writer->ring, cqe);
-    if (buffer == NULL || result <= 0)
+    buffer = io_uring_cqe_get_data(cqe);                        //获取绑定的缓冲区
+    result = cqe->res;                                          //获取 IO 操作的返回结果, 取出本次实际写入字节数
+    io_uring_cqe_seen(&writer->ring, cqe);                      //释放该完成事件
+    if (buffer == NULL || result <= 0)                          //缓冲区为空或写入字节数 ≤ 0, 返回错误
         return -1;
 
-    buffer->in_flight = 0;
-    buffer->written += (size_t)result;
-    if (buffer->written < buffer->len)
-        return batch_submit(writer, buffer);
+    buffer->in_flight = 0;                                      //提交写入时设为 1，处理完成通知时设为 0
+    buffer->written += (size_t)result;                          //更新本次写入的字节数
+    if (buffer->written < buffer->len)                          //处理短写, 调用 batch_submit()，继续写剩余数据
+        return batch_submit(writer, buffer);                     
     return 0;
 }
-
+/*等待指定缓冲区的写入全部完成*/
 static int batch_wait_buffer(rdb_batch_writer_t *writer,
                              rdb_batch_buffer_t *buffer)
 {
@@ -354,38 +354,38 @@ static int batch_wait_buffer(rdb_batch_writer_t *writer,
     }
     return 0;
 }
-
+/*提交当前缓冲区，并切换到另一块缓冲区*/
 static int batch_flush_current(rdb_batch_writer_t *writer)
 {
-    rdb_batch_buffer_t *buffer = &writer->buffers[writer->current];
+    rdb_batch_buffer_t *buffer = &writer->buffers[writer->current];     //取得当前缓冲区
 
-    if (buffer->len == 0)
+    if (buffer->len == 0)                                               //判断是否为空
         return 0;
-    buffer->written = 0;
-    buffer->file_offset = writer->next_file_offset;
+    buffer->written = 0;                                                //written 清零，设置本次写入的文件偏移
+    buffer->file_offset = writer->next_file_offset;                     
     if ((off_t)buffer->len < 0 ||
-        writer->next_file_offset > (off_t)(LLONG_MAX - buffer->len))
+        writer->next_file_offset > (off_t)(LLONG_MAX - buffer->len))    //检查偏移是否溢出，推进下一次写入位置
         return -1;
     writer->next_file_offset += (off_t)buffer->len;
-    if (batch_submit(writer, buffer) != 0)
+    if (batch_submit(writer, buffer) != 0)                              //batch_submit() 提交异步写入
         return -1;
 
-    writer->current ^= 1;
+    writer->current ^= 1;                                               //切换缓冲区
     buffer = &writer->buffers[writer->current];
-    if (buffer->in_flight) {
+    if (buffer->in_flight) {                                            
         uint64_t wait_start = rdb_metrics_now_ns();
 
-        if (batch_wait_buffer(writer, buffer) != 0) {
+        if (batch_wait_buffer(writer, buffer) != 0) {                    //如果一块仍在写, 等待其完成
             g_rdb_metrics.buffer_wait_ns += metrics_elapsed(wait_start);
             return -1;
         }
         g_rdb_metrics.buffer_wait_ns += metrics_elapsed(wait_start);
     }
-    buffer->len = 0;
+    buffer->len = 0;                                                     //清零另一块的 len 和 written
     buffer->written = 0;
     return 0;
 }
-
+/*复制数据到writer的缓冲区*/
 static int batch_append_bytes(rdb_batch_writer_t *writer,
                               const void *data, size_t len, int checksum)
 {
@@ -404,12 +404,12 @@ static int batch_append_bytes(rdb_batch_writer_t *writer,
         source += copied;
         len -= copied;
         if (buffer->len == writer->buffer_size &&
-            batch_flush_current(writer) != 0)
+            batch_flush_current(writer) != 0)//缓冲区满时,
             return -1;
     }
     return 0;
 }
-
+/*初始化写入器, 包括文件fd, 缓冲区大小, io_uring初始化等*/
 static int rdb_batch_writer_init_mode(rdb_batch_writer_t *writer, int fd,
                                       int check_single, int check_all)
 {
@@ -423,10 +423,6 @@ static int rdb_batch_writer_init_mode(rdb_batch_writer_t *writer, int fd,
     writer->buffer_size = KVS_PERSIST_BUFFER_SIZE;
     writer->check_single = check_single;
     writer->check_all = check_all;
-    if (!writer->check_single && !writer->check_all) {
-        g_rdb_metrics.writer_setup_ns += metrics_elapsed(phase_start);
-        return -1;
-    }
     g_rdb_metrics.writer_setup_ns += metrics_elapsed(phase_start);
 
     phase_start = rdb_metrics_now_ns();
@@ -451,9 +447,26 @@ fail:
     rdb_batch_writer_destroy(writer);
     return -1;
 }
-
+/*向量引擎初始化写入器*/
+int rdb_batch_writer_init_raw(rdb_batch_writer_t *writer, int fd)
+{
+    return rdb_batch_writer_init_mode(writer, fd, 0, 0);
+}
+/*数据写入入口,外部调用,用于向写入器的缓冲区填充数据*/
+int rdb_batch_writer_write(rdb_batch_writer_t *writer, const void *data, size_t len)
+{
+    if (!writer || writer->failed || (!data && len)) return -1;
+    if (batch_append_bytes(writer, data, len, 0) != 0) {
+        writer->failed = 1;
+        return -1;
+    }
+    return 0;
+}
+/*主引擎初始化写入器*/
 int rdb_batch_writer_init(rdb_batch_writer_t *writer, int fd)
 {
+    if (strcmp(g_config.CHECK_MODE, "single") != 0 &&
+        strcmp(g_config.CHECK_MODE, "all") != 0) return -1;
     return rdb_batch_writer_init_mode(
         writer, fd,
         strcmp(g_config.CHECK_MODE, "single") == 0,
@@ -544,19 +557,19 @@ int rdb_batch_writer_append(rdb_batch_writer_t *writer,
     }
     return 0;
 }
-
+/*收尾写入并等待所有异步写入完成*/
 int rdb_batch_writer_finish(rdb_batch_writer_t *writer)
 {
     if (writer == NULL || writer->failed)
         return -1;
     if (writer->check_all &&
         batch_append_bytes(writer, &writer->total_crc,
-                           sizeof(writer->total_crc), 0) != 0)
+                           sizeof(writer->total_crc), 0) != 0)  //如果是全文件校验模式，将总 CRC 追加到末尾
         goto fail;
-    if (batch_flush_current(writer) != 0)
+    if (batch_flush_current(writer) != 0)                       //提交当前缓冲区中剩余的数据，即使缓冲区没满
         goto fail;
     if (batch_wait_buffer(writer, &writer->buffers[0]) != 0 ||
-        batch_wait_buffer(writer, &writer->buffers[1]) != 0)
+        batch_wait_buffer(writer, &writer->buffers[1]) != 0)    //等待两块缓冲区的异步写入全部完
         goto fail;
     return 0;
 

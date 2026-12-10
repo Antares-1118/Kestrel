@@ -38,6 +38,11 @@ void kvs_vector_shutdown(void) {
   engine = nullptr;
   dimension = 0;
 }
+/* SAVE 的后台子进程与 VSAVE 共用此快照实现。 */
+int kvs_vector_save(const char *snapshot) {
+  std::lock_guard<std::mutex> lock(gate);
+  return engine ? kvs_hnsw_save(engine, snapshot) : 0;
+}
 /* 启动初始化与命令处理共用同一把锁，成功后才发布索引。 */
 int kvs_vector_init(const char *metric, int dim, size_t capacity, int M,
                     int ef_construction, int ef_search) {

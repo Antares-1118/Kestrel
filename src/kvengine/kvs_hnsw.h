@@ -30,6 +30,8 @@ int kvs_vector_command(int argc, char **argv, const size_t *lengths,
 /* 服务启动时创建索引；重复初始化返回失败。 */
 int kvs_vector_init(const char *metric, int dim, size_t capacity, int M,
                     int ef_construction, int ef_search);
+/* 保存当前全局向量引擎；未启用时不生成文件。 */
+int kvs_vector_save(const char *snapshot);
 void kvs_vector_shutdown(void);
 size_t kvs_hnsw_count(HnswIndex h);
 #ifdef __cplusplus
