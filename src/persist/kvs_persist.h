@@ -2,6 +2,9 @@
 #define KVS_PERSIST_H
 
 struct resp_request;
+int kvs_vector_persist_init(const char *path);
+int kvs_vector_persist_command(const char *cmd);
+int kvs_vector_persist_record(struct resp_request *request);
 /* 当前引擎的 create 回调同时初始化实例并按配置恢复数据。 */
 typedef int (*kvs_persist_restore_fn)(void *instance, const char *path);
 

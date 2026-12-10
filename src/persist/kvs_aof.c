@@ -13,31 +13,33 @@
 #include "kvstore.h"
 #include "kvs_aof.h"
 
-static int g_wal_fd = -1;
-static off_t g_wal_offset = 0;
-static pthread_t g_wal_flush_thread;
-static pthread_mutex_t g_wal_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_wal_cond = PTHREAD_COND_INITIALIZER;
-static int g_wal_thread_started = 0;
-static int g_wal_stop = 0;
-static int g_wal_error = 0;
-static char *g_wal_batch = NULL;
-static size_t g_wal_batch_len = 0;
-static size_t g_wal_batch_capacity = 0;
-static unsigned int g_wal_batch_records = 0;
-static char *g_wal_spare_batch = NULL;
-static size_t g_wal_spare_capacity = 0;
-
+struct kvs_aof_writer {
+    pthread_t flush_thread;
+    char *batch;
+    char *spare_batch;
+    int fd;
+    off_t offset;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int thread_started;
+    int stop;
+    int error;
+    size_t batch_len;
+    size_t batch_capacity;
+    unsigned int batch_records;
+    size_t spare_capacity;
+};
+static struct kvs_aof_writer main_writer = {.fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
 #define WAL_FLUSH_INTERVAL_NS (10L * 1000L * 1000L)
 #define WAL_BATCH_RECORDS 128U
 #define WAL_BATCH_INITIAL_CAPACITY (64U * 1024U)
 
-static int wal_write_batch(const char *buf, size_t len, off_t offset)//写入一个批次的wal日志
+static int wal_write_batch(kvs_aof_writer_t *writer, const char *buf, size_t len, off_t offset)//写入一个批次的wal日志
 {
     size_t written = 0;
 
     while(written < len){
-        ssize_t ret = pwrite(g_wal_fd, buf + written, len - written,
+        ssize_t ret = pwrite(writer->fd, buf + written, len - written,
                              offset + (off_t)written);
         if(ret < 0 && errno == EINTR)
             continue;
@@ -49,7 +51,7 @@ static int wal_write_batch(const char *buf, size_t len, off_t offset)//写入一
 }
 
 static void *wal_flush_main(void *arg){//WAL 后台刷盘线程，双缓冲批量落盘
-    (void)arg;
+    kvs_aof_writer_t *writer = arg;
     for(;;){
         char *batch;
         size_t batch_len;
@@ -59,7 +61,7 @@ static void *wal_flush_main(void *arg){//WAL 后台刷盘线程，双缓冲批�
         int write_failed = 0;
         struct timespec deadline;
 
-        pthread_mutex_lock(&g_wal_lock);//前台追加日志的线程和后台写文件的线程, 会同时访问同一组缓冲区变量, 需要加锁
+        pthread_mutex_lock(&writer->lock);//前台追加日志的线程和后台写文件的线程, 会同时访问同一组缓冲区变量, 需要加锁
         clock_gettime(CLOCK_REALTIME, &deadline);
         deadline.tv_nsec += WAL_FLUSH_INTERVAL_NS;
         if(deadline.tv_nsec >= 1000000000L){
@@ -67,39 +69,39 @@ static void *wal_flush_main(void *arg){//WAL 后台刷盘线程，双缓冲批�
             deadline.tv_nsec -= 1000000000L;
         }
 
-        while(!g_wal_stop && g_wal_batch_records < WAL_BATCH_RECORDS){// (收到停止信号/攒够一批日志/时间到，超时)则退出循环
-            int ret = pthread_cond_timedwait(&g_wal_cond, &g_wal_lock,
+        while(!writer->stop && writer->batch_records < WAL_BATCH_RECORDS){// (收到停止信号/攒够一批日志/时间到，超时)则退出循环
+            int ret = pthread_cond_timedwait(&writer->cond, &writer->lock,
                                              &deadline);
             if(ret == ETIMEDOUT)
                 break;
         }
 
-        batch = g_wal_batch;
-        batch_len = g_wal_batch_len;
-        batch_capacity = g_wal_batch_capacity;
-        batch_offset = g_wal_offset;
-        g_wal_batch = NULL;
-        g_wal_batch_len = 0;
-        g_wal_batch_capacity = 0;
-        g_wal_batch_records = 0;
-        g_wal_offset += (off_t)batch_len;
-        stop_after_flush = g_wal_stop;
-        pthread_mutex_unlock(&g_wal_lock);
+        batch = writer->batch;
+        batch_len = writer->batch_len;
+        batch_capacity = writer->batch_capacity;
+        batch_offset = writer->offset;
+        writer->batch = NULL;
+        writer->batch_len = 0;
+        writer->batch_capacity = 0;
+        writer->batch_records = 0;
+        writer->offset += (off_t)batch_len;
+        stop_after_flush = writer->stop;
+        pthread_mutex_unlock(&writer->lock);
 
-        if(batch_len > 0 && wal_write_batch(batch, batch_len,
+        if(batch_len > 0 && wal_write_batch(writer, batch, batch_len,
                                             batch_offset) != 0)//执行日志写入
             write_failed = 1;
 
         /* 刷盘期间前台使用另一块缓冲区，完成后回收本批次供下轮复用。 */
-        pthread_mutex_lock(&g_wal_lock);
+        pthread_mutex_lock(&writer->lock);
         if(write_failed)
-            g_wal_error = 1;
-        if(g_wal_spare_batch == NULL){
-            g_wal_spare_batch = batch;
-            g_wal_spare_capacity = batch_capacity;
+            writer->error = 1;
+        if(writer->spare_batch == NULL){
+            writer->spare_batch = batch;
+            writer->spare_capacity = batch_capacity;
             batch = NULL;
         }
-        pthread_mutex_unlock(&g_wal_lock);
+        pthread_mutex_unlock(&writer->lock);
         mem_free(batch);
 
         if(stop_after_flush)
@@ -108,60 +110,60 @@ static void *wal_flush_main(void *arg){//WAL 后台刷盘线程，双缓冲批�
     return NULL;
 }
 
-int kvs_aof_init(const char *log_path){//增量持久化入口
-    g_wal_fd = open(log_path, O_WRONLY | O_CREAT, 0644);
-    if(g_wal_fd < 0) return -1;
+static int writer_init(kvs_aof_writer_t *writer, const char *log_path){//增量持久化入口
+    writer->fd = open(log_path, O_WRONLY | O_CREAT, 0644);
+    if(writer->fd < 0) return -1;
 
-    g_wal_offset = lseek(g_wal_fd, 0, SEEK_END);
-    if(g_wal_offset == (off_t)-1){
-        close(g_wal_fd);
-        g_wal_fd = -1;
+    writer->offset = lseek(writer->fd, 0, SEEK_END);
+    if(writer->offset == (off_t)-1){
+        close(writer->fd);
+        writer->fd = -1;
         return -1;
     }
 
-    g_wal_stop = 0;
-    g_wal_error = 0;
-    g_wal_batch = NULL;
-    g_wal_batch_len = 0;
-    g_wal_batch_capacity = 0;
-    g_wal_batch_records = 0;
-    g_wal_spare_batch = NULL;
-    g_wal_spare_capacity = 0;
-    if(pthread_create(&g_wal_flush_thread, NULL, wal_flush_main, NULL) != 0){//创建后台刷盘线程
-        close(g_wal_fd);
-        g_wal_fd = -1;
+    writer->stop = 0;
+    writer->error = 0;
+    writer->batch = NULL;
+    writer->batch_len = 0;
+    writer->batch_capacity = 0;
+    writer->batch_records = 0;
+    writer->spare_batch = NULL;
+    writer->spare_capacity = 0;
+    if(pthread_create(&writer->flush_thread, NULL, wal_flush_main, writer) != 0){//创建后台刷盘线程
+        close(writer->fd);
+        writer->fd = -1;
         return -1;
     }
-    g_wal_thread_started = 1;
+    writer->thread_started = 1;
     return 0;
 }
 
-void kvs_aof_close(void){
-    if(g_wal_thread_started){
-        pthread_mutex_lock(&g_wal_lock);
-        g_wal_stop = 1;
-        pthread_cond_signal(&g_wal_cond);
-        pthread_mutex_unlock(&g_wal_lock);
-        pthread_join(g_wal_flush_thread, NULL);
-        g_wal_thread_started = 0;
+void kvs_aof_writer_close(kvs_aof_writer_t *writer){
+    if(writer->thread_started){
+        pthread_mutex_lock(&writer->lock);
+        writer->stop = 1;
+        pthread_cond_signal(&writer->cond);
+        pthread_mutex_unlock(&writer->lock);
+        pthread_join(writer->flush_thread, NULL);
+        writer->thread_started = 0;
     }
 
-    pthread_mutex_lock(&g_wal_lock);
-    if(g_wal_fd >= 0){
-        fsync(g_wal_fd);
-        close(g_wal_fd);
+    pthread_mutex_lock(&writer->lock);
+    if(writer->fd >= 0){
+        fsync(writer->fd);
+        close(writer->fd);
     }
-    g_wal_fd = -1;
-    g_wal_offset = 0;
-    mem_free(g_wal_batch);
-    g_wal_batch = NULL;
-    g_wal_batch_len = 0;
-    g_wal_batch_capacity = 0;
-    g_wal_batch_records = 0;
-    mem_free(g_wal_spare_batch);
-    g_wal_spare_batch = NULL;
-    g_wal_spare_capacity = 0;
-    pthread_mutex_unlock(&g_wal_lock);
+    writer->fd = -1;
+    writer->offset = 0;
+    mem_free(writer->batch);
+    writer->batch = NULL;
+    writer->batch_len = 0;
+    writer->batch_capacity = 0;
+    writer->batch_records = 0;
+    mem_free(writer->spare_batch);
+    writer->spare_batch = NULL;
+    writer->spare_capacity = 0;
+    pthread_mutex_unlock(&writer->lock);
 }
 
 char *kvs_aof_path(const char *path){
@@ -187,7 +189,7 @@ char *kvs_aof_path(const char *path){
     return result;
 }
 
-int kvs_aof_append(const char *buf, size_t len){//AOF 追加写入函数，前台线程把一条日志放进批量缓冲区
+int kvs_aof_writer_append(kvs_aof_writer_t *writer, const char *buf, size_t len){//AOF 追加写入函数，前台线程把一条日志放进批量缓冲区
     if(buf == NULL || len == 0 || len > UINT_MAX ||
        len > SIZE_MAX - sizeof(uint32_t))
         return -1;
@@ -195,23 +197,23 @@ int kvs_aof_append(const char *buf, size_t len){//AOF 追加写入函数，前�
     size_t record_len = len + sizeof(uint32_t);
     uint32_t crc = (uint32_t)crc32(0, (const Bytef *)buf, (uInt)len);//算出本条 crc
 
-    pthread_mutex_lock(&g_wal_lock);
-    if(g_wal_fd < 0 || !g_wal_thread_started || g_wal_stop || g_wal_error ||
-       g_wal_batch_len > SIZE_MAX - record_len){
-        pthread_mutex_unlock(&g_wal_lock);
+    pthread_mutex_lock(&writer->lock);
+    if(writer->fd < 0 || !writer->thread_started || writer->stop || writer->error ||
+       writer->batch_len > SIZE_MAX - record_len){
+        pthread_mutex_unlock(&writer->lock);
         return -1;
     }
 
-    if(g_wal_batch == NULL && g_wal_spare_batch != NULL){
-        g_wal_batch = g_wal_spare_batch;
-        g_wal_batch_capacity = g_wal_spare_capacity;
-        g_wal_spare_batch = NULL;
-        g_wal_spare_capacity = 0;
+    if(writer->batch == NULL && writer->spare_batch != NULL){
+        writer->batch = writer->spare_batch;
+        writer->batch_capacity = writer->spare_capacity;
+        writer->spare_batch = NULL;
+        writer->spare_capacity = 0;
     }//如果当前 batch 为空、有备用缓冲区，直接复用备用块，减少分配
 
-    size_t required = g_wal_batch_len + record_len;
-    if(required > g_wal_batch_capacity){//空间不够就扩容：初始容量不够就二倍扩容，直到装下数据
-        size_t capacity = g_wal_batch_capacity;
+    size_t required = writer->batch_len + record_len;
+    if(required > writer->batch_capacity){//空间不够就扩容：初始容量不够就二倍扩容，直到装下数据
+        size_t capacity = writer->batch_capacity;
         if(capacity == 0)
             capacity = WAL_BATCH_INITIAL_CAPACITY;
         while(capacity < required){
@@ -222,23 +224,48 @@ int kvs_aof_append(const char *buf, size_t len){//AOF 追加写入函数，前�
             capacity *= 2;
         }
 
-        char *new_batch = mem_realloc(g_wal_batch, capacity);
+        char *new_batch = mem_realloc(writer->batch, capacity);
         if(new_batch == NULL){
-            pthread_mutex_unlock(&g_wal_lock);
+            pthread_mutex_unlock(&writer->lock);
             return -1;
         }
-        g_wal_batch = new_batch;
-        g_wal_batch_capacity = capacity;
+        writer->batch = new_batch;
+        writer->batch_capacity = capacity;
     }
 
-    memcpy(g_wal_batch + g_wal_batch_len, buf, len);
-    memcpy(g_wal_batch + g_wal_batch_len + len, &crc, sizeof(crc));//拷贝：先写业务数据，紧接着写 crc；更新 batch 长度、记录计数
-    g_wal_batch_len = required;
-    g_wal_batch_records++;
+    memcpy(writer->batch + writer->batch_len, buf, len);
+    memcpy(writer->batch + writer->batch_len + len, &crc, sizeof(crc));//拷贝：先写业务数据，紧接着写 crc；更新 batch 长度、记录计数
+    writer->batch_len = required;
+    writer->batch_records++;
 
-    if(g_wal_batch_records >= WAL_BATCH_RECORDS)//如果记录条数达到批量阈值，发 pthread_cond_signal 唤醒后台刷盘线程
-        pthread_cond_signal(&g_wal_cond);
+    if(writer->batch_records >= WAL_BATCH_RECORDS)//如果记录条数达到批量阈值，发 pthread_cond_signal 唤醒后台刷盘线程
+        pthread_cond_signal(&writer->cond);
 
-    pthread_mutex_unlock(&g_wal_lock);//解锁返回，前台不阻塞等磁盘写完
+    pthread_mutex_unlock(&writer->lock);//解锁返回，前台不阻塞等磁盘写完
     return 0;
+}
+
+int kvs_aof_init(const char *path) { return writer_init(&main_writer, path); }
+void kvs_aof_close(void) { kvs_aof_writer_close(&main_writer); }
+int kvs_aof_append(const char *buf, size_t len) {
+    return kvs_aof_writer_append(&main_writer, buf, len);
+}
+kvs_aof_writer_t *kvs_aof_writer_open(const char *path) {
+    kvs_aof_writer_t *writer = calloc(1, sizeof(*writer));
+    if (!writer) return NULL;
+    writer->fd = -1;
+    pthread_mutex_init(&writer->lock, NULL);
+    pthread_cond_init(&writer->cond, NULL);
+    if (writer_init(writer, path) != 0) {
+        kvs_aof_writer_destroy(writer);
+        return NULL;
+    }
+    return writer;
+}
+void kvs_aof_writer_destroy(kvs_aof_writer_t *writer) {
+    if (!writer) return;
+    kvs_aof_writer_close(writer);
+    pthread_cond_destroy(&writer->cond);
+    pthread_mutex_destroy(&writer->lock);
+    free(writer);
 }

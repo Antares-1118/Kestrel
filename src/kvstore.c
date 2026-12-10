@@ -223,6 +223,12 @@ int init_kvengine(void){
         fprintf(stderr, "vector initialization failed: %s\n", kvs_hnsw_error());
         return -1;
     }
+    if (kvs_vector_persist_init(g_config.file_path) != 0) {
+        fprintf(stderr, "vector AOF restore/init failed\n");
+        kvs_persist_close();
+        kvs_vector_shutdown();
+        return -1;
+    }
     return 0;
 }
 
@@ -326,11 +332,20 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
     snprintf(vector_path, sizeof(vector_path), "%s.vector", g_config.file_path);
     char *vector_reply = NULL;
     size_t vector_len = 0;
+    if (!strcmp(g_config.PERSISTENCE_MODE, "AOF") &&
+        !strcasecmp(request->argv[0], "VLOAD"))
+        return SET_LITERAL_RESPONSE(response, "-ERR VLOAD unavailable in AOF mode\r\n");
     int handled = kvs_vector_command(request->argc, request->argv,
         request->argv_len, !strcmp(g_config.role, "slave"), vector_path,
         &vector_reply, &vector_len);
     if (handled < 0) return -1;
     if (handled) {
+        if (vector_len == 5 && !memcmp(vector_reply, "+OK\r\n", 5) &&
+            kvs_vector_persist_command(request->argv[0]) &&
+            kvs_vector_persist_record(request) != 0) {
+            kvs_hnsw_free(vector_reply);
+            return SET_LITERAL_RESPONSE(response, "-ERR vector WAL write failed\r\n");
+        }
         int result = set_response_literal(response, vector_reply, vector_len);
         kvs_hnsw_free(vector_reply);
         return result;
