@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """独立 gRPC → RESP 网关；每个工作线程独占一个后端连接。"""
 import argparse
+from pathlib import Path
+import sys
 from concurrent.futures import ThreadPoolExecutor
 import math
 import socket
 import threading
 
 import grpc
+# protoc 生成的模块使用同级绝对导入，将生成目录加入搜索路径。
+sys.path.insert(0, str(Path(__file__).resolve().parent / "proto"))
 import kvstore_pb2 as pb
 import kvstore_pb2_grpc as rpc
 
