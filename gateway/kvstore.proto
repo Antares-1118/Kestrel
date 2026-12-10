@@ -1,0 +1,26 @@
+syntax = "proto3";
+package kvstore;
+
+message Empty {}
+message KeyRequest { bytes key = 1; }
+message SetRequest { bytes key = 1; bytes value = 2; }
+message StatusReply { string message = 1; }
+message ValueReply { bool found = 1; bytes value = 2; }
+message VectorIdRequest { uint64 id = 1; }
+message VectorAddRequest { uint64 id = 1; bytes value = 2; repeated float vector = 3; }
+message VectorSearchRequest { repeated float vector = 1; uint32 k = 2; }
+message VectorHit { uint64 id = 1; float distance = 2; bytes value = 3; }
+message VectorSearchReply { repeated VectorHit hits = 1; }
+
+service KVStore {
+  rpc Set(SetRequest) returns (StatusReply);
+  rpc Get(KeyRequest) returns (ValueReply);
+  rpc Delete(KeyRequest) returns (StatusReply);
+  rpc VectorAdd(VectorAddRequest) returns (StatusReply);
+  rpc VectorGet(VectorIdRequest) returns (ValueReply);
+  rpc VectorDelete(VectorIdRequest) returns (StatusReply);
+  rpc VectorSearch(VectorSearchRequest) returns (VectorSearchReply);
+  // 返回表示后台保存已启动，不表示已落盘。
+  rpc Save(Empty) returns (StatusReply);
+}
+
