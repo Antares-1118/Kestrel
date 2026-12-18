@@ -78,8 +78,8 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -r 100000 -q -t set,get
 ##### 测试结果
 |method|HASH|ARRAY|RBTREE|SKIPTABLE|redis|
 |---|---|---|---|---|---|
-|set_qps|35855|8550|28319|24591|36310|
-|get_qps|36192|6708|29459|23995|36724|
+|set_qps|35855|8550|28319|24591|31230|
+|get_qps|36192|6708|29459|23995|33255|
 
 ##### 基础功能的实现
 <details>
@@ -188,8 +188,8 @@ redis-benchmark -h <ip> -p <port> -c 1 -n 100000 -q -t set
 ##### 测试结果
 |method|echo|AOF关闭|AOF开启|
 |---|---|---|---|
-|kvstore|36643|36589|35663|
-|redis|37936|37341|14285|
+|kvstore|35629|35536|34270|
+|redis|34590|31486|14285|
 
 ##### 增量持久化的实现
 <details>
