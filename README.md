@@ -3,13 +3,13 @@
 </p>
 
 <p align="center"><strong>基于 C / C++ 的键值存储与向量检索服务</strong></p>
-<p align="center">多存储引擎 · RESP2 · HNSW · 持久化 · 主从复制 · gRPC 网关</p>
+<p align="center">Key-value Engine with Similarity search, Tunable, REplication, and Local persistence</p>
 
 ## 项目介绍
 
 Kestrel 将键值存储和向量近邻检索集成在同一个服务中。项目使用 NtyCo 协程处理网络连接，通过 RESP2 协议提供访问接口，并提供独立的 Python gRPC 网关，便于其他语言接入。
 
-项目包含从网络通信、内存管理、存储引擎到持久化和复制的实现，可用于研究数据库内部机制与系统编程。
+项目包含从网络通信、内存管理、存储引擎到持久化和复制的实现, 多项性能实测优于Redis, 可用于学习和二次开发。
 
 ## 功能特性
 
@@ -50,7 +50,6 @@ make -j"$(nproc)"
 | 程序 | 用途 |
 | --- | --- |
 | `kvstore` | 存储服务 |
-| `kvs_client` | 命令行客户端 |
 | `kvs_forwarder` | 独立 eBPF 增量转发进程 |
 
 默认使用自定义内存池。切换分配器时应先清理再重新编译：
@@ -71,13 +70,7 @@ make MEMORY=system
 ./kvstore ./config/config.ini
 ```
 
-另开一个终端连接，默认端口为 `2000`：
-
-```bash
-./kvs_client 127.0.0.1 2000
-```
-
-输入以下命令体验基本操作：
+Kestrel支持Redis字符串引擎基本操作, 输入以下命令进行体验：
 
 ```text
 SET hello world
@@ -137,6 +130,8 @@ SAVE
 安装、协议生成及启动方式见 [gRPC 网关说明](gateway/README.md)，接口定义见 [`kvstore.proto`](gateway/proto/kvstore.proto)。
 
 ## 测试与性能实验
+
+完整实测数据与测试口径见 [性能测试汇总](docs/PERFORMANCE.md)，涵盖 KV 引擎、持久化、内存分配、主从复制、流水线与向量检索。
 
 ```bash
 # 向量引擎测试
