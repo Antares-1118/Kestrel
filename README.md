@@ -2,6 +2,8 @@
   <img src="assets/kestrel-logo.png" alt="Kestrel Logo" width="900">
 </p>
 
+<p align="center"><strong>简体中文</strong> | <a href="README.en.md">English</a></p>
+
 <p align="center"><strong>基于 C / C++ 的键值存储与向量检索服务</strong></p>
 <p align="center">Key-value Engine with Similarity search, Tunable, REplication, and Local persistence</p>
 
@@ -139,12 +141,9 @@ make test-vector
 
 # 构建测试与性能实验工具
 make -C test
-
-# 复制队列测试
-./test/replication_queue_test
 ```
 
-`test/` 还包含数据写入、读取、长命令、内存和向量性能测试工具。传输实验可参阅 [sendfile 测试说明](test/sendfile_test.md) 与 [RDMA 测试说明](test/RDMA_test.md)。性能结果受硬件、内核、配置及数据规模影响，应在目标环境中实测。
+`test/` 还包含数据写入、读取、长命令、内存和向量性能测试工具。传输实验操作方法可参阅 [FULLSYNC.md](test/FULLSYNC.md)。性能结果受硬件、内核、配置及数据规模影响，应在目标环境中实测。
 
 ## 目录结构
 
