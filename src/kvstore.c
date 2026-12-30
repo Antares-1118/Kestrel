@@ -309,6 +309,13 @@ static int set_response_literal(response_buffer_t *response,
 #define SET_LITERAL_RESPONSE(response, literal) \
     set_response_literal((response), (literal), sizeof(literal) - 1)
 
+static void wal_write_fatal(void)
+{
+    static const char message[] = "fatal: WAL write failed; terminating process\n";
+    (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+    _exit(EXIT_FAILURE);
+}
+
 int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, resp_request_t *request){
     char *key;
     char *value;
@@ -343,8 +350,7 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
         if (vector_len == 5 && !memcmp(vector_reply, "+OK\r\n", 5) &&
             kvs_vector_persist_command(request->argv[0]) &&
             kvs_vector_persist_record(request) != 0) {
-            kvs_hnsw_free(vector_reply);
-            return SET_LITERAL_RESPONSE(response, "-ERR vector WAL write failed\r\n");
+            wal_write_fatal();
         }
         int result = set_response_literal(response, vector_reply, vector_len);
         kvs_hnsw_free(vector_reply);
@@ -375,8 +381,7 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
         if (ret != 0)
             return SET_LITERAL_RESPONSE(response, "+EXIST\r\n");
         if (kvs_persist_record(request) != 0)
-            return SET_LITERAL_RESPONSE(
-                response, "-ERR WAL write failed\r\n");
+            wal_write_fatal();
         return SET_LITERAL_RESPONSE(response, "+OK\r\n");
 
     case KVS_CMD_GET: {
@@ -405,7 +410,7 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
         if (ret != 0)
             return SET_LITERAL_RESPONSE(response, "+NO EXIST\r\n");
         if (kvs_persist_record(request) != 0)
-            return SET_LITERAL_RESPONSE(response, "-ERR WAL write failed\r\n");
+            wal_write_fatal();
         return SET_LITERAL_RESPONSE(response, "+OK\r\n");
 
     case KVS_CMD_MOD:
@@ -417,7 +422,7 @@ int kvs_filter_protocol(char **tokens, int count, response_buffer_t *response, r
         if (ret != 0)
             return SET_LITERAL_RESPONSE(response, "+NO EXIST\r\n");
         if (kvs_persist_record(request) != 0)
-            return SET_LITERAL_RESPONSE(response, "-ERR WAL write failed\r\n");
+            wal_write_fatal();
         return SET_LITERAL_RESPONSE(response, "+OK\r\n");
 
     case KVS_CMD_EXIST:

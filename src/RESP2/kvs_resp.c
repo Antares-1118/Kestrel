@@ -190,7 +190,7 @@ int resp_encode_request(const char *cmd, resp_request_t *request)
 
 static int resp_parse_decimal_line(const char *buf, size_t buf_len,
                                    size_t *position, size_t limit,
-                                   size_t *value)
+                                   size_t *value)//从当前位置读取一行非负十进制整数，以 \r\n 结束
 {
     size_t p = *position;
     size_t parsed = 0;
@@ -199,19 +199,19 @@ static int resp_parse_decimal_line(const char *buf, size_t buf_len,
     while (p < buf_len) {
         unsigned char ch = (unsigned char)buf[p];
 
-        if (ch == '\r') {
+        if (ch == '\r') {                                       // 遇到 \r，检查这一行是否完整
             if (p + 1 >= buf_len)
-                return RESP_INCOMPLETE;
-            if (buf[p + 1] != '\n' || !has_digit)
+                return RESP_INCOMPLETE;                         //后面还没有字节：返回 RESP_INCOMPLETE
+            if (buf[p + 1] != '\n' || !has_digit)               //后面不是 \n：返回 RESP_INVALID
                 return RESP_INVALID;
             *position = p + 2;
             *value = parsed;
             return RESP_COMPLETE;
         }
-        if (ch < '0' || ch > '9')
+        if (ch < '0' || ch > '9')                               //一个数字也没读到：返回 RESP_INVALID
             return RESP_INVALID;
         has_digit = 1;
-        if (parsed > (limit - (size_t)(ch - '0')) / 10)
+        if (parsed > (limit - (size_t)(ch - '0')) / 10)         //缓冲区读完仍没遇到行尾
             return RESP_INVALID;
         parsed = parsed * 10 + (size_t)(ch - '0');
         p++;
@@ -250,8 +250,8 @@ int resp_decode_request_inplace(char *buf, size_t buf_len,
     if (argc == 0)
         return RESP_INVALID;
 
-    if (argc <= RESP_INLINE_ARGS) {
-        request->argv = request->inline_argv;
+    if (argc <= RESP_INLINE_ARGS) {                                         //RESP_INLINE_ARGS 是请求结构体内预留的参数槽位数量，当前定义为 8, 为了减少常见短命令的内存分配开销
+        request->argv = request->inline_argv;                               //让 argv 和 argv_len 指向请求结构体内部预留的数组，之后就可以通过统一的名字访问它们
         request->argv_len = request->inline_argv_len;
     } else {
         request->argv = mem_alloc(sizeof(*request->argv) * argc);
@@ -281,7 +281,7 @@ int resp_decode_request_inplace(char *buf, size_t buf_len,
             goto fail;
         }
         status = resp_parse_decimal_line(buf, buf_len, &p,
-                                         RESP_MAX_BULK_SIZE, &bulk_len);
+                                         RESP_MAX_BULK_SIZE, &bulk_len);    //解析当前参数字符串大小到bulk_len
         if (status != RESP_COMPLETE)
             goto fail;
         if (bulk_len > buf_len - p || buf_len - p - bulk_len < 2) {
@@ -293,7 +293,7 @@ int resp_decode_request_inplace(char *buf, size_t buf_len,
             goto fail;
         }
 
-        request->argv[i] = buf + p;
+        request->argv[i] = buf + p;                                          //解析完成某个参数后, 填充请求结构体
         request->argv_len[i] = bulk_len;
         buf[p + bulk_len] = '\0';
         p += bulk_len + 2;
@@ -304,7 +304,7 @@ int resp_decode_request_inplace(char *buf, size_t buf_len,
     }
 
     *consumed = p;
-    return RESP_COMPLETE;
+    return RESP_COMPLETE;                                                      //全部解析完成返回RESP_COMPLETE, 不完整时, 等待下一次接受继续判断
 
 fail:
     resp_request_free(request);
