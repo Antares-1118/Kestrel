@@ -312,7 +312,8 @@ static int set_response_literal(response_buffer_t *response,
 static void wal_write_fatal(void)
 {
     static const char message[] = "fatal: WAL write failed; terminating process\n";
-    (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+    if (write(STDERR_FILENO, message, sizeof(message) - 1) < 0)
+        _exit(EXIT_FAILURE);
     _exit(EXIT_FAILURE);
 }
 

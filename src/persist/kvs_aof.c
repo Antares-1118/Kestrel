@@ -23,7 +23,8 @@ static struct kvs_aof_writer main_writer = {
 static void wal_write_fatal(void)
 {
     static const char message[] = "fatal: WAL write failed; terminating process\n";
-    (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+    if (write(STDERR_FILENO, message, sizeof(message) - 1) < 0)
+        _exit(EXIT_FAILURE);
     _exit(EXIT_FAILURE);
 }
 
