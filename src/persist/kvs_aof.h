@@ -13,7 +13,7 @@ int kvs_aof_writer_append(kvs_aof_writer_t *writer, const char *buf, size_t len)
 char *kvs_aof_path(const char *path);
 int kvs_aof_init(const char *log_path);
 void kvs_aof_close(void);
-/* Write one RESP command and CRC directly; success does not imply fsync. */
+/* Write one RESP command and CRC, then fsync before reporting success. */
 int kvs_aof_append(const char *buf, size_t len);
 
 #endif

@@ -88,7 +88,7 @@ char *kvs_aof_path(const char *path){
     return result;
 }
 
-/* Write each RESP command and CRC directly, without a batching buffer. */
+/* Write and fsync each RESP command and CRC before reporting success. */
 int kvs_aof_writer_append(kvs_aof_writer_t *writer, const char *buf, size_t len)
 {
     if (writer == NULL || buf == NULL || len == 0 || len > UINT_MAX)
@@ -101,6 +101,12 @@ int kvs_aof_writer_append(kvs_aof_writer_t *writer, const char *buf, size_t len)
     }
     wal_write_all(writer->fd, buf, len);
     wal_write_all(writer->fd, &crc, sizeof(crc));
+    int ret;
+    do {
+        ret = fsync(writer->fd);
+    } while (ret < 0 && errno == EINTR);
+    if (ret < 0)
+        wal_write_fatal();
     pthread_mutex_unlock(&writer->lock);
     return 0;
 }
